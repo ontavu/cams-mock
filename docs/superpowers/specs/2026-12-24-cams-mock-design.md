@@ -192,8 +192,8 @@ configuration file and then used as a built-in one is. **(call)** Illustration:
 * The bytes of a clip exist once. Splitting them into frames keeps offsets, not copies.
 * **An RTP packet structure is never shared between cameras**: `gortsplib` writes the
   stream's SSRC into the packet it is given. Payloads may be shared, headers are not.
-* A player belongs to one encoder configuration of one camera. It starts with the first
-  viewer and ends with the last. Its position is its own: each camera starts at another
+* A player belongs to one profile of one camera, as a stream does. It starts with the
+  first viewer and ends with the last. Its position is its own: each camera starts at another
   point of the clip, derived from its name, so that two cameras on one clip differ.
 * Timestamps and sequence numbers go on across the end of the loop.
 * **`SetSynchronizationPoint`** makes the player jump to the clip's next key frame.
@@ -205,14 +205,14 @@ configuration file and then used as a built-in one is. **(call)** Illustration:
 * RTSP over TCP on one port, with a path per camera and profile:
   `rtsp://<host>:8554/<camera>/<profile token>`. RTP over UDP or interleaved, and RTCP
   sender reports, by `gortsplib`. RTSP uses the camera's own users, with digest.
-* `GetStreamUri` answers for RTP unicast over UDP, over RTSP, and over RTSP on HTTP if
-  `gortsplib`'s tunnel proves to serve it; if not, the capability is not claimed.
+* `GetStreamUri` answers for RTP unicast over UDP, over RTSP, and over RTSP on HTTP, which
+  `gortsplib` v5.8.0 accepts on the RTSP port.
 * Multicast streaming is conditional in Profile S, and not offered: the capabilities say
   so.
 * The metadata stream, mandatory in Profile S, is one more media of the session,
   `vnd.onvif.metadata/90000`, present when the profile has a metadata configuration.
-  `gortsplib` has no specific support for it; its generic format is expected to serve.
-  Prove this early.
+  `gortsplib` has no specific support for it, and its generic format serves: tried with 32
+  cameras and a viewer each, every packet arrived, over UDP and over TCP.
 * That stream carries the objects of the scene, and **the camera's events too, when the
   metadata configuration asks for them** with its `Events` element, through its filter if
   it has one. `SetMetadataConfiguration` is mandatory, so a client may ask, and a setting
@@ -393,7 +393,8 @@ rate of the local hour.
   less than 16 MB. A test starts one camera, then 32, and fails above that. **(call)**
 * A viewer costs its queue, set to 64 packets, under 100 KB. **(call)**
 * The target is 32 cameras with one viewer each within 64 MB, which the Lab gives one
-  camera today. **(call)** None of these figures has been measured yet.
+  camera today. **(call)** Only the skeleton of a camera has been measured, an HTTP server
+  and three RTSP streams with nothing behind them: 20 KB.
 
 ## Errors and safety
 
@@ -426,7 +427,6 @@ rate of the local hour.
 ## Left to the builder
 
 The order of work, the shape of the packages' interfaces, the XML technique, the exact
-figures of `city-street` and `front-door`, and the encoder settings of the clips. One
-unknown is worth settling first: the metadata stream through `gortsplib`. That a
+figures of `city-street` and `front-door`, and the encoder settings of the clips. That a
 `cams-agent` accepts several cameras at one address was read in its code and in `go-wsd`'s,
 not tried: the first cameras that answer discovery are the time to try it.
