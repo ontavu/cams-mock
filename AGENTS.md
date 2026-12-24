@@ -185,7 +185,7 @@ What being a server on an untrusted network adds to the rules above.
   disables authentication or TLS: only an option that says so by name.
 * **A key is a path, and a camera's password an environment variable**, never a flag's
   value, and neither reaches a log or an error message.
-* MD5 and SHA-1 appear only where HTTP Digest and WS-UsernameToken require them.
+* MD5 and SHA-1 appear only where HTTP Digest, WS-UsernameToken and UUID version 5 require them.
 * Tests need no camera, no Internet and no fixed port: listen on `127.0.0.1:0`. One that
   needs multicast skips, saying why, where there is none.
 * Protocol code cites its source in a comment: `ONVIF Core section 7.3.6`.

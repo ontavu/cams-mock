@@ -42,7 +42,7 @@ log "go vet"
 go vet ./...
 
 log "go build"
-go build -o "$scratch/cams-mock" ./bin/cams-mock
+CGO_ENABLED=0 go build -o "$scratch/cams-mock" ./bin/cams-mock
 "$scratch/cams-mock" --help >/dev/null
 
 # Captured first: under pipefail, a grep -q that leaves early fails the pipe.
