@@ -51,10 +51,21 @@ func withPassword() func(string) string {
 	return env(map[string]string{"CAMS_ONVIF_PASSWORD": password})
 }
 
-// writeFile writes a configuration file and returns its path.
+// writeFile writes a configuration file and returns its path. The path holds
+// nothing of the test's name: a row's name is its file, which errors must not
+// seem to quote by echoing the path.
 func writeFile(t *testing.T, content string) string {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "cameras.json")
+	dir, err := os.MkdirTemp("", "config")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(dir); err != nil {
+			t.Error(err)
+		}
+	})
+	path := filepath.Join(dir, "cameras.json")
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +96,23 @@ type faulty struct {
 	file string
 	env  map[string]string // the password alone when nil
 	want error
-	says []string
+
+	// The source the message starts with: the value of one --camera, or the
+	// file. Neither when the error is of no single one.
+	flag     *string
+	fromFile bool
+	says     []string // looked for after the source, which echoes its input
+}
+
+// source is how the message of tc's error has to start.
+func (tc faulty) source(opts config.Options) string {
+	switch {
+	case tc.flag != nil:
+		return fmt.Sprintf("--camera %q: ", *tc.flag)
+	case tc.fromFile:
+		return fmt.Sprintf("--config %q: ", opts.File)
+	}
+	return ""
 }
 
 func with(change func(*config.Options)) config.Options {
@@ -106,12 +133,15 @@ func faultyRows() []faulty {
 	const allowed = "letters, digits"
 	long := strings.Repeat("a", 64)
 	camera := func(value string, want error, says ...string) faulty {
-		return faulty{name: "--camera " + value, opts: options(value), want: want, says: says}
+		return faulty{
+			name: "--camera " + value, opts: options(value), want: want,
+			flag: &value, says: says,
+		}
 	}
 	inFile := func(content string, want error, says ...string) faulty {
 		return faulty{
 			name: "file " + content, opts: options(), file: content, want: want,
-			says: append(says, "cameras.json"),
+			fromFile: true, says: says,
 		}
 	}
 	profile := func(p string, want error, says ...string) faulty {
@@ -181,9 +211,9 @@ func faultyRows() []faulty {
 		camera(long[:62]+",count=2", config.ErrBadName, allowed),
 
 		{name: "one name twice", opts: options("a", "a"), want: config.ErrDuplicateName,
-			says: []string{`"a"`, "--camera"}},
+			flag: new("a"), says: []string{`"a"`}},
 		{name: "a name of a group", opts: options("lab,count=2", "lab-2"),
-			want: config.ErrDuplicateName, says: []string{"lab-2"}},
+			want: config.ErrDuplicateName, flag: new("lab-2"), says: []string{"lab-2"}},
 		inFile(`{"cameras":[{"name":"a"},{"name":"a"}]}`, config.ErrDuplicateName, `"a"`),
 		{name: "one UUID twice", want: config.ErrDuplicateUUID,
 			says: []string{`"a"`, `"b"`},
@@ -192,6 +222,11 @@ func faultyRows() []faulty {
 		{name: "the UUID of another's name", want: config.ErrDuplicateUUID,
 			opts: options("lab-1", "b,uuid=f81ada53-def8-5b53-9543-7d39c333e5eb",
 				"lab-32,uuid=f81ada53-def8-5b53-9543-7d39c333e5eb")},
+
+		{name: "the UUID of a file's camera, in another case", want: config.ErrDuplicateUUID,
+			opts: options("b,uuid=ABCDEF00-0000-4000-8000-000000000013"),
+			file: `{"cameras":[{"name":"a","uuid":"abcdef00-0000-4000-8000-000000000013"}]}`,
+			says: []string{`"a"`, `"b"`}},
 
 		inFile(`{"cameras":[{"name":"a"}],"colour":"red"}`, config.ErrBadFile, "colour"),
 		inFile(`{"cameras":[{"name":"a","colour":"red"}]}`, config.ErrBadFile, "colour"),
@@ -202,10 +237,40 @@ func faultyRows() []faulty {
 		inFile(`{"cameras":[{"name":"a","count":"2"}]}`, config.ErrBadFile, "count"),
 		inFile(`{"cameras":[{"name":"a","clip":"`+strings.Repeat("x", 1<<20)+`"}]}`,
 			config.ErrBadFile, "bytes"),
-		{name: "no such file", want: config.ErrBadFile, says: []string{"/no/such/file.json"},
+		{name: "no such file", want: config.ErrBadFile, fromFile: true,
 			opts: with(func(o *config.Options) { o.File = "/no/such/file.json" })},
 		{name: "no such file, the cause", want: fs.ErrNotExist,
 			opts: with(func(o *config.Options) { o.File = "/no/such/file.json" })},
+
+		inFile(`null`, config.ErrBadFile, "null"),
+		inFile(" null\n", config.ErrBadFile, "null"),
+		inFile(`{"cameras":[{"name":"front","audio":"aac"}],"cameras":[{"name":"back"}]}`,
+			config.ErrBadFile, `"cameras"`, "twice"),
+		inFile(`{"cameras":[{"name":"a","count":2,"clip":"x"}],"cameras":[{"name":"b"}]}`,
+			config.ErrBadFile, `"cameras"`, "twice"),
+		inFile(`{"cameras":[{"name":"a","clip":"x","clip":"y"}]}`,
+			config.ErrBadFile, `"clip"`, "twice"),
+		inFile(`{"cameras":[{"name":"a","profiles":[{"name":"m","codec":"h264",`+
+			`"width":640,"height":360}],"profiles":[{"name":"n"}]}]}`,
+			config.ErrBadFile, `"profiles"`, "twice"),
+		inFile(`{"cameras":[{"name":"a","profiles":[{"name":"m","codec":"h264",`+
+			`"width":640,"width":320,"height":360}]}]}`,
+			config.ErrBadFile, `"width"`, "twice"),
+		inFile(`{"cameras":[{"name":"a"}],"policies":{"mine":{},"mine":{}}}`,
+			config.ErrBadFile, `"mine"`, "twice"),
+		inFile(`{"cameras":[{"name":"a"}],"policies":{"mine":{"rate":1,"rate":2}}}`,
+			config.ErrBadFile, `"rate"`, "twice"),
+		inFile(`{"cameras":[{"name":"a"}],"policies":{"mine":{"activities":[{},{"at":1,"at":2}]}}}`,
+			config.ErrBadFile, `"at"`, "twice"),
+		inFile(`{"cameras":[{"name":"a"}],"clips":{"street":["x"],"street":["y"]}}`,
+			config.ErrBadFile, `"street"`, "twice"),
+		inFile(`{"cameras":[{"name":"a"}],"clips":{"street":["x"],"Street":["y"]}}`,
+			config.ErrBadFile, `"Street"`, "twice"),
+		inFile(`{"cameras":[{"name":"a"}],"Cameras":[{"name":"b"}]}`,
+			config.ErrBadFile, `"Cameras"`, "twice"),
+		// The long s folds to s, and encoding/json matches it to the field.
+		inFile(`{"cameras":[{"name":"a"}],"cameraſ":[{"name":"b"}]}`,
+			config.ErrBadFile, `"cameraſ"`, "twice"),
 
 		inFile(`{"cameras":[{"name":"a","count":0}]}`, config.ErrBadCamera, "count"),
 		inFile(`{"cameras":[{"name":"a","count":2,"uuid":"00000000-0000-4000-8000-000000000013"}]}`,
@@ -273,6 +338,8 @@ func faultyRows() []faulty {
 		zone("Mars"),
 		zone(""),
 		zone("Local"),
+		zone("localtime"),
+		zone("posixrules"),
 
 		{name: "no password", opts: options("a"), env: map[string]string{},
 			want: config.ErrNoPassword, says: []string{"CAMS_ONVIF_PASSWORD", "--insecure-no-auth"}},
@@ -304,9 +371,13 @@ func TestRefused(t *testing.T) {
 			if cfg != nil {
 				t.Error("a configuration with an error")
 			}
+			cause, ok := strings.CutPrefix(err.Error(), tc.source(opts))
+			if !ok {
+				t.Errorf("it says %q, want it to start with %q", err, tc.source(opts))
+			}
 			for _, part := range tc.says {
-				if !strings.Contains(err.Error(), part) {
-					t.Errorf("it says %q, want %q in it", err, part)
+				if !strings.Contains(cause, part) {
+					t.Errorf("it says %q, want %q after its source", err, part)
 				}
 			}
 		})
@@ -401,6 +472,48 @@ func TestFileAndFlags(t *testing.T) {
 	}
 	if !reflect.DeepEqual(cfg.Cameras, want) {
 		t.Errorf("cameras %+v, want %+v", cfg.Cameras, want)
+	}
+}
+
+// A flag's uuid replaces the file's, whose one is then free for another.
+func TestFlagReplacesUUID(t *testing.T) {
+	const first = "00000000-0000-4000-8000-000000000001"
+	const second = "00000000-0000-4000-8000-000000000002"
+	opts := options("a,uuid="+second, "b,uuid="+first)
+	opts.File = writeFile(t, `{"cameras":[{"name":"a","uuid":"`+first+`"}]}`)
+	cfg := load(t, opts)
+	if got, want := names(cfg), []string{"a", "b"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("cameras %q, want %q", got, want)
+	}
+	if a, b := cfg.Cameras[0].UUID, cfg.Cameras[1].UUID; a != second || b != first {
+		t.Errorf("a is %s and b is %s", a, b)
+	}
+}
+
+// A flag has no way to give profiles, so it takes none away.
+func TestFlagKeepsProfiles(t *testing.T) {
+	opts := options("porch,clip=test")
+	opts.File = writeFile(t, `{"cameras":[{"name":"porch","clip":"street",
+		"profiles":[{"name":"main","codec":"h264","width":640,"height":360}]}]}`)
+	c := load(t, opts).Cameras[0]
+	want := []config.Profile{{Name: "main", Codec: "h264", Width: 640, Height: 360}}
+	if c.Clip != "test" || !reflect.DeepEqual(c.Profiles, want) {
+		t.Errorf("porch is %+v", c)
+	}
+}
+
+// Only a repeat within one object is refused: two objects may share a key, a
+// value may read as a key, and one key may be written in any case. A number too
+// large for a float64 is the business of whoever reads the policy.
+func TestKeysNotRepeated(t *testing.T) {
+	opts := options()
+	opts.File = writeFile(t, `{
+		"Cameras": [{"name": "a", "clip": "name"}, {"name": "b", "clip": "name"}],
+		"clips": {"a": ["a", "a"]},
+		"policies": {"a": {"rate": 1e400, "next": {"rate": 1}}, "b": {"rate": 1}}
+	}`)
+	if got, want := names(load(t, opts)), []string{"a", "b"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("cameras %q, want %q", got, want)
 	}
 }
 

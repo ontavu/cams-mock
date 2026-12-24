@@ -220,11 +220,14 @@ func notInLabel(r rune) bool {
 	return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_')
 }
 
-// loadZone is time.LoadLocation, without the two names that do not say which
-// zone: "" is UTC to it, and "Local" the host's.
+// loadZone is time.LoadLocation, without the names it accepts that do not say
+// which zone: "" is UTC to it, "Local" the host's, and "localtime" and
+// "posixrules" are links of a host's database to what the host chose, which the
+// embedded database lacks.
 func loadZone(name string) (*time.Location, error) {
 	const want = "want a zone of the IANA database, as UTC or Europe/Paris"
-	if name == "" || name == "Local" {
+	switch name {
+	case "", "Local", "localtime", "posixrules":
 		return nil, fmt.Errorf("%w %q: %s", ErrTimezone, name, want)
 	}
 	zone, err := time.LoadLocation(name)

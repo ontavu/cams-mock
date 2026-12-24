@@ -22,6 +22,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
+	"unicode"
 )
 
 // maxFileSize bounds the configuration file, which names clips and holds none.
@@ -34,7 +36,8 @@ type fileContent struct {
 	Cameras  []cameraSpec               `json:"cameras"`
 }
 
-// readFile reads the file at path: one JSON object, with no field unknown.
+// readFile reads the file at path: one JSON object, with no field unknown and
+// no key twice in any object of it.
 func readFile(path string) (content fileContent, err error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -62,5 +65,64 @@ func readFile(path string) (content fileContent, err error) {
 	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
 		return content, fmt.Errorf("%w: something follows its JSON value", ErrBadFile)
 	}
+	// Decode accepts null for a struct, and leaves it as it was.
+	if string(bytes.TrimSpace(data)) == "null" {
+		return content, fmt.Errorf("%w: it holds null, want one JSON object", ErrBadFile)
+	}
+	tokens := json.NewDecoder(bytes.NewReader(data))
+	tokens.UseNumber() // a policy may hold a number that no float64 does
+	if err := checkKeys(tokens); err != nil {
+		return content, fmt.Errorf("%w: %w", ErrBadFile, err)
+	}
 	return content, nil
+}
+
+// checkKeys reads the next value of d, and refuses an object in it that holds a
+// key twice: encoding/json merges the second value into the first, so that one
+// camera takes what was written for another. It matches a field in any letter
+// case, so keys that differ in case only are one key. d reads what Decode has
+// accepted, which bounds the depth of the recursion.
+func checkKeys(d *json.Decoder) error {
+	token, err := d.Token()
+	if err != nil {
+		return fmt.Errorf("read a token: %w", err)
+	}
+	open, ok := token.(json.Delim)
+	if !ok {
+		return nil // neither an object nor an array
+	}
+	seen := map[string]bool{}
+	for d.More() {
+		if open == '{' {
+			token, err := d.Token()
+			if err != nil {
+				return fmt.Errorf("read a key: %w", err)
+			}
+			key, _ := token.(string) // what a key of valid JSON is
+			folded := strings.Map(foldRune, key)
+			if seen[folded] {
+				return fmt.Errorf("the key %q is given twice in one object, letter case aside", key)
+			}
+			seen[folded] = true
+		}
+		if err := checkKeys(d); err != nil {
+			return err
+		}
+	}
+	if _, err := d.Token(); err != nil { // the closing } or ]
+		return fmt.Errorf("read a token: %w", err)
+	}
+	return nil
+}
+
+// foldRune gives one rune for all those that strings.EqualFold holds equal,
+// which is how encoding/json matches a key to a field.
+func foldRune(r rune) rune {
+	for {
+		next := unicode.SimpleFold(r)
+		if next <= r {
+			return next
+		}
+		r = next
+	}
 }
