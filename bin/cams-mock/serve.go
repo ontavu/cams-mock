@@ -17,21 +17,25 @@ package main
 
 import (
 	"errors"
+	"os"
 
+	"github.com/ontavu/cams-mock/internal/config"
 	"github.com/spf13/cobra"
 )
 
 // newServeCommand is `cams-mock serve`, with the flags of the design's section
 // "Using it".
 func newServeCommand() *cobra.Command {
-	var cameras []string
+	var opts config.Options
 	cmd := &cobra.Command{
 		Use:   "serve",
 		Short: "Play the cameras until told to stop",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if len(cameras) == 0 {
-				return errors.New("at least one --camera is needed")
+			// A configuration refused is a usage error: the flags and what
+			// they name are what was asked for.
+			if _, err := config.Load(opts, os.Getenv); err != nil {
+				return err
 			}
 			// The command line was good: what fails now is not its usage.
 			cmd.SilenceUsage = true
@@ -40,18 +44,23 @@ func newServeCommand() *cobra.Command {
 	}
 	flags := cmd.Flags()
 	// An array, not a slice: a camera's value holds commas.
-	flags.StringArrayVar(&cameras, "camera", nil,
+	flags.StringArrayVar(&opts.Cameras, "camera", nil,
 		"a camera, as `NAME[,key=value...]`, with the keys uuid, clip, events, audio and count; "+
-			"repeated, at least one is required")
-	flags.String("interface", "lo", "the interface to serve and announce on")
-	flags.String("advertise", "",
-		"the host written in every address the cameras give; "+
+			"repeated, at least one is required, here or in the --config file")
+	flags.StringVar(&opts.Interface, "interface", "lo", "the interface `NAME` to serve and announce on")
+	flags.StringVar(&opts.Advertise, "advertise", "",
+		"the `HOST` written in every address the cameras give; "+
 			"the interface's first address, IPv4 first, by default")
-	flags.Int("http-port", 8081, "the first camera's ONVIF port; the others follow, in order")
-	flags.Int("rtsp-port", 8554, "the RTSP port, for all cameras")
-	flags.Int("rtp-port", 8000, "the RTP port, an even number, for all cameras; RTCP is the next one")
-	flags.String("timezone", "UTC", "the zone of every camera, and of the policies' hours")
-	flags.String("config", "", "a JSON `file` of cameras, event policies, profiles and clips")
-	flags.Bool("insecure-no-auth", false, "accept any request without a credential")
+	flags.IntVar(&opts.HTTPPort, "http-port", 8081,
+		"the first camera's ONVIF port `N`; the others follow, in order")
+	flags.IntVar(&opts.RTSPPort, "rtsp-port", 8554, "the RTSP port `N`, for all cameras")
+	flags.IntVar(&opts.RTPPort, "rtp-port", 8000,
+		"the RTP port `N`, an even number, for all cameras; RTCP is the next one")
+	flags.StringVar(&opts.Timezone, "timezone", "UTC",
+		"the `ZONE` of every camera, and of the policies' hours")
+	flags.StringVar(&opts.File, "config", "",
+		"a JSON `FILE` of cameras, event policies, profiles and clips")
+	flags.BoolVar(&opts.InsecureNoAuth, "insecure-no-auth", false,
+		"accept any request without a credential")
 	return cmd
 }

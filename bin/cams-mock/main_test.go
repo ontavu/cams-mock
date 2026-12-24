@@ -24,9 +24,9 @@ import (
 	"github.com/ontavu/cams-go-utils/utils"
 )
 
-// run runs cams-mock with args, as main does, and returns its exit status, what
+// runArgs runs cams-mock with args, as main does, and returns its exit status, what
 // it printed on stdout, and what it said.
-func run(t *testing.T, args ...string) (int, string, string) {
+func runArgs(t *testing.T, args ...string) (int, string, string) {
 	t.Helper()
 	var out, said bytes.Buffer
 	cmd := newCommand()
@@ -37,7 +37,7 @@ func run(t *testing.T, args ...string) (int, string, string) {
 	return status, out.String(), said.String()
 }
 
-// A command line that is wrong exits 2; what fails once it is good exits 1.
+// A command line that is wrong, its configuration included, exits 2; what fails once it is good exits 1.
 func TestExitStatus(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -48,6 +48,9 @@ func TestExitStatus(t *testing.T) {
 		{"no command", []string{}, utils.ExitUsage, "a command is needed: serve"},
 		{"an unknown command", []string{"sevre"}, utils.ExitUsage, `unknown command "sevre"`},
 		{"no camera", []string{"serve"}, utils.ExitUsage, "--camera"},
+		{"an empty camera", []string{"serve", "--camera", ""}, utils.ExitUsage, "bad camera"},
+		{"a bad configuration", []string{"serve", "--camera", "a", "--rtp-port", "8001"},
+			utils.ExitUsage, "--rtp-port"},
 		{"an unknown flag", []string{"serve", "--camra", "a"}, utils.ExitUsage, "unknown flag"},
 		{"a port that is no number", []string{"serve", "--camera", "a", "--http-port", "x"},
 			utils.ExitUsage, "invalid argument"},
@@ -56,7 +59,10 @@ func TestExitStatus(t *testing.T) {
 		{"a camera", []string{"serve", "--camera", "a"}, utils.ExitFailure, "not implemented"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, printed, said := run(t, tc.args...)
+			// Whatever the caller's environment holds.
+			t.Setenv("CAMS_ONVIF_USER", "")
+			t.Setenv("CAMS_ONVIF_PASSWORD", "s3cr3t")
+			got, printed, said := runArgs(t, tc.args...)
 			if got != tc.want {
 				t.Errorf("exit status %d, want %d; it said %q", got, tc.want, said)
 			}
@@ -67,6 +73,29 @@ func TestExitStatus(t *testing.T) {
 			shown := strings.Contains(printed+said, "Usage:")
 			if want := tc.want == utils.ExitUsage; shown != want {
 				t.Errorf("usage shown: %t, want %t", shown, want)
+			}
+		})
+	}
+}
+
+// The credentials are read from the environment.
+func TestServeCredentials(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+		want int
+		says string
+	}{
+		{"no password", []string{"serve", "--camera", "a"}, utils.ExitUsage, "CAMS_ONVIF_PASSWORD"},
+		{"none asked for", []string{"serve", "--camera", "a", "--insecure-no-auth"},
+			utils.ExitFailure, "not implemented"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("CAMS_ONVIF_USER", "")
+			t.Setenv("CAMS_ONVIF_PASSWORD", "")
+			got, _, said := runArgs(t, tc.args...)
+			if got != tc.want || !strings.Contains(said, tc.says) {
+				t.Errorf("exit status %d and %q, want %d and %q", got, said, tc.want, tc.says)
 			}
 		})
 	}

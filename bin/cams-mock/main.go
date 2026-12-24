@@ -21,6 +21,8 @@ import (
 	"context"
 	"errors"
 	"os"
+	// The zones are in the binary, for an image that has no database of them.
+	_ "time/tzdata"
 
 	"github.com/ontavu/cams-go-utils/utils"
 	"github.com/spf13/cobra"
