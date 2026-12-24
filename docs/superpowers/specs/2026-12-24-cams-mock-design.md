@@ -119,7 +119,7 @@ to it. Inside the Lab nothing is published.
 |---|---|---|
 | `camera` | The model of one camera: identity, scopes, users, network settings, clock offset, sources, encoder configurations, profiles. The one owner of that state. | nothing else |
 | `media` | The library of clips: read once, shared, read-only. Finds a variant by codec, size and rate. | nothing else |
-| `stream` | The RTSP server; one player per watched stream. | `camera`, `media`, `scene` |
+| `stream` | The RTSP server; one player per watched stream; the metadata stream. | `camera`, `media`, `scene`, `events` |
 | `scene` | The event policies: what happens in front of a camera, and when. | nothing else |
 | `events` | Subscriptions, filters, pull points, push notifications. | `camera`, `scene` |
 | `soap` | Envelopes, faults, authentication, access classes, dispatch by operation. | nothing else |
@@ -146,10 +146,38 @@ and each service says what it can of it.
   10 MB. **(call)**
 * They are committed, with the script that makes them with ffmpeg, which nobody needs to
   build the tool.
-* A clip of the user's is an MP4 file, named in the configuration file, holding H.264 or
-  H.265, optionally with AAC. It is checked at startup, read into memory once however many
-  cameras play it, and refused if it is not of a supported codec, has B-frames, does not
-  start on a key frame, or exceeds 64 MB.
+
+### Clips of the user's
+
+A clip of the user's is **a name for a set of MP4 files**, one per variant, declared in the
+configuration file and then used as a built-in one is. **(call)** Illustration:
+
+```json
+{
+  "clips": {
+    "street": [ "/clips/street-720p.mp4", "/clips/street-360p.mp4" ]
+  },
+  "cameras": [
+    { "name": "home-1-street", "clip": "street", "events": "city-street", "audio": "aac" }
+  ]
+}
+```
+
+* A file holds one video track, H.264, H.265 or MJPEG, and optionally one of AAC. Codec,
+  size and rate are read from the file, never declared.
+* **The camera's H.264 and H.265 profiles are those its files feed, and no other**: `main`
+  is the largest, `sub` the next one when there is one. Were the gap filled with a
+  built-in pattern, `cams-agent`, which prefers the smallest H.264 of 360 lines or more,
+  would show the pattern rather than the clip.
+* **MJPEG comes from a file of the set, or from the built-in `bars`**, since Profile S
+  makes it mandatory. The log says at startup when the pattern stands in.
+* Naming an H.265 file is asking for H.265: such a camera has the profile without another
+  setting.
+* `audio=aac` plays the track of the files, or the built-in tone when they have none. The
+  G.711 choices always play the tone. Without `audio`, a track is ignored.
+* A file is checked at startup, and read into memory once however many cameras play it. It
+  is refused if its codec is not supported, or if it has B-frames, does not start on a key
+  frame, or exceeds 64 MB.
 
 ### Sharing
 
@@ -177,10 +205,15 @@ and each service says what it can of it.
   `vnd.onvif.metadata/90000`, present when the profile has a metadata configuration.
   `gortsplib` has no specific support for it; its generic format is expected to serve.
   Prove this early.
+* That stream carries the objects of the scene, and **the camera's events too, when the
+  metadata configuration asks for them** with its `Events` element, through its filter if
+  it has one. `SetMetadataConfiguration` is mandatory, so a client may ask, and a setting
+  accepted and not honoured is a camera that claims what it does not do. The messages and
+  the filters are those of `events`.
 
 ### Profiles
 
-By default a camera has three media profiles: `main` (H.264, 720p), `sub` (H.264, 360p)
+By default, with a built-in clip, a camera has three media profiles: `main` (H.264, 720p), `sub` (H.264, 360p)
 and `mjpeg` (MJPEG, 360p). Each has a video source and a metadata configuration.
 
 * Setting an encoder configuration picks among the variants that exist, and
@@ -235,6 +268,8 @@ What the operations that change a device do here:
 * Hello, Bye, Probe and Resolve. Types are `dn:NetworkVideoTransmitter` and `tds:Device`.
   Scopes include `Profile/Streaming`, the name and the hardware, and are matched by the
   rules of the specification.
+* On an interface without multicast, the cameras are served and not announced, and the log
+  says so at startup.
 * `SetDiscoveryMode` to `NonDiscoverable` silences a camera. A change of scopes raises its
   metadata version and sends a Hello.
 * Malformed datagrams are dropped, and answers are limited in rate for each source
@@ -372,6 +407,7 @@ rate of the local hour.
 ## Left to the builder
 
 The order of work, the shape of the packages' interfaces, the XML technique, the exact
-figures of `city-street` and `front-door`, and the encoder settings of the clips. Two
-unknowns are worth settling first: the metadata stream through `gortsplib`, and a
-`cams-agent` accepting several cameras at one address.
+figures of `city-street` and `front-door`, and the encoder settings of the clips. One
+unknown is worth settling first: the metadata stream through `gortsplib`. That a
+`cams-agent` accepts several cameras at one address was read in its code and in `go-wsd`'s,
+not tried: the first cameras that answer discovery are the time to try it.
