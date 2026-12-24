@@ -18,7 +18,7 @@ started with a few flags, which a real `cams-agent` discovers, drives and stream
 
 ## Goals
 
-* Several cameras in one process, compact in memory: the media is shared.
+* Up to 32 cameras in one process, compact in memory: the media is shared.
 * Profile S in full, on the device side: every mandatory feature, and the conditional
   ones listed under [Profile S](#profile-s). Structured so that Profile T can follow.
 * The standards respected: WS-Discovery, ONVIF Core and Media, RTSP, RTP, RTCP.
@@ -40,7 +40,7 @@ started with a few flags, which a real `cams-agent` discovers, drives and stream
 ## What would make it a failure
 
 * A deployment that needs a script, a generated file or a state volume.
-* Memory that grows with the number of idle cameras.
+* Memory that grows with the number of idle cameras beyond the [budget](#memory).
 * A build that needs cgo, or ffmpeg.
 * A camera that claims what it does not do.
 
@@ -77,10 +77,10 @@ cams-mock serve --interface eth0 --timezone Europe/Paris \
 
 | Flag | Meaning | Default |
 |---|---|---|
-| `--camera NAME[,key=value...]` | A camera; repeated. Keys: `uuid`, `clip`, `events`, `audio`. | at least one is required |
+| `--camera NAME[,key=value...]` | A camera, or `count` alike; repeated. Keys: `uuid`, `clip`, `events`, `audio`, `count`. | at least one is required |
 | `--interface NAME` | The interface to serve and announce on. | `lo` |
 | `--advertise HOST` | The host written in every address the cameras give. | the interface's first address, IPv4 first |
-| `--http-port N` | The first camera's ONVIF port; the others follow, in order. | 8081 |
+| `--http-port N` | The first camera's ONVIF port; the others follow, in order: 8081 to 8112 for 32 cameras. | 8081 |
 | `--rtsp-port N` | RTSP, for all cameras. | 8554 |
 | `--rtp-port N` | RTP, an even number, for all cameras; RTCP is the next one. | 8000 |
 | `--timezone ZONE` | The zone of every camera, and of the policies' hours. | UTC |
@@ -96,8 +96,16 @@ cams-mock serve --interface eth0 --timezone Europe/Paris \
   cameras keep theirs. Two cameras with one name or one identifier are refused. Names must
   be unique across a deployment, since equal names give equal identifiers: the
   documentation says so.
-* **Ports are never chosen by the program.** One that is taken stops it. Everything is
-  validated and bound before the first Hello.
+* **A process plays 32 cameras at most**, a named constant. One more is refused at startup,
+  with a message that says to start a second process.
+* **`count=N` stands for N cameras alike (call)**, named `NAME-1` to `NAME-N`, so that 32
+  cameras take one flag: `--camera lab,count=32,events=city-street`. Each has its own
+  identifier, traffic and place in the clip, since all three come from the name; a larger
+  count later changes nothing of the first ones. It is refused together with `uuid`. The
+  file takes it too, and groups are expanded before names are compared.
+* **Ports are never chosen by the program.** One that is taken stops it, and so does an
+  ONVIF range that passes 65535 or runs over the RTSP or RTP ports. Everything is
+  validated and bound before the first Hello. The image exposes the ports of 32 cameras.
 * **The file (call)** is JSON, as `cams-agent`'s. It takes what flags express badly: event
   policies, a camera's profiles, and clips of the user's. It may also list cameras. A flag
   wins over the file, field by field for a camera of the same name; cameras of the file
@@ -264,7 +272,14 @@ What the operations that change a device do here:
   interface has it. The sockets come from `go-wsd`'s `wsd/transport`, and are joined on
   the named interface, so that no default route is needed.
 * One listener for the whole process. Each camera that matches answers for itself, with
-  its own message, after a random delay of up to 500 ms.
+  its own message, after a random delay of up to 500 ms, drawn for each camera. The Hellos
+  at startup are spread the same way.
+* **32 answers must all fit in the client's socket.** `go-wsd` sends its three copies of a
+  Probe before it reads anything, so the answers wait in a buffer of the system's default
+  size. On Linux that was measured to keep 92 datagrams of up to 1400 bytes, and only 48
+  of 1700. Therefore the copies of one Probe, recognised by their `MessageID`, are answered
+  once; an answer is sent twice at most; and with the scopes a camera starts with, it
+  stays under 1400 bytes. That makes 64 datagrams for 32 cameras.
 * Hello, Bye, Probe and Resolve. Types are `dn:NetworkVideoTransmitter` and `tds:Device`.
   Scopes include `Profile/Streaming`, the name and the hardware, and are matched by the
   rules of the specification.
@@ -272,8 +287,8 @@ What the operations that change a device do here:
   says so at startup.
 * `SetDiscoveryMode` to `NonDiscoverable` silences a camera. A change of scopes raises its
   metadata version and sends a Hello.
-* Malformed datagrams are dropped, and answers are limited in rate for each source
-  address.
+* Malformed datagrams are dropped. The limit on the rate, for each source address, counts
+  Probes and not answers: counting answers would cut a set of 32 cameras short.
 
 ## The event generation policy
 
@@ -360,7 +375,9 @@ rate of the local hour.
 * One goroutine per camera waits for its next activity. It works with no subscriber, since
   the state of the properties must be right when one comes.
 * **Every queue is bounded**: ten subscriptions per camera, and a hundred messages in each
-  pull point. The oldest message is dropped first, counted and logged.
+  pull point. The oldest message is dropped first, counted and logged. An event is kept
+  once for all the subscriptions of its camera, and written as XML when it is sent: with 32
+  cameras, 32,000 messages kept as text would be the largest thing in memory.
 * A push consumer that fails five times in a row loses its subscription. Its address comes
   from a request, so only `http` and `https` are taken, redirects are not followed, and a
   call is given five seconds.
@@ -372,11 +389,11 @@ rate of the local hour.
 
 * Embedded clips are pages of the binary: the system loads them when they are read, and may
   discard them.
-* **An idle camera costs less than 1 MB of heap**, goroutine stacks included. A test
-  starts one camera, then twenty, and fails above that. **(call)**
+* **An idle camera costs less than 512 KB of heap**, goroutine stacks included, so 32 cost
+  less than 16 MB. A test starts one camera, then 32, and fails above that. **(call)**
 * A viewer costs its queue, set to 64 packets, under 100 KB. **(call)**
-* The target for a home of three cameras with one viewer each is to fit in the 64 MB the
-  Lab gives one camera today.
+* The target is 32 cameras with one viewer each within 64 MB, which the Lab gives one
+  camera today. **(call)** None of these figures has been measured yet.
 
 ## Errors and safety
 
@@ -388,7 +405,8 @@ rate of the local hour.
 * If one of the servers fails while running, the process stops with an error: half a set
   of cameras is worse than none.
 * Request bodies are limited to 256 KB, and datagrams to 64 KB. RTSP sessions are limited
-  to 16 per camera. XML with a DTD is refused.
+  to 16 per camera and 128 per process **(call)**: 16 on each of 32 cameras could hold
+  50 MB of queues. XML with a DTD is refused.
 
 ## Checking it
 
@@ -397,10 +415,11 @@ rate of the local hour.
   by fuzzing.
 * **End to end, in Go, on loopback**: the `onvif` client drives a camera through every
   operation of Profile S, `gortsplib`'s client plays each codec over UDP and TCP across
-  the end of a loop, and several cameras are played at once from one clip.
-* **Discovery** with `go-wsd`'s client, skipped where there is no multicast.
+  the end of a loop, and 32 cameras are played at once from one clip.
+* **Discovery** with `go-wsd`'s client, which must find all 32 cameras with one Probe,
+  skipped where there is no multicast.
 * **By hand**, before the first release: a real `cams-agent` in the Lab's network layout,
-  and the ONVIF Device Test Tool for Profile S if the owner has access to it.
+  with 32 cameras, and the ONVIF Device Test Tool for Profile S if the owner has access to it.
 * `ci/check.sh` runs all but the last, and builds with `CGO_ENABLED=0`. A GitHub workflow
   runs it, and builds the image.
 
