@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Every check this repository has to pass, from anywhere in the clone.
+
+set -euo pipefail
+
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
+log() { printf '\n=== %s\n' "$*"; }
+die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+
+for tool in go gofmt git; do
+    command -v "$tool" >/dev/null || die "$tool is not on PATH"
+done
+[ -f go.mod ] || die "there is no go.mod yet, so nothing to check"
+
+# Never a workspace: this module is checked against the tagged versions its
+# go.mod requires.
+export GOWORK=off
+
+scratch="$(mktemp -d)"
+trap 'rm -rf "$scratch"' EXIT
+
+# Compared before and after rather than required clean, so that the checks can
+# run on a change that is not committed yet.
+tree_state() { git status --porcelain | LC_ALL=C sort; git diff; }
+tree_before="$(tree_state)"
+
+log "toolchain"
+go version
+
+# gofmt -l exits 0 whether or not it found anything.
+log "gofmt"
+unformatted="$(gofmt -l .)"
+[ -z "$unformatted" ] || { gofmt -d .; die "these files are not gofmt'd: $unformatted"; }
+
+# Before anything that would fail on a stale go.mod with a less helpful message.
+# -diff prints what tidy would change, and changes nothing.
+log "go.mod is tidy"
+go mod tidy -diff || die "go.mod or go.sum is not tidy, run 'go mod tidy'"
+
+log "go vet"
+go vet ./...
+
+log "go build"
+go build -o "$scratch/cams-mock" ./bin/cams-mock
+"$scratch/cams-mock" --help >/dev/null
+
+# Captured first: under pipefail, a grep -q that leaves early fails the pipe.
+log "no juju/errors"
+deps="$(go list -deps -test ./...)"
+if grep -qx 'github.com/juju/errors' <<<"$deps"; then
+    die "github.com/juju/errors is linked: wrap with fmt.Errorf and %w"
+fi
+
+log "go test -race"
+go test -race -count=1 -timeout 15m ./...
+
+log "the working tree is unchanged"
+[ "$(tree_state)" = "$tree_before" ] || { git status --short; die "the checks changed the working tree"; }
+
+log "OK"
