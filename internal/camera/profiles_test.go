@@ -199,6 +199,9 @@ func TestCreateProfile_Limit(t *testing.T) {
 	before := snapshot(t, c)
 	_, err := c.CreateProfile("", "")
 	refused(t, c, before, err, camera.ErrTooManyProfiles, "16")
+	// A token that is taken is told as such, though no other would do either.
+	_, err = c.CreateProfile("", "main")
+	refused(t, c, before, err, camera.ErrProfileExists, "main")
 	must(t, c.DeleteProfile("profile-7"))
 	if _, err := c.CreateProfile("", ""); err != nil {
 		t.Error(err)
@@ -337,6 +340,20 @@ func TestSources(t *testing.T) {
 	}
 	if got := c.SourceConfigs(camera.SlotAudioSource); len(got) != 0 {
 		t.Errorf("without audio, SourceConfigs() = %v", got)
+	}
+
+	// At one size, H.264 goes before H.265, and both before JPEG.
+	for _, tc := range []struct {
+		modes []camera.VideoMode
+		want  camera.VideoMode
+	}{
+		{[]camera.VideoMode{jpeg, hevc, small}, small},
+		{[]camera.VideoMode{jpeg, hevc}, hevc},
+	} {
+		c := newCamera(t, func(s *camera.Spec) { s.Modes = tc.modes })
+		if _, mode := c.VideoSource(); mode != tc.want {
+			t.Errorf("VideoSource() of %v = %v, want %v", tc.modes, mode, tc.want)
+		}
 	}
 
 	// The largest may be a JPEG.

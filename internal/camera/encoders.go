@@ -89,8 +89,8 @@ func (m VideoMode) check() error {
 }
 
 func noMode(m VideoMode) error {
-	return fmt.Errorf("%w: the clip has no %v at %v pictures a second with a key frame every %d",
-		ErrBadSetting, m, m.FPS, m.GOP)
+	return fmt.Errorf("%w: the clip has no %s at %v pictures a second with a key frame every %d",
+		ErrBadSetting, quote(m.String()), m.FPS, m.GOP)
 }
 
 // AudioMode is how the sound is encoded. Without a Codec there is no sound, and

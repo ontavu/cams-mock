@@ -18,6 +18,7 @@ package camera_test
 import (
 	"archive/zip"
 	"cmp"
+	"encoding/binary"
 	"io"
 	"math"
 	"os"
@@ -52,12 +53,44 @@ func at(t *testing.T, start time.Time, f func(t *testing.T)) {
 	})
 }
 
-func location(t testing.TB, name string) *time.Location {
+// period is a stretch of time during which a zone keeps one offset.
+type period struct {
+	until  time.Time
+	name   string
+	offset time.Duration
+	summer bool
+}
+
+// zoneOf is a zone that goes by a rule of POSIX, after some periods if any are
+// given. It is read from a time zone file made here, RFC 9636 section 3: the files
+// of a machine follow what governments decide, and differ from one system to
+// another.
+func zoneOf(t testing.TB, rule string, before ...period) *time.Location {
 	t.Helper()
-	zone, err := time.LoadLocation(name)
-	if err != nil {
-		t.Skipf("this machine has no time zones: %v", err)
+	// The last is in force for no time at all: the rule is, from there on.
+	periods := append(slices.Clone(before), period{name: "?"})
+	var times, indexes, types, names []byte
+	for i, p := range periods {
+		if i > 0 {
+			times = binary.BigEndian.AppendUint64(times, uint64(periods[i-1].until.Unix()))
+			indexes = append(indexes, byte(i))
+		}
+		summer := byte(0)
+		if p.summer {
+			summer = 1
+		}
+		types = binary.BigEndian.AppendUint32(types, uint32(int32(p.offset/time.Second)))
+		types = append(types, summer, byte(len(names)))
+		names = append(append(names, p.name...), 0)
 	}
+	// The block in 32 bits, which is not read, is left empty. Neither has any
+	// indicator or leap second.
+	file := []byte("TZif3" + strings.Repeat("\x00", 15+6*4) + "TZif3" + strings.Repeat("\x00", 15+3*4))
+	for _, count := range []int{len(indexes), len(periods), len(names)} {
+		file = binary.BigEndian.AppendUint32(file, uint32(count))
+	}
+	zone, err := time.LoadLocationFromTZData(rule, slices.Concat(file, times, indexes, types, names, []byte("\n"+rule+"\n")))
+	must(t, err)
 	return zone
 }
 
@@ -253,25 +286,32 @@ func TestClock_OfTheSpec(t *testing.T) {
 	}{
 		{"none", nil, camera.Clock{Zone: "UTC0"}, "2026-07-15T12:00:00Z", ""},
 		{"UTC", time.UTC, camera.Clock{Zone: "UTC0"}, "2026-07-15T12:00:00Z", ""},
-		{"Paris", location(t, "Europe/Paris"), camera.Clock{Zone: parisZone, DaylightSavings: true},
+		{"Paris", zoneOf(t, parisZone), camera.Clock{Zone: parisZone, DaylightSavings: true},
 			"2026-07-15T14:00:00+02:00", "2026-07-15T13:00:00+01:00"},
-		{"New York", location(t, "America/New_York"),
+		{"New York", zoneOf(t, "EST5EDT,M3.2.0,M11.1.0"),
 			camera.Clock{Zone: "EST5EDT,M3.2.0,M11.1.0", DaylightSavings: true},
 			"2026-07-15T08:00:00-04:00", "2026-07-15T07:00:00-05:00"},
 		// In winter there: nothing to ignore.
-		{"Sydney", location(t, "Australia/Sydney"),
+		{"Sydney", zoneOf(t, "AEST-10AEDT,M10.1.0,M4.1.0/3"),
 			camera.Clock{Zone: "AEST-10AEDT,M10.1.0,M4.1.0/3", DaylightSavings: true},
 			"2026-07-15T22:00:00+10:00", ""},
-		{"Lord Howe", location(t, "Australia/Lord_Howe"),
+		{"Lord Howe", zoneOf(t, "<+1030>-10:30<+11>-11,M10.1.0,M4.1.0"),
 			camera.Clock{Zone: "<+1030>-10:30<+11>-11,M10.1.0,M4.1.0", DaylightSavings: true},
 			"2026-07-15T22:30:00+10:30", ""},
-		// Its standard time is that of summer, and what POSIX calls summer time that
-		// of winter.
-		{"Dublin", location(t, "Europe/Dublin"),
+		// The law there has the time of summer as the standard one, and what POSIX calls
+		// summer time is then that of winter. The files of some systems, as of Ubuntu
+		// 24.04, have it the usual way.
+		{"Dublin, by the law", zoneOf(t, "IST-1GMT0,M10.5.0,M3.5.0/1"),
 			camera.Clock{Zone: "IST-1GMT0,M10.5.0,M3.5.0/1", DaylightSavings: true},
 			"2026-07-15T13:00:00+01:00", ""},
-		{"Kolkata", location(t, "Asia/Kolkata"), camera.Clock{Zone: "IST-5:30"}, "2026-07-15T17:30:00+05:30", ""},
-		{"Kathmandu", location(t, "Asia/Kathmandu"), camera.Clock{Zone: "<+0545>-5:45"},
+		{"Dublin, the usual way", zoneOf(t, "GMT0IST,M3.5.0/1,M10.5.0"),
+			camera.Clock{Zone: "GMT0IST,M3.5.0/1,M10.5.0", DaylightSavings: true},
+			"2026-07-15T13:00:00+01:00", "2026-07-15T12:00:00Z"},
+		{"a summer time of the same offset", zoneOf(t, "ABC-1DEF-1,M3.5.0,M10.5.0/3"),
+			camera.Clock{Zone: "ABC-1DEF-1,M3.5.0,M10.5.0/3", DaylightSavings: true},
+			"2026-07-15T13:00:00+01:00", ""},
+		{"Kolkata", zoneOf(t, "IST-5:30"), camera.Clock{Zone: "IST-5:30"}, "2026-07-15T17:30:00+05:30", ""},
+		{"Kathmandu", zoneOf(t, "<+0545>-5:45"), camera.Clock{Zone: "<+0545>-5:45"},
 			"2026-07-15T17:45:00+05:45", ""},
 		{"to the second", time.FixedZone("ABC", -(3600 + 2)), camera.Clock{Zone: "ABC1:00:02"},
 			"2026-07-15T10:59:58-01:00", ""},
@@ -297,7 +337,7 @@ func TestClock_OfTheSpec(t *testing.T) {
 // the end of a day. The string is then the offset of the day, and the clock
 // itself stays right until a client sets another zone.
 func TestClock_WithoutARule(t *testing.T) {
-	cairo := location(t, "Africa/Cairo")
+	cairo := zoneOf(t, "EET-2EEST,M4.5.5/0,M10.5.4/24")
 	atToday(t, func(t *testing.T) {
 		c := newCamera(t, inZone(cairo))
 		first := camera.Clock{Zone: "EET-2"}
@@ -323,7 +363,8 @@ func TestClock_WithoutARule(t *testing.T) {
 // The clock goes by the zone of the Spec itself, which knows more than its rules
 // of today: in 2005 summer began in April in New York.
 func TestAt_ByTheZoneOfTheSpec(t *testing.T) {
-	c := newCamera(t, inZone(location(t, "America/New_York")))
+	april := time.Date(2005, 4, 3, 7, 0, 0, 0, time.UTC)
+	c := newCamera(t, inZone(zoneOf(t, "EST5EDT,M3.2.0,M11.1.0", period{april, "EST", -5 * time.Hour, false})))
 	wantAt(t, c, time.Date(2005, 3, 20, 12, 0, 0, 0, time.UTC), "2005-03-20T07:00:00-05:00")
 }
 
@@ -333,10 +374,66 @@ func TestAt_ByTheZoneOfTheSpec(t *testing.T) {
 func TestClock_RuleByChance(t *testing.T) {
 	at(t, time.Date(2030, 4, 25, 0, 0, 0, 0, time.UTC), func(t *testing.T) {
 		want := camera.Clock{Zone: "IDT-3"}
-		if got := newCamera(t, inZone(location(t, "Asia/Jerusalem"))).Clock(); got != want {
+		if got := newCamera(t, inZone(zoneOf(t, "IST-2IDT,M3.4.4/26,M10.5.0"))).Clock(); got != want {
 			t.Errorf("Clock() = %+v, want %+v", got, want)
 		}
 	})
+}
+
+// A zone whose changes all fall on the days and the hours of Paris, and that is
+// not on its time: now, or in a summer to come.
+func TestClock_AlmostARule(t *testing.T) {
+	march, october := time.Date(2027, 3, 28, 1, 0, 0, 0, time.UTC), time.Date(2027, 10, 31, 1, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name string
+		zone *time.Location
+		want string
+	}{
+		{"another time now", zoneOf(t, parisZone, period{march, "ABC", 5 * time.Hour, false}), "ABC-5"},
+		{"two hours more in summer from 2028 on", zoneOf(t, "CET-1CEST-3,M3.5.0,M10.5.0/4",
+			period{march, "CET", time.Hour, false}, period{october, "CEST", 2 * time.Hour, true}), "CET-1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			atToday(t, func(t *testing.T) {
+				if got, want := newCamera(t, inZone(tc.zone)).Clock(), (camera.Clock{Zone: tc.want}); got != want {
+					t.Errorf("Clock() = %+v, want %+v", got, want)
+				}
+			})
+		})
+	}
+}
+
+// Before Go 1.27.5, Time.ZoneBounds ends a leap year a day early, for a zone that
+// goes by its rule. What it gave then is written here, since the release that runs
+// the test may be a later one.
+func TestNextBound(t *testing.T) {
+	newYear := time.Date(2029, 1, 1, 0, 0, 0, 0, time.UTC)
+	early := newYear.Add(-24 * time.Hour)
+	for _, tc := range []struct {
+		name          string
+		at, end, want time.Time
+	}{
+		{"an end where it is asked", early, early, newYear},
+		{"an end before", early.Add(10 * time.Hour), early, newYear},
+		{"an end before, asked at the last instant", newYear.Add(-time.Nanosecond), early, newYear},
+		{"a day early, but after", early.Add(-time.Nanosecond), early, early},
+		{"the true end", early.Add(10 * time.Hour), newYear, newYear},
+		{"no end", early, time.Time{}, time.Time{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := camera.NextBound(tc.at, tc.end); !got.Equal(tc.want) {
+				t.Errorf("NextBound(%v, %v) = %v, want %v", tc.at, tc.end, got, tc.want)
+			}
+		})
+	}
+
+	// And what this release gives.
+	for _, at := range []time.Time{early, early.Add(10 * time.Hour)} {
+		_, end := at.In(zoneOf(t, parisZone)).ZoneBounds()
+		if got := camera.NextBound(at, end); !got.Equal(newYear) {
+			t.Errorf("NextBound(%v, %v) = %v, want %v", at, end, got, newYear)
+		}
+	}
 }
 
 // zones gives the time zones of the machine, from both of its databases. That of
@@ -391,6 +488,7 @@ func edges(zone *time.Location, start time.Time, years int) []time.Time {
 	var all []time.Time
 	for t := start.In(zone); ; {
 		_, end := t.ZoneBounds()
+		end = camera.NextBound(t, end)
 		if end.IsZero() || end.After(start.AddDate(years, 0, 0)) {
 			return all
 		}

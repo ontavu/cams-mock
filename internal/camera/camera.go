@@ -100,7 +100,7 @@ type Camera struct {
 	state           state
 }
 
-// state is all that FactoryDefault restores.
+// state is all that a hard FactoryDefault restores.
 type state struct {
 	scopes        []string // the configurable ones
 	discoverable  bool
@@ -294,17 +294,23 @@ func (c *Camera) reboot() {
 	c.reboots <- time.Now().Add(RebootTime)
 }
 
-// FactoryDefault restores what the Spec gave, then reboots. Of all that it
-// changes, only WentDown and CameUp tell: they close and announce everything. A
-// camera that is down already comes back when it was to.
-func (c *Camera) FactoryDefault() {
+// FactoryDefault restores what the Spec gave, then reboots. Unless it is hard, it
+// keeps the network as it is: the camera has to be reachable at the same address
+// after it, ONVIF Core section 8.3.8.
+//
+// Of all that it changes, only WentDown and CameUp tell: they close and announce
+// everything. A camera that is down already comes back when it was to.
+func (c *Camera) FactoryDefault(hard bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	before := c.state.scopes
-	c.state = initialState(c.spec, c.home)
-	if !sameSet(before, c.state.scopes) {
+	restored := initialState(c.spec, c.home)
+	if !hard {
+		restored.network = c.state.network
+	}
+	if !sameSet(c.state.scopes, restored.scopes) {
 		c.metadataVersion++
 	}
+	c.state = restored
 	c.reboot()
 }
 

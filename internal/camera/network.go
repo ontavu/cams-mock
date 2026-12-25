@@ -304,9 +304,9 @@ func isHostname(name string) bool {
 			return false
 		}
 	}
-	// The last label is alphabetic, or the name would be an address, or one
-	// mistyped.
-	return strings.ContainsFunc(labels[len(labels)-1], func(r rune) bool { return r < '0' || r > '9' })
+	// Digits alone are a label as another, but four such labels are never a name:
+	// #.#.#.# is the form of an address, or of one mistyped.
+	return len(labels) != 4 || strings.Trim(name, "0123456789.") != ""
 }
 
 func notInHostname(r rune) bool {

@@ -18,6 +18,9 @@ package camera
 import (
 	"fmt"
 	"slices"
+	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/ontavu/cams-go-utils/utils"
 )
@@ -30,6 +33,7 @@ const (
 	ErrLastAdministrator = utils.ConstError("the last Administrator has to stay")
 	ErrWeakPassword      = utils.ConstError("the password is too weak")
 	ErrLongPassword      = utils.ConstError("the password is too long")
+	ErrShortName         = utils.ConstError("the name of the user is too short")
 	ErrLongName          = utils.ConstError("the name of the user is too long")
 	ErrAnonymous         = utils.ConstError("no user can be Anonymous")
 )
@@ -69,9 +73,11 @@ func (u User) GoString() string {
 func (u User) check() error {
 	switch {
 	case u.Name == "":
-		return fmt.Errorf("%w: a user without a name", ErrBadSetting)
+		return fmt.Errorf("%w: it is empty", ErrShortName)
 	case len(u.Name) > MaxUserNameLen:
 		return fmt.Errorf("%w: %s: want at most %d bytes", ErrLongName, quote(u.Name), MaxUserNameLen)
+	case !utf8.ValidString(u.Name) || strings.ContainsFunc(u.Name, unicode.IsControl):
+		return fmt.Errorf("%w: user %s: want a name in UTF-8, without control characters", ErrBadSetting, quote(u.Name))
 	case u.Level == LevelAnonymous:
 		return fmt.Errorf("%w: %s", ErrAnonymous, quote(u.Name))
 	case u.Level != LevelAdministrator && u.Level != LevelOperator && u.Level != LevelUser:

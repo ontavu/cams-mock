@@ -204,7 +204,7 @@ func loadZone(posix string) *time.Location {
 // has nothing else to say: no transition, and one zone, which it has to have.
 func tzif(posix string) []byte {
 	block := slices.Concat(
-		[]byte("TZif3"), make([]byte, 15), // version 3, for the hours of a rule beyond a day
+		[]byte("TZif3"), make([]byte, 15), // version 3, as the format asks for hours beyond a day
 		make([]byte, 4*4), // no indicator, leap second nor transition
 		[]byte{0, 0, 0, 1, 0, 0, 0, byte(len(noName) + 1)}, // one zone, and the size of its name
 		make([]byte, 6), // the zone: no offset, not summer time, its name the first
@@ -275,7 +275,8 @@ func changesAfter(now time.Time) []time.Time {
 	var changes []time.Time
 	last := now.AddDate(ruleYears, 0, 0)
 	for t := now; ; {
-		_, next := t.ZoneBounds()
+		_, end := t.ZoneBounds()
+		next := nextBound(t, end)
 		if next.IsZero() || next.After(last) {
 			return changes
 		}
@@ -285,6 +286,20 @@ func changesAfter(now time.Time) []time.Time {
 		}
 		t = next
 	}
+}
+
+// nextBound is the end of the zone in force at t, from the end that
+// Time.ZoneBounds gives, zero when there is none. Before Go 1.27.5, that counts 365
+// days in every year of a zone that goes by its rule: on the last day of a leap
+// year the end is not after t, and the true one, that of the year, is 24 hours
+// later. Whoever walks from one end to the next would stay there for ever.
+//
+// It has no use left once go.mod asks for Go 1.27.5 or later.
+func nextBound(t, end time.Time) time.Time {
+	if end.IsZero() || end.After(t) {
+		return end
+	}
+	return end.Add(24 * time.Hour)
 }
 
 // rule writes the day of the year and the hour at which all of changes fall, in

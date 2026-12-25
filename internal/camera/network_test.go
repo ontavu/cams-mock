@@ -45,6 +45,8 @@ func TestNetwork_Initial(t *testing.T) {
 		{"the_porch", "cams.lan", "cams-mock", v4(), camera.IPv6{DHCP: "Off"}},
 		{"porch-", "cams.lan", "cams-mock", v4(), camera.IPv6{DHCP: "Off"}},
 		{"192.0.2.7", "cams.lan", "cams-mock", v4(), camera.IPv6{DHCP: "Off"}},
+		{"42", "cams.lan", "42", v4(), camera.IPv6{DHCP: "Off"}},
+		{"cam.2", "cams.lan", "cam.2", v4(), camera.IPv6{DHCP: "Off"}},
 	} {
 		t.Run(tc.name+" at "+tc.host, func(t *testing.T) {
 			c := newCamera(t, func(s *camera.Spec) { s.Name, s.Host = tc.name, tc.host })
@@ -141,10 +143,16 @@ func TestUpdateNetwork_Hostname(t *testing.T) {
 		{"the porch", false},
 		{"porch\n", false},
 		{"entrée", false},
-		// RFC 1123 section 2.1: the last label of a name is alphabetic, which tells
-		// it from an address.
+		// RFC 1123 section 2.1: a label may be all digits, but a name never has the
+		// form of an address, #.#.#.#, valid or not.
+		{"12345", true},
+		{"cam.2", true},
+		{"1.2.3", true},
+		{"1.2.3.4.5", true},
+		{"1.2.3.4a", true},
+		{"a1.2.3.4", true},
 		{"192.0.2.256", false},
-		{"42", false},
+		{"256.1.1.1", false},
 	} {
 		for field, set := range map[string]func(*camera.Network){
 			"hostname":      func(n *camera.Network) { n.Hostname = tc.name },

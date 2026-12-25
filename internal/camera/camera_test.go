@@ -188,7 +188,12 @@ func read(c *camera.Camera) *getters {
 // snapshot is a camera as text, which shares nothing with it.
 func snapshot(t testing.TB, c *camera.Camera) string {
 	t.Helper()
-	text, err := json.Marshal(read(c))
+	return read(c).text(t)
+}
+
+func (g *getters) text(t testing.TB) string {
+	t.Helper()
+	text, err := json.Marshal(g)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -281,6 +286,9 @@ func TestIdentity(t *testing.T) {
 	c := newCamera(t, func(s *camera.Spec) { s.UUID = "URN:UUID:" + uuid.UUID(strings.ToUpper(string(id))) })
 	if c.Name() != "lab-1" || c.UUID() != id || c.Version() != "v1.2.3" {
 		t.Errorf("Name() = %q, UUID() = %q, Version() = %q", c.Name(), c.UUID(), c.Version())
+	}
+	if got := newCamera(t, func(s *camera.Spec) { s.Version = "v2" }).Version(); got != "v2" {
+		t.Errorf("Version() = %q, want that of the Spec, v2", got)
 	}
 	if c.Down() || !c.Discoverable() {
 		t.Errorf("at the start, Down() = %v, Discoverable() = %v", c.Down(), c.Discoverable())
@@ -380,7 +388,7 @@ func TestNew_Refused(t *testing.T) {
 		profiles("17 profiles", camera.ErrTooManyProfiles, manyProfiles(17, jpeg)),
 		profiles("16 profiles, and the JPEG one", camera.ErrTooManyProfiles, manyProfiles(16, large)),
 
-		users("a user without a name", camera.ErrBadSetting, camera.User{Password: password, Level: camera.LevelUser}),
+		users("a user without a name", camera.ErrShortName, camera.User{Password: password, Level: camera.LevelUser}),
 		users("a user without a password", camera.ErrWeakPassword, camera.User{Name: "a", Level: camera.LevelUser}),
 		users("a user without a level", camera.ErrBadSetting, camera.User{Name: "a", Password: password}),
 		users("an anonymous user", camera.ErrAnonymous,
@@ -620,26 +628,46 @@ func TestRun_EndedContext(t *testing.T) {
 	})
 }
 
+// bothDefaults runs f on a new camera, for a hard factory default and for a soft
+// one. Called before that, wanted gives the camera as it has to be after: as it was
+// made, but with the network of now when the factory default is soft.
+func bothDefaults(t *testing.T, f func(t *testing.T, c *camera.Camera, hard bool, wanted func() string)) {
+	for name, hard := range map[string]bool{"hard": true, "soft": false} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c := newCamera(t, withAudio)
+				made := read(c)
+				f(t, c, hard, func() string {
+					want := *made
+					if !hard {
+						want.Network = c.Network()
+					}
+					return want.text(t)
+				})
+			})
+		})
+	}
+}
+
 func TestFactoryDefault(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		c := newCamera(t, withAudio)
+	bothDefaults(t, func(t *testing.T, c *camera.Camera, hard bool, wanted func() string) {
 		initial := snapshot(t, c)
 		defer run(c)()
 		// Twice, for the state restored to be another than the one just changed.
 		for range 2 {
 			changeAll(t, c)
-			if snapshot(t, c) == initial {
-				t.Fatal("the test changed nothing")
+			want, version := wanted(), c.MetadataVersion()
+			if snapshot(t, c) == want || (want == initial) != hard {
+				t.Fatal("the test did not change all that it has to")
 			}
-			version := c.MetadataVersion()
 			seen := watch(c)
 
-			c.FactoryDefault()
+			c.FactoryDefault(hard)
 			if !c.Down() {
 				t.Error("Down() = false just after FactoryDefault")
 			}
-			if got := snapshot(t, c); got != initial {
-				t.Errorf("after FactoryDefault\n     %s\nwant %s", got, initial)
+			if got := snapshot(t, c); got != want {
+				t.Errorf("after FactoryDefault\n     %s\nwant %s", got, want)
 			}
 			if got := c.MetadataVersion(); got != version+1 {
 				t.Errorf("MetadataVersion() = %d, want %d", got, version+1)
@@ -654,7 +682,7 @@ func TestFactoryDefault(t *testing.T) {
 
 		// The scopes are those of the start: the version stays.
 		version := c.MetadataVersion()
-		c.FactoryDefault()
+		c.FactoryDefault(hard)
 		if got := c.MetadataVersion(); got != version {
 			t.Errorf("MetadataVersion() = %d without a change of scopes, want %d", got, version)
 		}
@@ -662,17 +690,15 @@ func TestFactoryDefault(t *testing.T) {
 }
 
 func TestFactoryDefault_WhileDown(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		c := newCamera(t, withAudio)
-		initial := snapshot(t, c)
+	bothDefaults(t, func(t *testing.T, c *camera.Camera, hard bool, wanted func() string) {
 		changeAll(t, c)
-		seen := watch(c)
+		want, seen := wanted(), watch(c)
 		defer run(c)()
 		c.Reboot()
 		time.Sleep(3 * time.Second)
-		c.FactoryDefault()
-		if got := snapshot(t, c); got != initial {
-			t.Errorf("after FactoryDefault\n     %s\nwant %s", got, initial)
+		c.FactoryDefault(hard)
+		if got := snapshot(t, c); got != want {
+			t.Errorf("after FactoryDefault\n     %s\nwant %s", got, want)
 		}
 		time.Sleep(2 * time.Second)
 		synctest.Wait()
@@ -683,6 +709,59 @@ func TestFactoryDefault_WhileDown(t *testing.T) {
 		synctest.Wait()
 		seen.want(t, wentDown, cameUp)
 	})
+}
+
+// Whatever a client sends, it makes no error long, nor puts a line of its own in
+// a log.
+func TestErrors_QuoteTheClient(t *testing.T) {
+	hostile := "a\nb " + strings.Repeat("c", 1<<16)
+	addr := netip.MustParseAddr("fe80::1").WithZone(hostile)
+	c := newCamera(t, withAudio)
+	network := func(change func(*camera.Network)) error {
+		return c.UpdateNetwork(func(n *camera.Network) error { change(n); return nil })
+	}
+	video, audio, source := c.VideoEncoders()[0], c.AudioEncoders()[0], c.SourceConfigs(camera.SlotVideoSource)[0]
+	video.Mode.Codec, audio.Mode.Codec, source.Source = camera.Codec(hostile), camera.Codec(hostile), hostile
+	_, profile := c.Profile(hostile)
+	_, name := c.CreateProfile(hostile, "")
+	_, token := c.CreateProfile("", hostile)
+	for what, err := range map[string]error{
+		"a profile":                 profile,
+		"the name of a profile":     name,
+		"the token of a profile":    token,
+		"a profile to delete":       c.DeleteProfile(hostile),
+		"a profile to change":       c.Detach(hostile, camera.SlotMetadata),
+		"a configuration to attach": c.Attach("main", camera.SlotMetadata, hostile),
+		"a source configuration":    c.SetSourceConfig(camera.SlotVideoSource, camera.SourceConfig{Token: hostile}),
+		"a source":                  c.SetSourceConfig(camera.SlotVideoSource, source),
+		"a video encoder":           c.SetVideoEncoder(camera.VideoEncoder{Token: hostile}),
+		"a video codec":             c.SetVideoEncoder(video),
+		"an audio encoder":          c.SetAudioEncoder(camera.AudioEncoder{Token: hostile}),
+		"an audio codec":            c.SetAudioEncoder(audio),
+		"metadata":                  c.SetMetadata(camera.Metadata{Token: hostile}),
+		"the name of metadata":      c.SetMetadata(camera.Metadata{Token: "metadata", Name: hostile}),
+		"a scope":                   c.AddScopes([]string{hostile}),
+		"a scope to remove":         c.RemoveScopes([]string{hostile}),
+		"a new user":                c.CreateUsers([]camera.User{user(hostile, camera.LevelUser)}),
+		"a user on two lines":       c.CreateUsers([]camera.User{user("a\nb", camera.LevelUser)}),
+		"a level":                   c.CreateUsers([]camera.User{user("a", camera.Level(hostile))}),
+		"a user to delete":          c.DeleteUsers([]string{hostile}),
+		"a zone":                    c.SetClock(time.Time{}, camera.Clock{Zone: hostile}),
+		"a hostname":                network(func(n *camera.Network) { n.Hostname = hostile }),
+		"a search domain":           network(func(n *camera.Network) { n.DNS.Search = []string{hostile} }),
+		"an NTP server":             network(func(n *camera.Network) { n.NTP.Servers = []string{hostile} }),
+		"a DNS server":              network(func(n *camera.Network) { n.DNS.Servers = []netip.Addr{addr} }),
+		"a gateway":                 network(func(n *camera.Network) { n.Gateways = []netip.Addr{addr} }),
+		"a MAC":                     network(func(n *camera.Network) { n.Interfaces[0].MAC = hostile }),
+		"a word for DHCP":           network(func(n *camera.Network) { n.Interfaces[0].IPv6.DHCP = hostile }),
+		"a protocol":                network(func(n *camera.Network) { n.Protocols[0].Name = hostile }),
+	} {
+		if err == nil {
+			t.Errorf("%s: accepted", what)
+		} else if text := err.Error(); len(text) > 300 || strings.Contains(text, "\n") {
+			t.Errorf("%s: an error of %d bytes: %.100q", what, len(text), text)
+		}
+	}
 }
 
 // Callbacks are called in the order they were registered, by the goroutine that
@@ -760,7 +839,7 @@ func TestCopies(t *testing.T) {
 	refused(t, c, before, err, failed)
 
 	// The state at the start, which FactoryDefault restores.
-	c.FactoryDefault()
+	c.FactoryDefault(true)
 	scramble(reflect.ValueOf(read(c)))
 	if got := snapshot(t, c); got != initial {
 		t.Errorf("after FactoryDefault\n     %s\nwant %s", got, initial)
@@ -831,7 +910,7 @@ func TestConcurrent(t *testing.T) {
 			})
 			if i < 2 {
 				loop(func(int) { c.Reboot() })
-				loop(func(int) { c.FactoryDefault() })
+				loop(func(n int) { c.FactoryDefault(n%2 == 0) })
 			}
 		}
 		all.Wait()

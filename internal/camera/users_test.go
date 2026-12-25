@@ -65,7 +65,9 @@ func TestUsers(t *testing.T) {
 			t.Errorf("User(%q) = %v, %v", name, got, ok)
 		}
 	}
-	longest := camera.User{Name: strings.Repeat("n", 64), Password: strings.Repeat("p", 128), Level: camera.LevelUser}
+	// A password may hold anything.
+	longest := camera.User{Name: strings.Repeat("é ", 21) + "n", Password: strings.Repeat("p\n\xff\x00", 32),
+		Level: camera.LevelUser}
 	must(t, c.CreateUsers([]camera.User{longest}))
 	want(a, longest)
 
@@ -123,9 +125,18 @@ func TestUsers_Refused(t *testing.T) {
 			refused(t, c, before, c.CreateUsers([]camera.User{good, u}), tc.want)
 		})
 	}
-	refused(t, c, before, c.CreateUsers([]camera.User{good, user("", camera.LevelUser)}), camera.ErrBadSetting)
-	long := strings.Repeat("n", 65)
-	refused(t, c, before, c.CreateUsers([]camera.User{good, user(long, camera.LevelUser)}), camera.ErrLongName)
+	for name, want := range map[string]error{
+		"":                      camera.ErrShortName,
+		strings.Repeat("n", 65): camera.ErrLongName,
+		"a\nb":                  camera.ErrBadSetting, // as &#10; in a request
+		"a\x7f":                 camera.ErrBadSetting,
+		"a\u0085":               camera.ErrBadSetting,
+		"a\xff":                 camera.ErrBadSetting,
+	} {
+		t.Run(fmt.Sprintf("the name %.8q", name), func(t *testing.T) {
+			refused(t, c, before, c.CreateUsers([]camera.User{good, user(name, camera.LevelUser)}), want)
+		})
+	}
 
 	// What is quoted of a client's name is bounded.
 	err := c.DeleteUsers([]string{strings.Repeat("n", 1<<16)})
