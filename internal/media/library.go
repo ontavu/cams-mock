@@ -13,7 +13,6 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-// Package uuid makes and reads the UUIDs of RFC 9562.
 package media
 
 import (
@@ -50,6 +49,18 @@ const maxFileSize = 64 << 20
 
 // acceptedCodecs is what an error says that a file may hold.
 const acceptedCodecs = "one video track, H.264, H.265 or MJPEG, and at most one audio track, AAC"
+
+// What an error says to do with a file that is refused for what it is made of.
+const (
+	// rewrite keeps one picture and one sound, without the tracks that ffmpeg
+	// makes of subtitles, chapters and time codes. What a copy cannot change, such
+	// as the codec or the number of slices, takes the second command.
+	rewrite = "rewrite it with ffmpeg -i in.mp4 -sn -map_chapters -1 -write_tmcd 0 -c copy out.mp4, " +
+		"or, if that is refused too, " +
+		"with -c:v libx264 -pix_fmt yuv420p -bf 0 -c:a aac -ac 2 in place of -c copy"
+
+	reencodeAudio = "encode its sound with ffmpeg -i in.mp4 -c:v copy -c:a aac -ac 2 out.mp4"
+)
 
 // Clip is what one camera or more play: a scene, in one variant or more.
 type Clip struct {

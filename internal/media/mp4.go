@@ -13,12 +13,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-// Package uuid makes and reads the UUIDs of RFC 9562.
 package media
 
 import (
 	"bytes"
-	"encoding/binary"
 	"fmt"
 	"strings"
 	"time"
@@ -26,6 +24,7 @@ import (
 	"github.com/bluenviron/gortsplib/v5/pkg/format"
 	"github.com/bluenviron/mediacommon/v2/pkg/codecs/h264"
 	"github.com/bluenviron/mediacommon/v2/pkg/codecs/h265"
+	"github.com/bluenviron/mediacommon/v2/pkg/codecs/mpeg4audio"
 	"github.com/bluenviron/mediacommon/v2/pkg/formats/mp4/codecs"
 	"github.com/bluenviron/mediacommon/v2/pkg/formats/pmp4"
 )
@@ -38,6 +37,10 @@ const (
 	// maxRate is the most frames a second, on average: more is a loop without
 	// pause, not a clip.
 	maxRate = 240
+
+	// minPicture is the least time a picture shows. It is not 1/maxRate, which is
+	// an average: 240 a second in units of 1/600 s last 2 and 3 units in turn.
+	minPicture = time.Millisecond
 
 	// maxSide is the longest side of a picture at the highest level of H.265,
 	// 6.2 (ITU-T H.265 table A.8), and more than that of H.264. An SPS that crops
@@ -69,7 +72,7 @@ func loadMP4(data []byte, standard huffmanTables) (tracks mp4Tracks, err error) 
 	// sizes. Only reading the boxes as it does would tell such a file.
 	defer func() {
 		if r := recover(); r != nil {
-			tracks, err = mp4Tracks{}, fmt.Errorf("%w: %s: %v", ErrBadMP4, panicked, r)
+			tracks, err = mp4Tracks{}, fmt.Errorf("%w: %s: %v: %s", ErrBadMP4, panicked, r, rewrite)
 		}
 	}()
 	if tracks, err = parseMP4(data); err != nil {
@@ -92,14 +95,13 @@ func loadMP4(data []byte, standard huffmanTables) (tracks mp4Tracks, err error) 
 // parseMP4 splits a file into its tracks, which are views of data.
 func parseMP4(data []byte) (mp4Tracks, error) {
 	var tracks mp4Tracks
-	if isFragmented(data) {
-		return tracks, fmt.Errorf("%w: rewrite it with "+
-			"ffmpeg -i in.mp4 -c copy -movflags +faststart out.mp4", ErrFragmented)
+	if err := checkBoxes(data); err != nil {
+		return tracks, err
 	}
 	src := &locator{Reader: bytes.NewReader(data)}
 	var file pmp4.Presentation
 	if err := file.Unmarshal(src); err != nil {
-		return tracks, fmt.Errorf("%w: %w", ErrBadMP4, err)
+		return tracks, fmt.Errorf("%w: %w: %s", ErrBadMP4, err, rewrite)
 	}
 	for _, in := range file.Tracks {
 		place, kind := &tracks.audio, "audio"
@@ -107,7 +109,7 @@ func parseMP4(data []byte) (mp4Tracks, error) {
 			place, kind = &tracks.video, "video"
 		}
 		if *place != nil {
-			return tracks, fmt.Errorf("%w: it has a second %s track, want %s", ErrCodec, kind, acceptedCodecs)
+			return tracks, fmt.Errorf("%w: it has a second %s track, want %s: %s", ErrCodec, kind, acceptedCodecs, rewrite)
 		}
 		track, err := newTrack(data, src, in)
 		if err != nil {
@@ -116,39 +118,6 @@ func parseMP4(data []byte) (mp4Tracks, error) {
 		*place = track
 	}
 	return tracks, nil
-}
-
-// isFragmented looks for what makes a file a fragmented one: a moof among its
-// outer boxes, or an mvex in its moov, which announces them. ISO/IEC 14496-12
-// sections 8.8.1 and 8.8.4. The error of pmp4 for such a file is told from its
-// others by the text alone.
-func isFragmented(data []byte) bool {
-	return hasBox(data, "moof") || hasBox(findBox(data, "moov"), "mvex")
-}
-
-func hasBox(data []byte, name string) bool { return findBox(data, name) != nil }
-
-// findBox gives the content of the first box called name among those that data
-// is made of, one after the other, and nil when there is none: ISO/IEC 14496-12
-// section 4.2.
-func findBox(data []byte, name string) []byte {
-	for len(data) >= 8 {
-		size, header := uint64(binary.BigEndian.Uint32(data)), uint64(8)
-		if size == 1 && len(data) >= 16 { // the size is after the name, on 64 bits
-			size, header = binary.BigEndian.Uint64(data[8:]), 16
-		}
-		if size == 0 { // the last box, up to the end
-			size = uint64(len(data))
-		}
-		if size < header || size > uint64(len(data)) {
-			return nil // not a box
-		}
-		if string(data[4:8]) == name {
-			return data[header:size]
-		}
-		data = data[size:]
-	}
-	return nil
 }
 
 // locator is a reader that remembers where it was last sent. pmp4 seeks to each
@@ -185,10 +154,13 @@ func newTrack(data []byte, src *locator, in *pmp4.Track) (*Track, error) {
 	case *codecs.MJPEG:
 		track.Codec = JPEG // its frames tell its size
 	case *codecs.MPEG4Audio:
+		if err := checkAAC(c.Config); err != nil {
+			return nil, err
+		}
 		track.Codec, track.SampleRate, track.AAC = AAC, c.Config.SampleRate, &c.Config
 	default:
-		return nil, fmt.Errorf("%w: it is %s, want %s", ErrCodec,
-			strings.TrimPrefix(fmt.Sprintf("%T", c), "*codecs."), acceptedCodecs)
+		return nil, fmt.Errorf("%w: it is %s, want %s: %s", ErrCodec,
+			strings.TrimPrefix(fmt.Sprintf("%T", c), "*codecs."), acceptedCodecs, rewrite)
 	}
 	if err := track.readFrames(src, in); err != nil {
 		return nil, err
@@ -208,6 +180,23 @@ func newTrack(data []byte, src *locator, in *pmp4.Track) (*Track, error) {
 		track.FPS = float64(len(track.Frames)) / track.Length.Seconds()
 	}
 	return track, nil
+}
+
+// checkAAC refuses the AAC-LC that the SDP of its stream would describe wrongly:
+// under SBR or PS it has two rates, and a channel configuration of 0 means a
+// layout in a PCE, which is lost. mpeg4audio reads no other object type, and no
+// configuration over 7: checkEntry refuses these. SBR that is announced after
+// the configuration, for the decoders that know it, is not read: the SDP then
+// describes the AAC-LC that all of them play.
+func checkAAC(c mpeg4audio.AudioSpecificConfig) error {
+	if c.ExtensionType != 0 {
+		return fmt.Errorf("%w: it is HE-AAC, want AAC-LC: %s", ErrCodec, reencodeAudio)
+	}
+	if c.ChannelConfig == 0 {
+		return fmt.Errorf("%w: it is AAC with a channel layout of its own (configuration 0), "+
+			"want a standard one: %s", ErrCodec, reencodeAudio)
+	}
+	return nil
 }
 
 func isSide(n int) bool { return n > 0 && n <= maxSide }
@@ -242,6 +231,27 @@ func (t *Track) readFrames(src *locator, in *pmp4.Track) error {
 	if uint64(len(t.Frames))*uint64(in.TimeScale) > maxRate*ticks {
 		return fmt.Errorf("%w: it has %d frames in %v, want at most %d a second",
 			ErrTooShort, len(t.Frames), t.Length, maxRate)
+	}
+	return t.checkTimes(in.Codec.IsVideo())
+}
+
+// checkTimes refuses a frame that is due at the same instant as the next one, or
+// as the first of the next loop. The rate, an average, does not tell.
+func (t *Track) checkTimes(video bool) error {
+	// The last unit of sound is cut to what is left, however little.
+	least := time.Duration(1)
+	if video {
+		least = minPicture
+	}
+	for i, frame := range t.Frames {
+		next := t.Length
+		if i+1 < len(t.Frames) {
+			next = t.Frames[i+1].At
+		}
+		if lasts := next - frame.At; lasts < least {
+			return fmt.Errorf("%w: frame %d lasts %v, want %v or more: "+
+				"encode it at a constant rate, as ffmpeg does with -r 25 -bf 0", ErrTooShort, i, lasts, least)
+		}
 	}
 	return nil
 }
@@ -296,7 +306,7 @@ func (t *Track) inspect(i int) error {
 func accessUnit(payload []byte) ([][]byte, error) {
 	var units h264.AVCC
 	if err := units.Unmarshal(payload); err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrBadStream, err)
+		return nil, fmt.Errorf("%w: %w: %s", ErrBadStream, err, rewrite)
 	}
 	return units, nil
 }

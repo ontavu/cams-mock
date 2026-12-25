@@ -13,11 +13,11 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-// Package uuid makes and reads the UUIDs of RFC 9562.
 package media
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"image"
 	"image/jpeg"
@@ -34,6 +34,7 @@ import (
 	"github.com/bluenviron/gortsplib/v5/pkg/format"
 	"github.com/bluenviron/gortsplib/v5/pkg/format/rtpmjpeg"
 	"github.com/bluenviron/mediacommon/v2/pkg/codecs/h264"
+	"github.com/bluenviron/mediacommon/v2/pkg/codecs/mpeg4audio"
 	"github.com/bluenviron/mediacommon/v2/pkg/formats/mp4/codecs"
 	"github.com/bluenviron/mediacommon/v2/pkg/formats/pmp4"
 )
@@ -177,15 +178,28 @@ func TestBuiltin(t *testing.T) {
 }
 
 func checkBuiltin(t *testing.T, v *Track) {
-	frames, gop, params := 250, 25, map[Codec]int{H264: 2, H265: 3}[v.Codec]
+	frames, gop := 250, 25
 	if v.Codec == JPEG {
 		frames, gop = 100, 1
 	}
 	if v.Length != 10*time.Second || len(v.Frames) != frames || v.FPS != float64(frames)/10 {
 		t.Errorf("%v, %d frames, %v a second", v.Length, len(v.Frames), v.FPS)
 	}
-	if len(v.Params) != params || v.SampleRate != 0 || v.AAC != nil {
-		t.Errorf("%d parameter sets, sound at %d Hz, %v", len(v.Params), v.SampleRate, v.AAC)
+	if v.SampleRate != 0 || v.AAC != nil {
+		t.Errorf("sound at %d Hz, %v", v.SampleRate, v.AAC)
+	}
+	// In the order the RTSP server takes them: ITU-T H.264 table 7-1, H.265 table 7-1.
+	want := map[Codec][]byte{H264: {7, 8}, H265: {32, 33, 34}}[v.Codec]
+	var got []byte
+	for _, unit := range v.Params {
+		if v.Codec == H264 {
+			got = append(got, unit[0]&0x1F)
+		} else {
+			got = append(got, unit[0]>>1&0x3F)
+		}
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("parameter sets of types %d, want %d", got, want)
 	}
 	for i, f := range v.Frames {
 		if f.Key != (i%gop == 0) {
@@ -472,7 +486,15 @@ func refusedRows(t *testing.T) []refused {
 	// ffmpeg -movflags frag_keyframe makes no moof for a clip of one key frame.
 	file("fragmented, by its moov alone", ErrFragmented, pieces[:moof], "ffmpeg", "-c copy")
 	file("fragmented, by a moof alone", ErrFragmented, pieces[moof:], "ffmpeg", "-c copy")
-	file("two tables of chunks, on which pmp4 panics", ErrBadMP4, twoTablesOfChunks(t), panicked)
+	long := append([]byte{0, 0, 0, 1, 'f', 'r', 'e', 'e', 0, 0, 0, 0, 0, 0, 0, 20}, 1, 2, 3, 4)
+	file("fragmented, after a box with a size of 64 bits", ErrFragmented, slices.Concat(long, pieces[moof:]))
+	toTheEnd := slices.Clone(pieces[moof:])
+	binary.BigEndian.PutUint32(toTheEnd, 0)
+	file("fragmented, by a moof of size 0, up to the end", ErrFragmented, toTheEnd)
+	advised := func(words ...string) []string {
+		return append(words, "ffmpeg -i in.mp4", "-c copy", "-c:v libx264", "-c:a aac")
+	}
+	file("two tables of chunks, on which pmp4 panics", ErrBadMP4, twoTablesOfChunks(t), advised(panicked)...)
 
 	// What the file says of its samples.
 	noPlace := withTable(t, mp4File(t, video10()), "stsc", table("stsc", 0))
@@ -484,18 +506,63 @@ func refusedRows(t *testing.T) []refused {
 	overlap = withTable(t, overlap, "stco", table("stco", 2, 0, 0))
 	file("samples that overlap", ErrBadMP4, overlap, "more than the file")
 
+	const bound = 1 << 19 // the most frames in a file
+	file("more frames than are read, in two entries", ErrTooLong,
+		withTable(t, mp4File(t, video10()), "stts", table("stts", 2, bound/2, 40, bound/2+1, 40)), "524289", "524288")
+	file("more frames than are read, in two tracks", ErrTooLong,
+		frameCounts(t, mp4File(t, video10(), take(tone, 0, 10)), bound/2, bound/2+1), "524289", "524288")
+	file("as many frames as are read, and not there", ErrBadMP4, frameCounts(t, mp4File(t, video10()), bound))
+
+	// What a sample entry is called, and what pmp4 cannot read of one.
+	file("a track of time code beside the picture", ErrCodec,
+		renamed(t, mp4File(t, video10(), video10()), "avc1", "tmcd"), advised(`"tmcd"`)...)
+	file("a picture in an entry that is not known, alone", ErrCodec,
+		renamed(t, mp4File(t, video10()), "avc1", "avc3"), advised(`"avc3"`)...)
+	file("an entry with a name that would spoil the log", ErrCodec,
+		renamed(t, mp4File(t, video10()), "avc1", "\x1b[2\n"), advised(`"\x1b[2\n"`)...)
+	file("a sound described where only QuickTime looks", ErrBadMP4,
+		renamed(t, mp4File(t, video10(), take(tone, 0, 10)), "esds", "wave"), advised()...)
+
 	// What the tracks are.
 	accepted := []string{"H.264", "H.265", "MJPEG", "AAC"}
 	vp9 := video10()
 	vp9.Codec = &codecs.VP9{Width: 640, Height: 360, BitDepth: 8}
-	tracks("VP9", ErrCodec, one(vp9), append(accepted, "VP9")...)
+	tracks("VP9", ErrCodec, one(vp9), advised(append(accepted, `"vp09"`)...)...)
 	opus := take(tone, 0, 10)
 	opus.Codec = &codecs.Opus{ChannelCount: 1}
-	tracks("Opus", ErrCodec, []*pmp4.Track{video10(), opus}, append(accepted, "Opus")...)
-	tracks("two pictures", ErrCodec, []*pmp4.Track{video10(), video10()}, "second video")
+	tracks("Opus", ErrCodec, []*pmp4.Track{video10(), opus}, advised(append(accepted, `"Opus"`)...)...)
+	mp3 := take(tone, 0, 10)
+	mp3.Codec = &codecs.MPEG1Audio{SampleRate: 48000, ChannelCount: 2} // in an mp4a too
+	tracks("MP3", ErrCodec, []*pmp4.Track{video10(), mp3}, advised(append(accepted, "MPEG1Audio")...)...)
+	tracks("two pictures", ErrCodec, []*pmp4.Track{video10(), video10()}, advised("second video")...)
 	tracks("two sounds", ErrCodec,
-		[]*pmp4.Track{video10(), take(tone, 0, 10), take(tone, 0, 10)}, "second audio")
+		[]*pmp4.Track{video10(), take(tone, 0, 10), take(tone, 0, 10)}, advised("second audio")...)
 	tracks("sound alone", ErrCodec, one(take(tone, 0, 10)), "no video")
+
+	// AAC of another kind than LC with 1 to 7 as its channels, which the SDP
+	// would describe wrongly.
+	stereo := mpeg4audio.AudioSpecificConfig{Type: 2, SampleRate: 48000, ChannelConfig: 2, ChannelCount: 2}
+	unlaid := mp4File(t, video10(), aacTrack(t, stereo))
+	unlaid[configAt(t, unlaid, stereo)+1] &^= 0x78 // the channels: ISO/IEC 14496-3 section 1.6.2.1
+	file("AAC of channels laid out by its stream", ErrCodec, unlaid, "channel", "-c:a aac -ac 2")
+	ltp := mpeg4audio.AudioSpecificConfig{Type: 4, SampleRate: 48000, ChannelConfig: 2, ChannelCount: 2}
+	untold := mp4File(t, video10(), aacTrack(t, ltp))
+	untold[configAt(t, untold, ltp)-5] = 0x14 // the tag of its descriptor, before a size of four bytes
+	file("AAC of a configuration under another tag", ErrBadMP4, untold, advised()...)
+	for name, bad := range map[string]struct {
+		config mpeg4audio.AudioSpecificConfig
+		says   string
+	}{
+		"SBR": {mpeg4audio.AudioSpecificConfig{
+			Type: 2, SampleRate: 22050, ChannelConfig: 2, ChannelCount: 2, ExtensionType: 5, ExtensionSampleRate: 44100,
+		}, "HE-AAC"},
+		"PS": {mpeg4audio.AudioSpecificConfig{
+			Type: 2, SampleRate: 22050, ChannelConfig: 1, ChannelCount: 1, ExtensionType: 29, ExtensionSampleRate: 44100,
+		}, "HE-AAC"},
+		"another object type": {ltp, "object type: 4"},
+	} {
+		tracks("AAC of "+name, ErrCodec, []*pmp4.Track{video10(), aacTrack(t, bad.config)}, bad.says, "-c:a aac -ac 2")
+	}
 
 	// Order and times.
 	reordered := video10()
@@ -510,6 +577,24 @@ func refusedRows(t *testing.T) []refused {
 	tracks("one picture", ErrTooShort, one(take(video, 0, 1)), "1 frame")
 	tracks("no duration", ErrTooShort, one(setDurations(video10(), 0)))
 	tracks("over 240 frames a second", ErrTooShort, one(setDurations(video10(), 4)), "240")
+	lasting := func(track *pmp4.Track, scale, others, duration uint32, frames ...int) *pmp4.Track {
+		track.TimeScale = scale
+		setDurations(track, others)
+		for _, i := range frames {
+			track.Samples[i].Duration = duration
+		}
+		return track
+	}
+	tracks("a last picture of no duration", ErrTooShort,
+		one(lasting(video10(), 1000, 40, 0, 9)), "frame 9", "0s", "1ms", "-r 25")
+	tracks("a burst of pictures of no duration", ErrTooShort,
+		one(lasting(video10(), 1000, 40, 0, 4, 5, 6)), "frame 4", "0s", "1ms", "-r 25")
+	tracks("a picture of less than a millisecond", ErrTooShort,
+		one(lasting(video10(), 4000, 160, 3, 4)), "frame 4", "750µs", "1ms", "-r 25")
+	tracks("a unit of sound of no duration", ErrTooShort,
+		[]*pmp4.Track{video10(), lasting(take(tone, 0, 10), 1000, 64, 0, 4)}, "audio", "frame 4", "0s")
+	tracks("a unit of sound that rounds to no duration", ErrTooShort,
+		[]*pmp4.Track{video10(), lasting(take(tone, 0, 10), 4e9, 256e6, 1, 4)}, "audio", "frame 4", "0s")
 	tracks("one unit of sound", ErrTooShort, []*pmp4.Track{video10(), take(tone, 0, 1)}, "1 frame")
 	tracks("sound of no duration", ErrTooShort,
 		[]*pmp4.Track{video10(), setDurations(take(tone, 0, 10), 0)})
@@ -518,6 +603,7 @@ func refusedRows(t *testing.T) []refused {
 	tracks("136 years a frame, more than a Duration holds", ErrTooLong, one(endless))
 	day := setDurations(video10(), 8641*fixtureScale)
 	tracks("a day and ten seconds", ErrTooLong, one(day))
+	tracks("a day to the second", ErrTooLong, one(setDurations(video10(), 8640*fixtureScale)))
 
 	// Pictures.
 	tracks("H.264 cropped to less than nothing", ErrBadStream, one(h264Size(t, video10(), 1, 9)), "SPS")
@@ -571,8 +657,16 @@ func refusedRows(t *testing.T) []refused {
 			return segment(0xC4, s[4:14]...)
 		}), "Huffman"},
 		{"with 4:4:4 colours", edit(0xC0, func(s []byte) []byte { s[11] = 0x11; return s }), "-pix_fmt yuvj420p"},
-		{"whose colours take the tables of the luminance", edit(0xDA, func(s []byte) []byte {
-			s[8], s[10] = 0, 0
+		{"whose luminance takes the tables of the colours", edit(0xDA, func(s []byte) []byte {
+			s[6] = 0x11
+			return s
+		}), "Huffman"},
+		{"whose Cb takes the tables of the luminance", edit(0xDA, func(s []byte) []byte {
+			s[8] = 0
+			return s
+		}), "Huffman"},
+		{"whose Cr takes the tables of the luminance", edit(0xDA, func(s []byte) []byte {
+			s[10] = 0
 			return s
 		}), "Huffman"},
 		{"over 8 MB", append(slices.Clone(small), make([]byte, 8<<20)...), "bytes"},
@@ -595,6 +689,13 @@ func refusedRows(t *testing.T) []refused {
 		return b
 	})
 	tracks("a frame of empty units", ErrBadStream, one(empty), "frame 1")
+	sliced := setPayloads(t, video10(), func(i int, b []byte) []byte {
+		if i == 1 {
+			return bytes.Repeat([]byte{0, 0, 0, 1, 0x41}, 60)
+		}
+		return b
+	})
+	tracks("a frame of sixty slices", ErrBadStream, one(sliced), advised("frame 1", "60")...)
 	stub := setPayloads(t, take(hevc, 0, 10), func(i int, b []byte) []byte {
 		if i == 1 {
 			b = append(b, 0, 0, 0, 1, 0x40) // nothing but the packer looks for it

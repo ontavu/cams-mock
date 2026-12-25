@@ -13,7 +13,6 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-// Package uuid makes and reads the UUIDs of RFC 9562.
 // Package media holds the clips the cameras play, built into the binary or
 // given by the user as MP4 files. Each file is read once into memory, and split
 // into frames that are views of its bytes: every camera shares them.
@@ -49,7 +48,8 @@ type Frame struct {
 }
 
 // Track is one stream of pictures or of sound, played in a loop. It has two
-// frames or more, the first a key frame, and is never written to: it is shared.
+// frames or more, the first a key frame, each later than the one before and all
+// before Length. It is never written to: it is shared.
 type Track struct {
 	Codec         Codec
 	Width, Height int                             // of a picture, else zero
