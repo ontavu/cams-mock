@@ -1,0 +1,4 @@
+# Git takes a tone for text: it holds no zero byte.
+/internal/media/clips/*.mp4 binary
+/internal/media/clips/*.ulaw binary
+/internal/media/clips/*.alaw binary
