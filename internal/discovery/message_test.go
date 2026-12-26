@@ -109,6 +109,8 @@ func TestParse(t *testing.T) {
 			request{kind: probe, messageID: "x"}},
 		{"an escaped identifier", datagram("&lt;a&gt; &amp; b", `<d:Probe/>`),
 			request{kind: probe, messageID: "<a> & b"}},
+		{"white space in an identifier", datagram("a&#x9;&#xA;&#xD; b", `<d:Probe/>`),
+			request{kind: probe, messageID: "a\t\n\r b"}},
 		{"Resolve", datagram("x", resolveOf(" "+someone+"\n")),
 			request{kind: resolve, messageID: "x", endpoint: someone}},
 		// A type is known by its namespace, wherever its prefix is declared, and by the
@@ -145,6 +147,49 @@ func TestParse(t *testing.T) {
 				t.Fatalf("parse() = %q, %t, want %s", got, ok, want)
 			}
 		})
+	}
+}
+
+// White space is that of XML 1.0 section 2.3, space, tab, CR and LF. It is no part of an
+// identifier or of an address, and parts the items of a list. Whatever else Unicode has
+// for it is text: an answer has to repeat the identifier as its sender wrote it.
+func TestParse_WhiteSpace(t *testing.T) {
+	tds := func(local string) xml.Name { return xml.Name{Space: ns.Device, Local: local} }
+	for _, tc := range []struct {
+		space string // as on the wire
+		text  string // what it is when it is text
+	}{
+		{" ", ""}, {"\t", ""}, {"\n", ""}, {"&#x20;", ""}, {"&#x9;", ""}, {"&#xA;", ""}, {"&#xD;", ""},
+		{"&#xD;&#xA;\t ", ""},
+		{"&#x85;", "\u0085"}, {"\u0085", "\u0085"}, {"\u00a0", "\u00a0"}, {"\u2003", "\u2003"}, {"\u2028", "\u2028"},
+		{"\u3000", "\u3000"},
+	} {
+		list := func(a, b string) string { return tc.space + a + tc.space + b + tc.space }
+		types, scopes := []xml.Name{tds("a"), tds("b")}, []string{"a:a", "a:b"}
+		if tc.text != "" {
+			types = []xml.Name{{Local: "a" + tc.text + "tds:b" + tc.text}} // of a prefix that is not declared
+			scopes = []string{tc.text + "a:a" + tc.text + "a:b" + tc.text}
+		}
+		for _, part := range []struct {
+			name, in string
+			want     request
+		}{
+			{"MessageID", datagram(tc.space+"x"+tc.space, `<d:Probe/>`),
+				request{kind: probe, messageID: tc.text + "x" + tc.text}},
+			{"Types", datagram("x", `<d:Probe><d:Types>`+list("tds:a", "tds:b")+`</d:Types></d:Probe>`),
+				request{kind: probe, messageID: "x", types: types}},
+			{"Scopes", datagram("x", `<d:Probe><d:Scopes>`+list("a:a", "a:b")+`</d:Scopes></d:Probe>`),
+				request{kind: probe, messageID: "x", scopes: scopes}},
+			{"Address", datagram("x", resolveOf(tc.space+"urn:x"+tc.space)),
+				request{kind: resolve, messageID: "x", endpoint: tc.text + "urn:x" + tc.text}},
+		} {
+			t.Run(fmt.Sprintf("%s/%+q", part.name, tc.space), func(t *testing.T) {
+				got, ok := parse([]byte(part.in))
+				if want := fmt.Sprintf("%+q", part.want); !ok || fmt.Sprintf("%+q", got) != want {
+					t.Errorf("parse() = %+q, %t, want %s", got, ok, want)
+				}
+			})
+		}
 	}
 }
 
@@ -186,6 +231,9 @@ func TestParse_Dropped(t *testing.T) {
 		{"a MessageID too long", datagram(strings.Repeat("x", 129), `<d:Probe/>`)},
 		{"a MessageID too long once escaped", datagram(strings.Repeat("&amp;", 25)+"xxxx", `<d:Probe/>`)},
 		{"a MessageID that only the answer escapes", datagram(strings.Repeat(`"`, 26), `<d:Probe/>`)},
+		{"a MessageID too long with its tabs", datagram("x"+strings.Repeat("&#x9;", 25)+"xxx", `<d:Probe/>`)},
+		{"a MessageID too long with its line feeds", datagram("x"+strings.Repeat("\n", 25)+"xxx", `<d:Probe/>`)},
+		{"a MessageID too long with its carriage returns", datagram("x"+strings.Repeat("&#xD;", 25)+"xxx", `<d:Probe/>`)},
 		{"the MessageID in a Header of another", strings.ReplaceAll(good, "s:Header", "d:Header")},
 		{"the Probe in a Body of another", strings.ReplaceAll(good, "s:Body", "d:Body")},
 		{"the Resolve of another", strings.ReplaceAll(datagram("x", resolveOf("urn:x")), "d:Resolve", "wsa:Resolve")},
@@ -216,6 +264,8 @@ func TestParse_Dropped(t *testing.T) {
 		{"another encoding", `<?xml version="1.0" encoding="UTF-16"?>` + good},
 		{"text before the envelope", "x" + good},
 		{"text after the envelope", good + "x"},
+		{"a space that is not of XML before the envelope", "\u00a0" + good},
+		{"a space that is not of XML after the envelope", good + "\u0085"},
 		{"a second envelope", good + good},
 		{"a comment after the envelope", good + "<!-- -->"},
 		{"a zero after the envelope", good + "\x00"},
@@ -230,20 +280,25 @@ func TestParse_Dropped(t *testing.T) {
 }
 
 // longestIDs are the longest identifiers of a request, as they come: each takes 128
-// bytes in an answer, which writes a quote as &#34;.
+// bytes in an answer, which writes a quote as &#34; and a line feed as &#xA;.
 var longestIDs = []string{
 	strings.Repeat("x", 128),
 	strings.Repeat("&amp;", 25) + "xxx",
 	strings.Repeat(`"`, 25) + "xxx",
+	"x" + strings.Repeat("&#x9;", 25) + "xx",
+	"x" + strings.Repeat("&#xA;", 25) + "xx",
+	"x" + strings.Repeat("\n", 25) + "xx",
+	"x" + strings.Repeat("&#xD;", 25) + "xx",
 }
 
 // The limits themselves are accepted.
 func TestParse_Limits(t *testing.T) {
 	types, scopes := strings.Repeat("tds:Device ", 32), strings.Repeat("a:b ", 32)
+	read := strings.NewReplacer("&amp;", "&", "&#x9;", "\t", "&#xA;", "\n", "&#xD;", "\r")
 	for _, id := range longestIDs {
 		got, ok := parse([]byte(datagram(id, fmt.Sprintf(
 			`<d:Probe><d:Types>%s</d:Types><d:Scopes>%s</d:Scopes></d:Probe>`, types, scopes))))
-		if !ok || got.messageID != strings.ReplaceAll(id, "&amp;", "&") || len(got.types) != 32 || len(got.scopes) != 32 {
+		if !ok || got.messageID != read.Replace(id) || len(got.types) != 32 || len(got.scopes) != 32 {
 			t.Errorf("parse() = %+v, %t, for the identifier %s", got, ok, id)
 		}
 	}
@@ -413,7 +468,7 @@ func FuzzParse(f *testing.F) {
 		if q.kind != probe && q.kind != resolve || q.messageID == "" || len(q.types) > 32 || len(q.scopes) > 32 {
 			t.Errorf("%+q is accepted", q)
 		}
-		q.matching([]Target{c})
+		q.matching([]Target{c}, make([]scopeList, 1))
 		for _, k := range []kind{probeMatches, resolveMatches} {
 			answer, err := compose(k, c, q.messageID, answerID, sequence{InstanceID: 1, MessageNumber: 2})
 			if err != nil {

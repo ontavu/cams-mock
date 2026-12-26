@@ -202,6 +202,7 @@ func (r *Responder) Run(ctx context.Context) error {
 		families:  families,
 		link:      link{read: r.networks, zone: r.iface.Name},
 		requests:  make(chan received, requestQueue),
+		scopes:    make([]scopeList, len(r.targets)),
 		said:      make([]bool, len(r.targets)),
 		seen:      map[identity]time.Time{},
 		sources:   map[netip.Addr]allowance{},
@@ -254,6 +255,7 @@ type session struct {
 	requests chan received
 
 	// For that of Run alone:
+	scopes        []scopeList              // for each target
 	answers       queue                    // at most maxAnswers
 	announcements queue                    // at most one for each target
 	said          []bool                   // for each target, whether its Hello has left since its last Bye
@@ -407,15 +409,21 @@ func (s *session) announce(target int, k kind) {
 // accept makes the answers to a request wait for their times, each after a delay
 // of its own. A request that brings none leaves no trace: nothing is remembered of it,
 // and nothing taken from the allowance of its source. Otherwise a flood of requests for
-// no camera would have what is known of the others forgotten. Those that are answered
-// hold places in the queue, which bounds how many there are.
+// no camera would have what is known of the others forgotten.
+//
+// Those that are answered hold places in the queue, which bounds how many there are, but
+// one that a single camera answers holds a single place. So a few hundred sources on the
+// link that ask for one camera each still have the copies of a Probe forgotten, and its
+// client is sent its answers twice. A thousand have the allowances forgotten, and an address
+// is sent more than its own. This is accepted: it takes that many sources on the link, and
+// what it brings goes through the queue as well.
 func (s *session) accept(q received) {
 	now := time.Now()
 	id := identity{messageID: q.messageID, source: q.source}
 	if first, ok := s.seen[id]; ok && now.Sub(first) < seenTime {
 		return
 	}
-	found := q.matching(s.targets)
+	found := q.matching(s.targets, s.scopes)
 	if len(found) == 0 {
 		return
 	}

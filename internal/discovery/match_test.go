@@ -17,10 +17,17 @@ package discovery
 
 import (
 	"encoding/hex"
+	"fmt"
+	"math/rand/v2"
+	"net"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
+	"time"
 	"unicode"
 
 	"github.com/ontavu/cams-mock/internal/uuid"
@@ -59,11 +66,18 @@ func TestMatching_Types(t *testing.T) {
 			if !ok {
 				t.Fatal("the Probe is dropped")
 			}
-			if got := len(q.matching(targets)) == 1; got != tc.want {
+			if got := len(q.matching(targets, make([]scopeList, 1))) == 1; got != tc.want {
 				t.Fatalf("a Probe for %q matches: %t, want %t", tc.types, got, tc.want)
 			}
 		})
 	}
+}
+
+// listed is the scopes of a camera that nobody has looked at yet.
+func listed(uris ...string) scopeList {
+	var l scopeList
+	l.update(uris)
+	return l
 }
 
 // The example of ONVIF Core section 7.3.2.2.2.
@@ -83,7 +97,7 @@ func TestMatchScopes_Core(t *testing.T) {
 		"onvif://www.onvif.org/hardware/D1":            false,
 	} {
 		for _, rule := range []string{"", rfc3986, rfc2396} {
-			if got := matchScopes(rule, []string{uri})(have); got != want {
+			if got := matchScopes(rule, []string{uri})(listed(have...)); got != want {
 				t.Errorf("a Probe for %s, rule %q, matches: %t, want %t", uri, rule, got, want)
 			}
 		}
@@ -155,7 +169,7 @@ func TestMatchScopes(t *testing.T) {
 		{"one of two", rfc3986, []string{"a:c", have}, []string{have, "a:b"}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := matchScopes(tc.rule, tc.asked)(tc.have); got != tc.want {
+			if got := matchScopes(tc.rule, tc.asked)(listed(tc.have...)); got != tc.want {
 				t.Fatalf("matchScopes(%q, %q)(%q) = %t, want %t", tc.rule, tc.asked, tc.have, got, tc.want)
 			}
 		})
@@ -192,11 +206,145 @@ func TestMatching(t *testing.T) {
 			if !ok {
 				t.Fatal("the request is dropped")
 			}
-			if got := q.matching(targets); !slices.Equal(got, tc.want) {
+			if got := q.matching(targets, make([]scopeList, len(targets))); !slices.Equal(got, tc.want) {
 				t.Fatalf("matching() = %v, want %v", got, tc.want)
 			}
 		})
 	}
+}
+
+// probeFor is a Probe for scopes, by a rule.
+func probeFor(id, rule, scopes string) string {
+	return datagram(id, `<d:Probe><d:Scopes MatchBy="`+rule+`">`+scopes+`</d:Scopes></d:Probe>`)
+}
+
+// To split the scopes of 32 cameras takes far longer than to read a request, and whoever
+// asks for no camera may ask as often as it wants. So neither they nor the scopes that a
+// request asks for are split again for each camera, which would take several allocations for
+// each scope.
+func TestAnswer_ScopesSplitOnce(t *testing.T) {
+	const ours, nowhere = "onvif://www.onvif.org/type/video_encoder", "onvif://www.onvif.org/location/nowhere"
+	for _, tc := range []struct{ name, scopes string }{
+		{"one scope", nowhere},
+		// All of them are looked at, for only the last is of no camera.
+		{"32 scopes", strings.Repeat(ours+" ", 31) + nowhere},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				allocations := func(cameras int) float64 {
+					b := newBench(t, newCameras(cameras), setup{})
+					b.startQuiet()
+					defer b.stop()
+					// It is run once more than it is counted, which is when the cameras are looked at.
+					return testing.AllocsPerRun(20, func() { b.receive(0, client, probeFor("x", "", tc.scopes)) })
+				}
+				// They are not as many each time: package regexp has a pool, from which the race
+				// detector drops some at random.
+				one, all := allocations(1), allocations(cameraCount)
+				if all >= one+cameraCount {
+					t.Errorf("a request makes %.0f allocations for %d cameras and %.0f for one, want less than one more for each",
+						all, cameraCount, one)
+				}
+			})
+		})
+	}
+}
+
+// What a client changes of the scopes of a camera is seen by the next request, whatever the
+// rule, and changes nothing of the other cameras.
+func TestAnswer_ScopesChange(t *testing.T) {
+	scopes := func(uris ...string) func(c *camera) { return func(c *camera) { c.scopes = uris } }
+	for _, rule := range []string{rfc3986, strcmp0} {
+		t.Run(rule, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cameras := newCameras(3)
+				for i, c := range cameras {
+					c.scopes = []string{"a:all", fmt.Sprint("a:is/", i+1)}
+				}
+				b := newBench(t, cameras, setup{})
+				b.startQuiet()
+				for i, step := range []struct {
+					name   string
+					camera int // the first is 1
+					change func(c *camera)
+					want   string // for each of the scopes below, who has it
+				}{
+					{"at first", 1, func(*camera) {}, "all: 1 2 3, is/1: 1, is/2: 2, is/3: 3, new: , newer: "},
+					{"one is added", 2, scopes("a:all", "a:is/2", "a:new"),
+						"all: 1 2 3, is/1: 1, is/2: 2, is/3: 3, new: 2, newer: "},
+					{"one is changed", 2, scopes("a:all", "a:is/2", "a:newer"),
+						"all: 1 2 3, is/1: 1, is/2: 2, is/3: 3, new: , newer: 2"},
+					{"one is changed in the same list", 2, func(c *camera) { c.scopes[2] = "a:new" },
+						"all: 1 2 3, is/1: 1, is/2: 2, is/3: 3, new: 2, newer: "},
+					{"another camera has the same", 3, scopes("a:all", "a:is/2", "a:new"),
+						"all: 1 2 3, is/1: 1, is/2: 2 3, is/3: , new: 2 3, newer: "},
+					{"the last is removed", 2, scopes("a:all", "a:is/2"),
+						"all: 1 2 3, is/1: 1, is/2: 2 3, is/3: , new: 3, newer: "},
+					{"the first is removed", 2, scopes("a:is/2"),
+						"all: 1 3, is/1: 1, is/2: 2 3, is/3: , new: 3, newer: "},
+					{"all are removed", 3, scopes(), "all: 1, is/1: 1, is/2: 2, is/3: , new: , newer: "},
+					{"they come back", 3, scopes("a:all", "a:is/3"),
+						"all: 1 3, is/1: 1, is/2: 2, is/3: 3, new: , newer: "},
+				} {
+					cameras[step.camera-1].set(step.change)
+					var got []string
+					for _, s := range []string{"all", "is/1", "is/2", "is/3", "new", "newer"} {
+						b.receive(0, client, probeFor(fmt.Sprint(i, s), rule, "a:"+s))
+						time.Sleep(time.Second)
+						var who []string
+						for _, m := range twice(t, b.in(0).take()) {
+							at := slices.IndexFunc(cameras, func(c *camera) bool { return c.id.URN() == m.camera })
+							who = append(who, fmt.Sprint(at+1))
+						}
+						slices.Sort(who)
+						got = append(got, s+": "+strings.Join(who, " "))
+					}
+					if got := strings.Join(got, ", "); got != step.want {
+						t.Errorf("%s: the scopes are found as %q, want %q", step.name, got, step.want)
+					}
+				}
+				b.stop()
+			})
+		})
+	}
+}
+
+// For the race detector, and for what is left at the end: the scopes are changed by the
+// goroutines of a server, while requests come over both families.
+func TestAnswer_ScopesChangeMeanwhile(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cameras := newCameras(4)
+		b := newBench(t, cameras, setup{families: 2})
+		b.startQuiet()
+		var callers sync.WaitGroup
+		for i, c := range cameras {
+			callers.Go(func() {
+				for n := range 200 {
+					c.set(func(c *camera) { c.scopes = []string{fmt.Sprint("a:", (i+n)%4)} })
+					time.Sleep(rand.N(ms))
+				}
+				c.set(func(c *camera) { c.scopes = []string{"a:end"} })
+			})
+		}
+		for family, from := range []string{client, "[2001:db8:7::50]:40000"} {
+			callers.Go(func() {
+				peer := net.UDPAddrFromAddrPort(netip.MustParseAddrPort(from))
+				for n := range 200 {
+					b.in(family).inbox <- packet{data: probeFor(fmt.Sprint(n), "", fmt.Sprint("a:", n%4)), peer: peer}
+					time.Sleep(rand.N(ms))
+				}
+			})
+		}
+		callers.Wait()
+		time.Sleep(time.Minute)
+		b.in(0).take()
+		b.receive(0, client, probeFor("the last", "", "a:end"))
+		time.Sleep(time.Minute)
+		if got := len(twice(t, b.in(0).take())); got != len(cameras) {
+			t.Errorf("%d cameras answer for the scope that they end with, want %d", got, len(cameras))
+		}
+		b.stop()
+	})
 }
 
 // The rule of RFC 3986, compared with another way of saying it: the text of a URI
@@ -215,11 +363,11 @@ func FuzzMatchScope(f *testing.F) {
 		h, haveValid := plain(have)
 		want := askedValid && haveValid && strings.HasPrefix(h, a)
 		for _, rule := range []string{"", rfc3986, rfc2396} {
-			if got := matchScopes(rule, []string{asked})([]string{have}); got != want {
+			if got := matchScopes(rule, []string{asked})(listed(have)); got != want {
 				t.Errorf("matchScopes(%q, %q)(%q) = %t, want %t", rule, asked, have, got, want)
 			}
 		}
-		if got := matchScopes(strcmp0, []string{asked})([]string{have}); got != (asked == have) {
+		if got := matchScopes(strcmp0, []string{asked})(listed(have)); got != (asked == have) {
 			t.Errorf("matchScopes(%q, %q)(%q) = %t", strcmp0, asked, have, got)
 		}
 	})

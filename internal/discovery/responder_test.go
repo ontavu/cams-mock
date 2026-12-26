@@ -616,8 +616,6 @@ func TestHelloAndBye(t *testing.T) {
 			"Hello v1 at 200, Bye at 300, Bye at 550"},
 		{"Hello takes away the second copy of a Bye", []step{{0, sayBye}, {100 * ms, sayHello}},
 			"Bye at 0, Hello v1 at 300, Hello v1 at 550"},
-		{"Bye and Hello at once", []step{{0, func(b *bench, c []*camera) { sayBye(b, c); sayHello(b, c) }}},
-			"Hello v1 at 200, Hello v1 at 450"},
 		{"Bye twice", []step{{0, sayBye}, {100 * ms, sayBye}}, "Bye at 0, Bye at 250"},
 		{"Bye again, later", []step{{0, sayBye}, {1000 * ms, sayBye}}, "Bye at 0, Bye at 250"},
 		{"Bye of a hidden camera", []step{{0, hide}, {1000 * ms, sayBye}}, ""},
@@ -748,6 +746,28 @@ func TestBye_OfADueHello(t *testing.T) {
 		b.Bye(cameras[1])
 		time.Sleep(time.Minute)
 		if got, want := said(t, cameras, b.out(0).take()), "Bye 2, Hello 1, Bye 2"; got != want {
+			t.Errorf("they said %q, want %q", got, want)
+		}
+		b.stop()
+	})
+}
+
+// Of a Bye and a Hello that Run has not looked at yet, the last counts. A socket that takes
+// nothing holds it up: it could look between the two calls, and be right to say both.
+func TestHello_RightAfterABye(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cameras := newCameras(2)
+		b := newBench(t, cameras, setup{draw: fixed(200 * ms)})
+		b.startQuiet()
+		b.Hello(cameras[0])
+		b.out(0).set(func(s *socket) { s.stuck = true })
+		time.Sleep(200*ms + sendTime/2) // it waits for room
+		b.out(0).set(func(s *socket) { s.stuck = false })
+		b.Bye(cameras[1])
+		b.Hello(cameras[1])
+		time.Sleep(time.Minute)
+		// The first copy of the first camera's found no room.
+		if got, want := said(t, cameras, b.out(0).take()), "Hello 2, Hello 1, Hello 2"; got != want {
 			t.Errorf("they said %q, want %q", got, want)
 		}
 		b.stop()
@@ -1502,12 +1522,12 @@ func multicastLoopback(t *testing.T) *net.Interface {
 	}
 }
 
-// startReal runs a Responder on real sockets, whose cameras have a scope of their own:
-// others may be doing the same on this port, and are not to answer. It gives what
+// startReal runs a Responder of n cameras on real sockets, which have a scope of their
+// own: others may be doing the same on this port, and are not to answer. It gives what
 // ends it.
-func startReal(t *testing.T, lo *net.Interface) (cameras []*camera, scope string, stop func()) {
+func startReal(t *testing.T, lo *net.Interface, n int) (cameras []*camera, scope string, stop func()) {
 	t.Helper()
-	cameras = newCameras(32)
+	cameras = newCameras(n)
 	scope = "onvif://www.onvif.org/location/" + string(uuid.V4())
 	var targets []Target
 	for _, c := range cameras {
@@ -1532,7 +1552,7 @@ func startReal(t *testing.T, lo *net.Interface) (cameras []*camera, scope string
 func TestReal_Discover(t *testing.T) {
 	t.Parallel()
 	lo := multicastLoopback(t)
-	cameras, scope, _ := startReal(t, lo)
+	cameras, scope, _ := startReal(t, lo, cameraCount)
 	t.Cleanup(func() {
 		// Hidden, they say no Bye. That would take a quarter of a second more, and go-wsd
 		// alone takes up to 1.85 s for three copies and their answers.
@@ -1572,15 +1592,16 @@ func TestReal_Discover(t *testing.T) {
 	}
 }
 
-// Who listens hears each camera come and go.
+// Who listens hears each camera come and go. It hears those of every other run on this host
+// as well, and its socket keeps only so many datagrams: so the cameras are few, and nothing
+// else of this package runs beside it.
 func TestReal_Listen(t *testing.T) {
-	t.Parallel()
 	lo := multicastLoopback(t)
 	announcements, err := wsd.Listen(t.Context(), lo.Name)
 	if err != nil {
 		t.Fatal(err)
 	}
-	cameras, _, stop := startReal(t, lo)
+	cameras, _, stop := startReal(t, lo, 8)
 	hear := func(kind wsd.AnnouncementKind) {
 		t.Helper()
 		missing := map[string]string{}

@@ -26,8 +26,8 @@ import (
 )
 
 // matching gives the places, among the targets, of those that q looks for. It
-// calls the targets.
-func (q request) matching(targets []Target) []int {
+// calls the targets, and brings up to date what is kept of the scopes of each.
+func (q request) matching(targets []Target, kept []scopeList) []int {
 	var found []int
 	switch q.kind {
 	case probe:
@@ -36,7 +36,8 @@ func (q request) matching(targets []Target) []int {
 		}
 		match := matchScopes(q.matchBy, q.scopes)
 		for i, t := range targets {
-			if match(t.ScopeURIs()) {
+			kept[i].update(t.ScopeURIs())
+			if match(kept[i]) {
 				found = append(found, i)
 			}
 		}
@@ -63,10 +64,10 @@ func matchTypes(asked []xml.Name) bool {
 // a camera's, by a rule of WS-Discovery. The rule of ONVIF Core section 7.3.3 is
 // the default, and that of WS-Discovery itself, April 2005, is the same but for the
 // RFC it refers to. Nothing matches by a rule that is not known.
-func matchScopes(rule string, asked []string) func(have []string) bool {
-	never := func([]string) bool { return false }
+func matchScopes(rule string, asked []string) func(have scopeList) bool {
+	never := func(scopeList) bool { return false }
 	if len(asked) == 0 {
-		return func([]string) bool { return true }
+		return func(scopeList) bool { return true }
 	}
 	switch rule {
 	case "", nsDiscovery + "/rfc3986", nsDiscovery + "/rfc2396":
@@ -74,16 +75,32 @@ func matchScopes(rule string, asked []string) func(have []string) bool {
 		if len(wanted) < len(asked) {
 			return never
 		}
-		return func(have []string) bool {
-			all := scopesOf(have)
-			return !slices.ContainsFunc(wanted, func(s scope) bool { return !slices.ContainsFunc(all, s.begins) })
+		return func(have scopeList) bool {
+			return !slices.ContainsFunc(wanted, func(s scope) bool { return !slices.ContainsFunc(have.split, s.begins) })
 		}
 	case nsDiscovery + "/strcmp0":
-		return func(have []string) bool {
-			return !slices.ContainsFunc(asked, func(s string) bool { return !slices.Contains(have, s) })
+		return func(have scopeList) bool {
+			return !slices.ContainsFunc(asked, func(s string) bool { return !slices.Contains(have.uris, s) })
 		}
 	}
 	return never
+}
+
+// scopeList is the scopes of a camera, as they were when a request last looked at them.
+// They are kept split: to split those of 32 cameras again takes eight times as long as to
+// read a small Probe.
+type scopeList struct {
+	uris  []string
+	split []scope // those of uris that may match by the rule of RFC 3986
+}
+
+// update makes l the list of these scopes. They are compared at each request, which takes
+// little, and so a change is seen whatever else the target says of it.
+func (l *scopeList) update(uris []string) {
+	if !slices.Equal(l.uris, uris) {
+		// A copy, or a change that the target makes in its own list would not be seen.
+		l.uris, l.split = slices.Clone(uris), scopesOf(uris)
+	}
 }
 
 // scope is what the rule of RFC 3986 looks at in a URI.

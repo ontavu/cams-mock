@@ -38,6 +38,10 @@ const (
 	nsNetwork    = "http://www.onvif.org/ver10/network/wsdl"          // dn
 )
 
+// whiteSpace is that of XML 1.0 section 2.3. What package strings takes for white space
+// has more in it, which is text to whoever sends it.
+const whiteSpace = " \t\r\n"
+
 // The limits of a request: more of anything, and it is dropped.
 const (
 	maxDatagram  = 64 << 10
@@ -123,7 +127,7 @@ func parse(datagram []byte) (request, bool) {
 		return request{}, false
 	}
 
-	id := strings.TrimSpace(e.Header.MessageIDs[0])
+	id := strings.Trim(e.Header.MessageIDs[0], whiteSpace)
 	var written bytes.Buffer // an answer repeats it, and writes & as &amp;
 	if err := xml.EscapeText(&written, []byte(id)); err != nil || id == "" || written.Len() > maxMessageID {
 		return request{}, false
@@ -141,25 +145,30 @@ func parse(datagram []byte) (request, bool) {
 			return request{}, false
 		}
 		for _, t := range p.Types {
-			names := strings.Fields(t.Names)
+			names := listOf(t.Names)
 			if len(names) > maxTypes {
 				return request{}, false
 			}
 			q.types = qualified(names, t.Attrs, p.Attrs, body.Attrs, e.Attrs)
 		}
 		for _, s := range p.Scopes {
-			q.scopes, q.matchBy = strings.Fields(s.URIs), s.MatchBy
+			q.scopes, q.matchBy = listOf(s.URIs), s.MatchBy
 			if len(q.scopes) > maxScopes {
 				return request{}, false
 			}
 		}
 	case len(body.Resolves) == 1 && len(body.Probes) == 0:
 		q.kind = resolve
-		q.endpoint = strings.TrimSpace(body.Resolves[0].Address)
+		q.endpoint = strings.Trim(body.Resolves[0].Address, whiteSpace)
 	default:
 		return request{}, false
 	}
 	return q, true
+}
+
+// listOf gives the items of a list, which white space parts.
+func listOf(text string) []string {
+	return strings.FieldsFunc(text, func(r rune) bool { return strings.ContainsRune(whiteSpace, r) })
 }
 
 // rootOf finds the element that a document is. What XML allows before it is
@@ -184,7 +193,7 @@ func rootOf(d *xml.Decoder) (xml.StartElement, bool) {
 func tokenOf(d *xml.Decoder) (xml.Token, error) {
 	for {
 		token, err := d.Token()
-		if text, ok := token.(xml.CharData); ok && len(bytes.TrimSpace(text)) == 0 {
+		if text, ok := token.(xml.CharData); ok && len(bytes.Trim(text, whiteSpace)) == 0 {
 			continue
 		}
 		return token, err

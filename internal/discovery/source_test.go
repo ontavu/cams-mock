@@ -43,6 +43,9 @@ func TestAnswer_Source(t *testing.T) {
 		// Every interface has fe80::/64: the zone tells by which one the datagram came.
 		{"a link-local address over IPv6", "[fe80::50%eth0]:40000", true},
 		{"a link-local address by another interface", "[fe80::50%docker0]:40000", false},
+		{"a link-local address by one whose name begins as ours", "[fe80::50%eth0.100]:40000", false},
+		{"a link-local address by one whose name ours begins with", "[fe80::50%eth]:40000", false},
+		{"a link-local address by one whose name is ours in another case", "[fe80::50%ETH0]:40000", false},
 		{"a link-local address by no interface", "[fe80::50]:40000", false},
 		{"the address of the interface by another", "[fe80::7%docker0]:40000", false},
 		{"the network over IPv6 by another interface", "[2001:db8:7::50%docker0]:40000", false},
