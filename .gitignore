@@ -1,0 +1,14 @@
+# The command, when built into the clone by `go build ./bin/cams-mock`.
+# Anchored: bin/ holds this repository's own sources.
+/cams-mock
+/cams-mock.exe
+
+# Test binaries and profiles.
+*.test
+*.out
+*.prof
+
+# A workspace belongs to whoever develops several modules together, never to
+# this repository.
+go.work
+go.work.sum
