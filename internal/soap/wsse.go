@@ -16,9 +16,12 @@
 package soap
 
 import (
+	"cmp"
 	"crypto/sha1"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/xml"
+	"errors"
 	"slices"
 	"strings"
 	"sync"
@@ -26,6 +29,7 @@ import (
 
 	"github.com/beevik/etree"
 	"github.com/ontavu/cams-go-utils/utils"
+	"github.com/ontavu/cams-mock/internal/ns"
 )
 
 const (
@@ -40,22 +44,45 @@ const (
 	// before its time to a minute after, it would be good again.
 	tokenMemory = 2 * maxSkew
 
-	maxUsedTokens = 4096
+	maxUsedTokens = 4096 // for a camera
 )
+
+// findToken gives the wsse:UsernameToken of a request, a child of its
+// wsse:Security, and nil without one. It is an error to have two of either: what is
+// checked would then be in doubt.
+func findToken(security []*etree.Element) (*etree.Element, error) {
+	switch len(security) {
+	case 0:
+		return nil, nil
+	case 1:
+		return onlyChild(security[0], xml.Name{Space: ns.WSSE, Local: "UsernameToken"})
+	default:
+		return nil, errors.New("there is more than one Security")
+	}
+}
 
 // checkToken judges a wsse:UsernameToken, ONVIF Core section 5.12.3. Nobody
 // learns of the camera's clock, nor has a token remembered, without the password.
 func (h *handler) checkToken(token *etree.Element) (identity, error) {
-	user, nonce, created := Text(token, "Username"), Text(token, "Nonce"), Text(token, "Created")
+	var twice error
+	part := func(space, local string) *etree.Element {
+		found, err := onlyChild(token, xml.Name{Space: space, Local: local})
+		twice = cmp.Or(twice, err)
+		return found
+	}
+	user, sent := textOf(part(ns.WSSE, "Username")), part(ns.WSSE, "Password")
+	nonce, created := textOf(part(ns.WSSE, "Nonce")), textOf(part(ns.WSU, "Created"))
 	refuse := func(reason string) (identity, error) {
 		return identity{}, denied(user, reason, notAuthorized())
 	}
-	if nonce == "" || created == "" {
-		return refuse("the token has no Nonce, or no Created")
+	if twice != nil {
+		return refuse(twice.Error())
 	}
-	sent := token.FindElement("Password")
-	if sent == nil || strings.Trim(sent.SelectAttrValue("Type", ""), whiteSpace) != passwordDigestType {
-		return refuse("the token has no Password of the type PasswordDigest")
+	if nonce == "" || created == "" {
+		return refuse("the token has no wsse:Nonce, or no wsu:Created")
+	}
+	if sent == nil || passwordType(sent) != passwordDigestType {
+		return refuse("the token has no wsse:Password of the type PasswordDigest")
 	}
 	password, level, known := h.account(user)
 	digest, err := passwordDigest(nonce, created, password)
@@ -79,10 +106,21 @@ func (h *handler) checkToken(token *etree.Element) (identity, error) {
 			Msg("login refused: the password is right, and the clock of the client over a minute from the camera's")
 		return refuse("the token is not of the camera's time")
 	}
-	if !h.used.add(digest, now) {
+	if !h.used.add(user, digest, now) {
 		return refuse("the token was used already")
 	}
 	return identity{user, level}, nil
+}
+
+// passwordType is the attribute Type of a wsse:Password, which has no prefix:
+// SelectAttrValue would take one of any.
+func passwordType(password *etree.Element) string {
+	for i := range password.Attr {
+		if a := &password.Attr[i]; a.Space == "" && a.Key == "Type" {
+			return strings.Trim(a.Value, whiteSpace)
+		}
+	}
+	return ""
 }
 
 // passwordDigest is that of WS-Security UsernameToken Profile 1.0 section 3.1,
@@ -115,12 +153,13 @@ type usedTokens struct {
 }
 
 type usedToken struct {
+	user   string // whose it is, for forgetOne
 	digest string
 	at     time.Time
 }
 
-// add remembers a token used now, and is false when it was already.
-func (u *usedTokens) add(digest string, now time.Time) bool {
+// add remembers a token that a user has used now, and is false when it was already.
+func (u *usedTokens) add(user, digest string, now time.Time) bool {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	for len(u.queue) > 0 && now.Sub(u.queue[0].at) > tokenMemory {
@@ -129,10 +168,25 @@ func (u *usedTokens) add(digest string, now time.Time) bool {
 	if slices.ContainsFunc(u.queue, func(t usedToken) bool { return t.digest == digest }) {
 		return false
 	}
-	// Only now: a token that is there already pushes none out, itself least of all.
-	if len(u.queue) >= maxUsedTokens {
-		u.queue = u.queue[1:]
+	// The name is a part of the text of the request, which would be kept with it.
+	u.queue = append(u.queue, usedToken{strings.Clone(user), digest, now})
+	if len(u.queue) > maxUsedTokens {
+		u.forgetOne()
 	}
-	u.queue = append(u.queue, usedToken{digest, now})
 	return true
+}
+
+// forgetOne makes room: it forgets the oldest token of the user who has the most, so
+// that a client pushes out its own. A token that is forgotten before its time is good
+// again, and for another operation, since its digest does not cover the body. If the
+// oldest of all went, any account could so make use of an administrator's token that
+// it overheard, with some thousands of logins of its own.
+func (u *usedTokens) forgetOne() {
+	most, count := 0, map[string]int{}
+	for _, t := range u.queue {
+		count[t.user]++
+		most = max(most, count[t.user])
+	}
+	i := slices.IndexFunc(u.queue, func(t usedToken) bool { return count[t.user] == most })
+	u.queue = slices.Delete(u.queue, i, i+1)
 }

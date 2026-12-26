@@ -29,12 +29,21 @@ import (
 	"github.com/ontavu/cams-mock/internal/ns"
 )
 
-// The bounds of a request, beside that of its size. The headers are those of the
-// envelope: finding the namespace of each walks up to the root.
+// The bounds of a request, beside that of its size: they are on the work and the
+// memory it asks for. The largest that a camera is sent has a few hundred elements,
+// and as many attributes.
 const (
-	maxDepth        = 64 // elements, one inside the other
+	maxElements     = 4096 // each "<" counts for one, that of an end tag or a comment too
+	maxAttributes   = 4096 // each "=" counts for one, wherever it is
+	maxDepth        = 64   // elements, one inside the other
 	maxHeaderBlocks = 64
 	maxMessageID    = 1024 // bytes; it is sent back
+
+	// maxNamesakes is how many attributes of a block of the header, or elements in a
+	// Security or in a token, may have the local name that is looked for there,
+	// whatever their namespace. To find the namespace of one, etree looks at all the
+	// attributes of its element and of those above it.
+	maxNamesakes = 4
 )
 
 // byteOrderMark may start a document in UTF-8, XML 1.0 section 4.3.3.
@@ -42,9 +51,9 @@ const byteOrderMark = "\ufeff"
 
 // message is what a request says.
 type message struct {
-	body     *etree.Element // the element of the operation
-	security *etree.Element // wsse:Security, nil without one
-	to, id   string         // wsa:To and wsa:MessageID
+	body     *etree.Element   // the element of the operation
+	security []*etree.Element // every wsse:Security: there should be one at most
+	to, id   string           // wsa:To and wsa:MessageID
 }
 
 // readMessage reads a request. With an error, which wraps a *Fault, the message has
@@ -77,7 +86,8 @@ func readMessage(data []byte) (message, error) {
 	return m, nil
 }
 
-// readHeader reads all the blocks before it refuses one, for the identifier.
+// readHeader reads all the blocks before it refuses one that is not understood, for
+// the identifier.
 func (m *message) readHeader(header *etree.Element) error {
 	blocks := header.ChildElements()
 	if len(blocks) > maxHeaderBlocks {
@@ -87,7 +97,7 @@ func (m *message) readHeader(header *etree.Element) error {
 	for _, block := range blocks {
 		switch name := nameOf(block); {
 		case name == xml.Name{Space: ns.WSSE, Local: "Security"}:
-			m.security = block
+			m.security = append(m.security, block)
 		case name == xml.Name{Space: ns.WSA, Local: "To"}:
 			m.to = textOf(block)
 		case name == xml.Name{Space: ns.WSA, Local: "MessageID"}:
@@ -97,28 +107,72 @@ func (m *message) readHeader(header *etree.Element) error {
 					fmt.Sprintf("the MessageID is over %d bytes", maxMessageID))
 			}
 			m.id = id
-		case name.Space != ns.WSA && mustUnderstand(block):
-			refused = &Fault{code: "s:MustUnderstand", Reason: "SOAP header blocks not understood"}
+		case name.Space != ns.WSA:
+			must, err := mustUnderstand(block)
+			if err != nil {
+				return err
+			}
+			if must {
+				refused = &Fault{code: "s:MustUnderstand", Reason: "SOAP header blocks not understood"}
+			}
 		}
 	}
 	return refused
 }
 
 // mustUnderstand is the attribute of SOAP 1.2 part 1 section 5.2.3.
-func mustUnderstand(block *etree.Element) bool {
+func mustUnderstand(block *etree.Element) (must bool, err error) {
+	namesakes := 0
 	for i := range block.Attr {
-		if a := &block.Attr[i]; a.Key == "mustUnderstand" && a.NamespaceURI() == ns.SOAP {
+		a := &block.Attr[i]
+		if a.Key != "mustUnderstand" {
+			continue
+		}
+		if namesakes++; namesakes > maxNamesakes {
+			return false, notWellFormed("want at most %d attributes mustUnderstand in a block of the Header", maxNamesakes)
+		}
+		if a.NamespaceURI() == ns.SOAP {
 			value, _ := parseBool(a.Value)
-			return value
+			must = must || value
 		}
 	}
-	return false
+	return must, nil
+}
+
+// onlyChild gives the child of an element that has a name, and nil without one.
+// Its error, for more than one, says nothing that the client wrote.
+func onlyChild(e *etree.Element, name xml.Name) (*etree.Element, error) {
+	var found *etree.Element
+	namesakes := 0
+	for child := range e.ChildElementsSeq() {
+		if child.Tag != name.Local {
+			continue
+		}
+		if namesakes++; namesakes > maxNamesakes {
+			return nil, fmt.Errorf("there are over %d of %s", maxNamesakes, name.Local)
+		}
+		if child.NamespaceURI() != name.Space {
+			continue
+		}
+		if found != nil {
+			return nil, fmt.Errorf("there is more than one %s", name.Local)
+		}
+		found = child
+	}
+	return found, nil
 }
 
 // readXML gives the root of a document. etree reads more than XML: several roots,
 // or none, with text around them, and a DTD anywhere. Its ValidateInput sees but
 // a part of that, and refuses a line's end after the root.
 func readXML(data []byte) (*etree.Element, error) {
+	// Before a tree is built, which can take seventy times the memory of the text.
+	if bytes.Count(data, []byte("<")) > maxElements {
+		return nil, notWellFormed("want at most %d tags", maxElements)
+	}
+	if bytes.Count(data, []byte("=")) > maxAttributes {
+		return nil, notWellFormed("want at most %d attributes", maxAttributes)
+	}
 	doc := etree.NewDocument()
 	doc.ReadSettings.MaxDepth = maxDepth
 	err := doc.ReadFromBytes(bytes.TrimPrefix(data, []byte(byteOrderMark)))
@@ -126,8 +180,7 @@ func readXML(data []byte) (*etree.Element, error) {
 		return nil, notWellFormed("want elements at most %d deep", maxDepth)
 	}
 	if err != nil {
-		// For the log alone, and cut: it can repeat what the client sent.
-		return nil, fmt.Errorf("%w: %.*s", notWellFormed("this is not XML"), maxQuoted, err.Error())
+		return nil, fmt.Errorf("%w: %s", notWellFormed("this is not XML"), whyNotXML(err))
 	}
 	// The depth is known to be small from here on.
 	if hasDirective(&doc.Element) {
@@ -152,6 +205,31 @@ func readXML(data []byte) (*etree.Element, error) {
 	return root, nil
 }
 
+// whyNotXML is for the log: where a request stops being XML, and why when that is
+// one of the usual mistakes. The error itself is not told, for it repeats a part of
+// the request, which can be a password.
+func whyNotXML(err error) string {
+	var syntax *xml.SyntaxError
+	switch {
+	case errors.As(err, &syntax):
+		// How encoding/xml starts its messages.
+		for _, kind := range []string{
+			"unexpected EOF", "expected element name", "expected attribute name", "attribute name without =",
+			"unquoted or missing attribute value", "unescaped < inside quoted string",
+			"invalid character entity", "invalid XML name", "invalid UTF-8", "illegal character code",
+		} {
+			if strings.HasPrefix(syntax.Msg, kind) {
+				return fmt.Sprintf("line %d: %s", syntax.Line, kind)
+			}
+		}
+		return fmt.Sprintf("line %d", syntax.Line)
+	case errors.Is(err, etree.ErrXML):
+		return "the tags do not match"
+	default:
+		return "its version may be another than 1.0"
+	}
+}
+
 // hasDirective tells whether there is a <!DOCTYPE …> or the like below e.
 func hasDirective(e *etree.Element) bool {
 	for _, token := range e.Child {
@@ -173,8 +251,14 @@ func notWellFormed(format string, args ...any) *Fault {
 
 func nameOf(e *etree.Element) xml.Name { return xml.Name{Space: e.NamespaceURI(), Local: e.Tag} }
 
-// textOf is the text of an element, without the white space around it.
-func textOf(e *etree.Element) string { return strings.Trim(e.Text(), whiteSpace) }
+// textOf is the text of an element, without the white space around it, and "" for a
+// nil.
+func textOf(e *etree.Element) string {
+	if e == nil {
+		return ""
+	}
+	return strings.Trim(e.Text(), whiteSpace)
+}
 
 // reply is the envelope of what is sent. Its elements are named with the prefixes
 // that ns declares, as those of what is inside.

@@ -40,6 +40,7 @@ var table = []struct {
 	{"wsnt", "http://docs.oasis-open.org/wsn/b-2", ns.WSNT},
 	{"wstop", "http://docs.oasis-open.org/wsn/t-1", ns.WSTop},
 	{"wsrf-r", "http://docs.oasis-open.org/wsrf/r-2", ns.WSRF},
+	{"wsrf-bf", "http://docs.oasis-open.org/wsrf/bf-2", ns.WSBF},
 	{"wsa", "http://www.w3.org/2005/08/addressing", ns.WSA},
 	{"wsse", "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd", ns.WSSE},
 	{"wsu", "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd", ns.WSU},

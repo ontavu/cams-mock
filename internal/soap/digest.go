@@ -35,6 +35,10 @@ const (
 
 	// nonceLife is how long a client may use a nonce of ours.
 	nonceLife = 5 * time.Minute
+
+	// maxAuthorization is how long, in bytes, the header of a login may be. net/http
+	// lets through 1 MB, unless it is told otherwise.
+	maxAuthorization = 4096
 )
 
 // challenge is the error of a request that has to log in by HTTP Digest: a 401
@@ -82,6 +86,9 @@ func digestCredential(authorization string) (parameters string, ok bool) {
 
 // checkDigest judges a login by HTTP Digest, RFC 2617 section 3.2.2.
 func (h *handler) checkDigest(r *http.Request, parameters string) (identity, error) {
+	if len(r.Header.Get("Authorization")) > maxAuthorization {
+		return identity{}, denied("", fmt.Sprintf("the header is over %d bytes", maxAuthorization), h.challenge(false))
+	}
 	p, err := parseParameters(parameters)
 	if err != nil {
 		return identity{}, denied("", err.Error(), h.challenge(false))

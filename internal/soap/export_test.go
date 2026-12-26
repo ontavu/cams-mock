@@ -30,8 +30,8 @@ var (
 // UsedTokens is what a handler remembers.
 type UsedTokens struct{ usedTokens }
 
-func (u *UsedTokens) Add(digest string, now time.Time) bool { return u.add(digest, now) }
-func (u *UsedTokens) Len() int                              { return len(u.queue) }
+func (u *UsedTokens) Add(user, digest string, now time.Time) bool { return u.add(user, digest, now) }
+func (u *UsedTokens) Len() int                                    { return len(u.queue) }
 
 // NewHandlerAt is NewHandler with another clock and other secrets.
 func NewHandlerAt(d Device, noAuth bool, now func() time.Time, draw func() string, services ...Service) http.Handler {

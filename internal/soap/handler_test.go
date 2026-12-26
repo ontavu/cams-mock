@@ -23,8 +23,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ontavu/cams-mock/internal/ns"
 	"github.com/ontavu/cams-mock/internal/soap"
@@ -57,6 +59,39 @@ func padded(n int) string {
 }
 
 const maxBody = 262144 // 256 KB
+
+// The mistakes of the program that NewHandler does not let wait for a request.
+func TestNewHandler_Mistakes(t *testing.T) {
+	good, handle := operation(soap.ReadSystem), operation(soap.ReadSystem).Handle
+	of := func(namespace, name string, o soap.Operation) soap.Service {
+		return soap.Service{Namespace: namespace, Operations: map[string]soap.Operation{name: o}}
+	}
+	for name, tc := range map[string]struct {
+		services []soap.Service
+		says     string // "" for no mistake
+	}{
+		"none":                       {[]soap.Service{of(ns.Device, "Get", good), of(ns.Device, "Set", good), of(ns.Media, "Get", good)}, ""},
+		"no service":                 {nil, ""},
+		"a name twice":               {[]soap.Service{of(ns.Device, "Get", good), of(ns.Media, "Get", good), of(ns.Device, "Get", good)}, "Get in " + ns.Device + " is there twice"},
+		"no Handle":                  {[]soap.Service{of(ns.Device, "Get", soap.Operation{Access: soap.PreAuth})}, "Get in " + ns.Device + " has no Handle"},
+		"no Access":                  {[]soap.Service{of(ns.Device, "Get", soap.Operation{Handle: handle})}, "Get in " + ns.Device + " has no Access"},
+		"an Access before the first": {[]soap.Service{of(ns.Device, "Get", soap.Operation{Access: -1, Handle: handle})}, "Get in " + ns.Device + " has no Access"},
+		"an Access after the last":   {[]soap.Service{of(ns.Device, "Get", soap.Operation{Access: soap.Actuate + 1, Handle: handle})}, "Get in " + ns.Device + " has no Access"},
+	} {
+		// The mistake is one with noAuth too, where no Access is looked at.
+		for _, noAuth := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, %v", name, noAuth), func(t *testing.T) {
+				defer func() {
+					got := recover()
+					if (got == nil) != (tc.says == "") || !strings.Contains(fmt.Sprint(got), tc.says) {
+						t.Errorf("the panic is %v, want %q", got, tc.says)
+					}
+				}()
+				soap.NewHandler(&device{}, noAuth, tc.services...)
+			})
+		}
+	}
+}
 
 type cutShort struct{}
 
@@ -225,10 +260,12 @@ func TestDispatch(t *testing.T) {
 func TestFaults(t *testing.T) {
 	type limits struct {
 		XMLName xml.Name `xml:"tev:PullMessagesFaultResponse"`
-		Max     string   `xml:"tev:MaxTimeout"`
+		Timeout string   `xml:"tev:MaxTimeout"`
+		Limit   int      `xml:"tev:MaxMessageLimit"`
 	}
 	type cause struct {
 		XMLName xml.Name `xml:"wsrf-r:ResourceUnknownFault"`
+		At      string   `xml:"wsrf-bf:Timestamp"` // in every fault of wsrf-r and wsnt
 	}
 	const secret = "/etc/secret"
 	for _, tc := range []struct {
@@ -290,13 +327,22 @@ func TestFaults(t *testing.T) {
 	}
 	t.Run("a detail", func(t *testing.T) {
 		w := post(open("Get", func(context.Context, *soap.Request) (any, error) {
-			return nil, &soap.Fault{Receiver: true, Reason: "no", Detail: []any{limits{Max: "PT5M"}, cause{}}}
+			return nil, &soap.Fault{Receiver: true, Reason: "no", Detail: []any{
+				limits{Timeout: soap.FormatDuration(5 * time.Minute), Limit: 100}, cause{At: noon.Format(time.RFC3339)}}}
 		}), envelope("", "<d:Get/>"))
 		fault(t, w, http.StatusInternalServerError, "s:Receiver")
 		detail := []xml.Name{in(ns.SOAP, "Body"), in(ns.SOAP, "Fault"), in(ns.SOAP, "Detail")}
-		at := find(t, w, append(detail, in(ns.Event, "PullMessagesFaultResponse"), in(ns.Event, "MaxTimeout"))...)
-		if at == nil || at.Text() != "PT5M" || find(t, w, append(detail, in(ns.WSRF, "ResourceUnknownFault"))...) == nil {
-			t.Errorf("the detail is not there whole: %s", w.Body)
+		for _, line := range []struct {
+			parent, child xml.Name
+			want          string
+		}{
+			{in(ns.Event, "PullMessagesFaultResponse"), in(ns.Event, "MaxTimeout"), "PT5M"},
+			{in(ns.Event, "PullMessagesFaultResponse"), in(ns.Event, "MaxMessageLimit"), "100"},
+			{in(ns.WSRF, "ResourceUnknownFault"), in(ns.WSBF, "Timestamp"), "2027-01-06T12:00:00Z"},
+		} {
+			if at := find(t, w, append(slices.Clone(detail), line.parent, line.child)...); at == nil || at.Text() != line.want {
+				t.Errorf("the detail has no %s, %s: %s", line.child.Local, line.want, w.Body)
+			}
 		}
 	})
 }
@@ -324,6 +370,7 @@ func TestPanic(t *testing.T) {
 	}{
 		{secret, "string"},
 		{odd{secret}, "soap_test.odd"},
+		{errors.New("parse " + secret), "*errors.errorString"},
 		{"index", "index out of range [1] with length 1"},
 	} {
 		t.Run(tc.says, func(t *testing.T) {

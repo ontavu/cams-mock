@@ -32,6 +32,7 @@ const (
 	WSNT   = "http://docs.oasis-open.org/wsn/b-2"                                                 // wsnt
 	WSTop  = "http://docs.oasis-open.org/wsn/t-1"                                                 // wstop
 	WSRF   = "http://docs.oasis-open.org/wsrf/r-2"                                                // wsrf-r
+	WSBF   = "http://docs.oasis-open.org/wsrf/bf-2"                                               // wsrf-bf
 	WSA    = "http://www.w3.org/2005/08/addressing"                                               // wsa
 	WSSE   = "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd"  // wsse
 	WSU    = "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd" // wsu
@@ -54,6 +55,7 @@ func Declarations() []xml.Attr {
 		declare("wsnt", WSNT),
 		declare("wstop", WSTop),
 		declare("wsrf-r", WSRF),
+		declare("wsrf-bf", WSBF),
 		declare("wsa", WSA),
 		declare("wsse", WSSE),
 		declare("wsu", WSU),

@@ -23,8 +23,8 @@ import (
 )
 
 // Access is the class of an operation, ONVIF Core section 5.12.2.3. The zero
-// value is none of them, and allows nobody: an operation is not open to all
-// because its class was forgotten.
+// value is none of them, and NewHandler panics on it: an operation is not open to
+// all because its class was forgotten.
 type Access int
 
 const (
@@ -47,6 +47,9 @@ const (
 	LevelUser          Level = "User"
 	LevelAnonymous     Level = "Anonymous" // who gives no credential
 )
+
+// known tells whether a is one of the classes above.
+func (a Access) known() bool { return a >= PreAuth && a <= Actuate }
 
 // allows is table 7 of ONVIF Core section 5.12.2.3.
 func (a Access) allows(level Level) bool {
@@ -73,7 +76,7 @@ type identity struct {
 // authorize gives an error unless the sender of a request may ask for an
 // operation. Of two credentials, that of HTTP is judged first, and it is the user
 // of the token who asks: figure 4 of ONVIF Core section 5.12.1.
-func (h *handler) authorize(r *http.Request, security *etree.Element, access Access) error {
+func (h *handler) authorize(r *http.Request, security []*etree.Element, access Access) error {
 	if h.noAuth || access.allows(LevelAnonymous) {
 		return nil
 	}
@@ -85,12 +88,11 @@ func (h *handler) authorize(r *http.Request, security *etree.Element, access Acc
 			return err
 		}
 	}
-	var token *etree.Element
-	if security != nil {
-		token = security.FindElement("UsernameToken")
+	token, err := findToken(security)
+	if err != nil {
+		return denied("", err.Error(), notAuthorized())
 	}
 	if token != nil {
-		var err error
 		if who, err = h.checkToken(token); err != nil {
 			return err
 		}
@@ -106,9 +108,12 @@ func (h *handler) authorize(r *http.Request, security *etree.Element, access Acc
 
 // account gives what the password of a user is compared with. For an unknown one,
 // it is a secret that nobody has, so that the same work is done, and known is
-// false. So it is for an account without a password: anybody would have that.
+// false. So it is for an account without a password: anybody would have that. No
+// name is that of nobody, and the camera is not asked.
 func (h *handler) account(name string) (password string, level Level, known bool) {
-	password, level, known = h.device.Account(name)
+	if name != "" {
+		password, level, known = h.device.Account(name)
+	}
 	if !known || password == "" {
 		return h.decoy, LevelAnonymous, false
 	}

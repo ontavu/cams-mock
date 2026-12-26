@@ -20,10 +20,12 @@ import (
 	"crypto/sha1"
 	"encoding/base64"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -130,8 +132,8 @@ func TestToken(t *testing.T) {
 		return u
 	}
 	const (
-		missing = "the token has no Nonce, or no Created"
-		asText  = "the token has no Password of the type PasswordDigest"
+		missing = "the token has no wsse:Nonce, or no wsu:Created"
+		asText  = "the token has no wsse:Password of the type PasswordDigest"
 		wrong   = "the user or the password is wrong"
 	)
 	for name, tc := range map[string]struct {
@@ -231,6 +233,177 @@ func TestToken_None(t *testing.T) {
 	} {
 		challenged(t, post(h, envelope(header, get)))
 	}
+}
+
+// A token is one where WS-Security has it, and of its names: a client that writes
+// them otherwise fails here as on a camera.
+func TestToken_Names(t *testing.T) {
+	d := &device{accounts: map[string]account{"admin": {"s3cr3t", soap.LevelAdministrator}, "guest": {"other", soap.LevelUser}}}
+	h := guarded(d, noonClock)
+	const (
+		none     = "no credential: asked for HTTP Digest"
+		missing  = "the token has no wsse:Nonce, or no wsu:Created: "
+		asText   = "the token has no wsse:Password of the type PasswordDigest: "
+		wrong    = "the user or the password is wrong: "
+		security = "there is more than one Security: "
+		foreign  = `<x:Username xmlns:x="urn:x">guest</x:Username>`
+	)
+	for name, tc := range map[string]struct {
+		change func(token string) string
+		reason string // in the log, "" for a good login
+	}{
+		"as it should be": {func(s string) string { return s }, ""},
+		"with other prefixes": {func(s string) string {
+			s = strings.NewReplacer("<w:", "<a1:", "</w:", "</a1:", "u:Created", "b1:Created").Replace(s)
+			return strings.Replace(s, "<a1:Security", `<a1:Security xmlns:a1="`+ns.WSSE+`" xmlns:b1="`+ns.WSU+`"`, 1)
+		}, ""},
+		"with no prefix": {func(s string) string {
+			s = strings.NewReplacer("<w:", "<", "</w:", "</").Replace(s)
+			return strings.Replace(s, "<Security", `<Security xmlns="`+ns.WSSE+`"`, 1)
+		}, ""},
+		"beside something else": {func(s string) string {
+			return strings.Replace(s, "<w:Security>", "<w:Security><u:Timestamp><u:Created>x</u:Created></u:Timestamp>", 1)
+		}, ""},
+		"with something else": {func(s string) string {
+			return strings.Replace(s, "<w:Username>", foreign+"<w:Username>", 1)
+		}, ""},
+		"beside a token of another": {func(s string) string {
+			return strings.Replace(s, "<w:Security>", `<w:Security><x:UsernameToken xmlns:x="urn:x"/>`, 1)
+		}, ""},
+		"beside a Security of another": {func(s string) string { return `<x:Security xmlns:x="urn:x"/>` + s }, ""},
+
+		"a token of another": {func(s string) string {
+			return strings.NewReplacer("<w:UsernameToken>", `<x:UsernameToken xmlns:x="urn:x">`, "</w:UsernameToken>", "</x:UsernameToken>").Replace(s)
+		}, none},
+		"a token of no namespace": {func(s string) string { return strings.ReplaceAll(s, "w:UsernameToken>", "UsernameToken>") }, none},
+		"a token of wsu":          {func(s string) string { return strings.ReplaceAll(s, "w:UsernameToken>", "u:UsernameToken>") }, none},
+		"a prefix bound to nothing": {func(s string) string {
+			return strings.ReplaceAll(s, "w:UsernameToken>", "zz:UsernameToken>")
+		}, none},
+		"all of it of another": {func(s string) string {
+			return strings.Replace(s, "<w:Security>", `<w:Security xmlns:w="urn:x">`, 1)
+		}, none},
+		"deeper": {func(s string) string {
+			return strings.NewReplacer("<w:UsernameToken>", "<w:Other><w:UsernameToken>", "</w:UsernameToken>", "</w:UsernameToken></w:Other>").Replace(s)
+		}, none},
+		"in no Security": {func(s string) string {
+			return strings.NewReplacer("<w:Security>", "", "</w:Security>", "").Replace(s)
+		}, none},
+		"a Username of another": {func(s string) string { return strings.ReplaceAll(s, "w:Username>", "u:Username>") }, wrong},
+		"a Password of another": {func(s string) string { return strings.ReplaceAll(s, "w:Password", "u:Password") }, asText},
+		"a Nonce of another":    {func(s string) string { return strings.ReplaceAll(s, "w:Nonce", "u:Nonce") }, missing},
+		"a Created of wsse":     {func(s string) string { return strings.ReplaceAll(s, "u:Created", "w:Created") }, missing},
+		"a Nonce deeper": {func(s string) string {
+			return strings.NewReplacer("<w:Nonce>", "<w:Other><w:Nonce>", "</w:Nonce>", "</w:Nonce></w:Other>").Replace(s)
+		}, missing},
+		"a Type with a prefix": {func(s string) string { return strings.Replace(s, " Type=", " w:Type=", 1) }, asText},
+
+		"two of Security, the first right":  {func(s string) string { return s + "<w:Security/>" }, security},
+		"two of Security, the second right": {func(s string) string { return "<w:Security/>" + s }, security},
+		"two of Security, both right": {func(s string) string {
+			return s + newToken("guest", "other", noon).String()
+		}, security},
+		"two tokens, the first right": {func(s string) string {
+			return strings.Replace(s, "</w:Security>", "<w:UsernameToken/></w:Security>", 1)
+		}, "there is more than one UsernameToken: "},
+		"two tokens, the second right": {func(s string) string {
+			return strings.Replace(s, "<w:Security>", "<w:Security><w:UsernameToken/>", 1)
+		}, "there is more than one UsernameToken: "},
+		"two of Username, the first right": {func(s string) string {
+			return strings.Replace(s, "</w:Username>", "</w:Username><w:Username>guest</w:Username>", 1)
+		}, "there is more than one Username: "},
+		"two of Username, the second right": {func(s string) string {
+			return strings.Replace(s, "<w:Username>", "<w:Username>guest</w:Username><w:Username>", 1)
+		}, "there is more than one Username: "},
+		"two of Password, the first right": {func(s string) string {
+			return strings.Replace(s, "</w:Password>", "</w:Password><w:Password>s3cr3t</w:Password>", 1)
+		}, "there is more than one Password: "},
+		"two of Password, the second right": {func(s string) string {
+			return strings.Replace(s, "<w:Password ", "<w:Password>s3cr3t</w:Password><w:Password ", 1)
+		}, "there is more than one Password: "},
+		"the same Nonce twice": {func(s string) string {
+			return regexp.MustCompile("<w:Nonce>.*</w:Nonce>").ReplaceAllString(s, "$0$0")
+		}, "there is more than one Nonce: "},
+		"the same Created twice": {func(s string) string {
+			return regexp.MustCompile("<u:Created>.*</u:Created>").ReplaceAllString(s, "$0$0")
+		}, "there is more than one Created: "},
+
+		// The namespace of each is a walk up to the root: a few are looked up, no more.
+		"beside three of another": {func(s string) string {
+			return strings.Replace(s, "<w:Username>", strings.Repeat(foreign, 3)+"<w:Username>", 1)
+		}, ""},
+		"beside four of another": {func(s string) string {
+			return strings.Replace(s, "<w:Username>", strings.Repeat(foreign, 4)+"<w:Username>", 1)
+		}, "there are over 4 of Username: "},
+		"before a crowd of others": {func(s string) string {
+			return strings.Replace(s, "</w:Username>", "</w:Username>"+strings.Repeat("<x:Username/>", 3000), 1)
+		}, "there are over 4 of Username: "},
+		"tokens of others alone": {func(string) string {
+			return "<w:Security>" + strings.Repeat("<x:UsernameToken/>", 3000) + "</w:Security>"
+		}, "there are over 4 of UsernameToken: "},
+	} {
+		t.Run(name, func(t *testing.T) {
+			logged.take()
+			w := post(h, envelope(tc.change(newToken("admin", "s3cr3t", noon).String()), get))
+			text := logged.take()
+			switch tc.reason {
+			case "":
+				ok(t, w, in(ns.Device, "Done"))
+				return
+			case none:
+				challenged(t, w)
+			default:
+				refused(t, w)
+			}
+			if !strings.Contains(text, tc.reason) || strings.Contains(text, "s3cr3t") {
+				t.Errorf("logged %s, want %q", text, tc.reason)
+			}
+		})
+	}
+	// A wrong Digest is judged before it, and nothing of it where no credential is.
+	twice := token("admin", "s3cr3t") + token("admin", "s3cr3t")
+	challenged(t, post(h, envelope(twice, get), authorization("Digest x")))
+	ok(t, post(soap.NewHandler(d, false, soap.Service{Namespace: ns.Device, Operations: map[string]soap.Operation{
+		"Get": operation(soap.PreAuth)}}), envelope(twice, get)), in(ns.Device, "Done"))
+}
+
+// blank is a camera with an account that has no name.
+type blank struct {
+	device
+	asked bool
+}
+
+func (b *blank) Account(name string) (string, soap.Level, bool) {
+	b.asked = b.asked || name == ""
+	return "s3cr3t", soap.LevelAdministrator, true
+}
+
+// Who gives no name is nobody, whatever the camera says of an account without one.
+func TestNoName(t *testing.T) {
+	d := &blank{}
+	h := guarded(d, noonClock)
+	nonce := challenged(t, post(h, envelope("", get)))
+	nameless := login{password: "s3cr3t", nonce: nonce}.header()
+	unnamed := newToken("", "s3cr3t", noon).String()
+	for name, w := range map[string]*httptest.ResponseRecorder{
+		"no Username":        post(h, envelope(unnamed, get)),
+		"an empty one":       post(h, envelope(strings.Replace(unnamed, "<w:Password", "<w:Username/><w:Password", 1), get)),
+		"one of white space": post(h, envelope(newToken(" \n", "s3cr3t", noon).String(), get)),
+	} {
+		t.Run(name, func(t *testing.T) { refused(t, w) })
+	}
+	for name, header := range map[string]string{
+		"an empty username": nameless,
+		"no username":       strings.Replace(nameless, `username="", `, "", 1),
+	} {
+		t.Run(name, func(t *testing.T) { challenged(t, post(h, envelope("", get), authorization(header))) })
+	}
+	if d.asked {
+		t.Error("the camera is asked for the account without a name")
+	}
+	// The same with a name.
+	ok(t, post(h, envelope(newToken("u", "s3cr3t", noon).String(), get)), in(ns.Device, "Done"))
+	ok(t, post(h, envelope("", get), authorization(login{user: "u", password: "s3cr3t", nonce: nonce}.header())), in(ns.Device, "Done"))
 }
 
 // The time of a token is that of the camera's clock, up to a minute away.
@@ -389,20 +562,61 @@ func TestToken_Replay(t *testing.T) {
 	})
 }
 
+// What a token does is not in its digest: were it forgotten, whoever overheard it
+// could use it again for something else. No account makes that of another forgotten.
+func TestToken_PushedOut(t *testing.T) {
+	d := &device{accounts: map[string]account{"admin": {"s3cr3t", soap.LevelAdministrator}, "guest": {"other", soap.LevelUser}}}
+	h := soap.NewHandlerAt(d, false, noonClock, func() string { return "drawn" },
+		soap.Service{Namespace: ns.Device, Operations: map[string]soap.Operation{
+			"Get": operation(soap.ReadSystem), "Set": operation(soap.WriteSystem)}})
+	overheard := newToken("admin", "s3cr3t", noon).String()
+	ok(t, post(h, envelope(overheard, get)), in(ns.Device, "Done"))
+	for range 4096 {
+		if w := post(h, envelope(newToken("guest", "other", noon).String(), get)); w.Code != http.StatusOK {
+			t.Fatalf("status is %d: %s", w.Code, w.Body)
+		}
+	}
+	refused(t, post(h, envelope(overheard, "<d:Set/>")))
+	logged.take()
+}
+
+// What is remembered of a token has not the size of its request.
+func TestToken_Kept(t *testing.T) {
+	d := &device{accounts: map[string]account{"admin": {"s3cr3t", soap.LevelAdministrator}}}
+	h := guarded(d, noonClock)
+	inUse := func() uint64 {
+		var m runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&m)
+		return m.HeapAlloc
+	}
+	const tokens, padding = 10, 200 << 10
+	before := inUse()
+	for range tokens {
+		u := newToken("admin", "s3cr3t", noon)
+		u.user += strings.Repeat(" ", padding)
+		ok(t, post(h, envelope(u.String(), get)), in(ns.Device, "Done"))
+	}
+	if after := inUse(); after > before+tokens*padding/4 {
+		t.Errorf("%d bytes are kept for %d tokens", after-before, tokens)
+	}
+	runtime.KeepAlive(h)
+}
+
 // What is remembered is bounded, in number and in time.
 func TestUsedTokens(t *testing.T) {
 	const most = 4096
 	var used soap.UsedTokens
 	add := func(name string, at time.Time, want bool) {
 		t.Helper()
-		if got := used.Add(name, at); got != want {
+		if got := used.Add("u", name, at); got != want {
 			t.Errorf("Add(%s) at %v is %v, want %v", name, at, got, want)
 		}
 	}
 	add("first", noon, true)
 	add("second", noon, true)
 	for i := range most - 2 {
-		used.Add(fmt.Sprint(i), noon)
+		used.Add("u", fmt.Sprint(i), noon)
 	}
 	// Full. One that is there does not push another out.
 	add("first", noon, false)
@@ -421,39 +635,81 @@ func TestUsedTokens(t *testing.T) {
 	}
 }
 
+// When there is no more room, it is the user with the most tokens who loses the
+// oldest of theirs.
+func TestUsedTokens_Users(t *testing.T) {
+	const most = 4096
+	for name, tc := range map[string]struct {
+		had       map[string]int // tokens by user, added user by user in the order of their names
+		adds      string         // who has one more
+		forgotten string         // whose oldest
+	}{
+		"one alone":                   {map[string]int{"a": most}, "a", "a"},
+		"who adds has the most":       {map[string]int{"a": 1, "b": most - 1}, "b", "b"},
+		"the same, there first":       {map[string]int{"a": most - 1, "b": 1}, "a", "a"},
+		"another has the most":        {map[string]int{"a": 1, "b": most - 2, "c": 1}, "a", "b"},
+		"who adds is new":             {map[string]int{"a": 1, "b": most - 1}, "c", "b"},
+		"who adds comes to the most":  {map[string]int{"a": most / 2, "b": most / 2}, "b", "b"},
+		"two have the most, not both": {map[string]int{"a": 2, "b": most/2 - 1, "c": most/2 - 1}, "a", "b"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var used soap.UsedTokens
+			token := func(user string, i int) string { return fmt.Sprint(user, i) }
+			for _, user := range slices.Sorted(maps.Keys(tc.had)) {
+				for i := range tc.had[user] {
+					if !used.Add(user, token(user, i), noon) {
+						t.Fatalf("token %d of %s is there already", i, user)
+					}
+				}
+			}
+			if !used.Add(tc.adds, "one more", noon) {
+				t.Fatal("the new token is there already")
+			}
+			// One was forgotten, and it is this one.
+			if n := used.Len(); n != most {
+				t.Errorf("%d tokens are remembered, want %d", n, most)
+			}
+			if !used.Add(tc.forgotten, token(tc.forgotten, 0), noon) {
+				t.Errorf("the oldest token of %s is still there", tc.forgotten)
+			}
+		})
+	}
+}
+
 // An unknown user costs what a known one does: the same work is done, which shows
 // without a clock in the memory it takes when what is hashed is long.
 func TestUnknownUserCosts(t *testing.T) {
-	const long = 100 << 10
-	known, unknown := strings.Repeat("u", long), strings.Repeat("u", long-1)+"x"
-	h := guarded(&device{accounts: map[string]account{known: {"s3cr3t", soap.LevelAdministrator}}}, noonClock)
+	d := &device{accounts: map[string]account{}}
+	h := guarded(d, noonClock)
 	nonce := challenged(t, post(h, envelope("", get)))
-	cost := func(f func()) uint64 {
-		const runs = 4
-		var before, after runtime.MemStats
-		runtime.ReadMemStats(&before)
-		for range runs {
-			f()
-		}
-		runtime.ReadMemStats(&after)
-		return (after.TotalAlloc - before.TotalAlloc) / runs
-	}
-	for name, ask := range map[string]func(user string) func(){
-		"token": func(user string) func() {
+	for name, tc := range map[string]struct {
+		long int // of the name, as far as the way to log in lets it be
+		ask  func(user string) func()
+	}{
+		"token": {100 << 10, func(user string) func() {
 			u := newToken(user, "wrong", noon)
-			u.nonce = strings.Repeat("0123", long/4)
+			u.nonce = strings.Repeat("0123", len(user)/4)
 			body := envelope(u.String(), get)
 			return func() { refused(t, post(h, body)) }
-		},
-		"digest": func(user string) func() {
+		}},
+		"digest": {3 << 10, func(user string) func() {
 			change := authorization(login{user: user, password: "wrong", nonce: nonce}.header())
 			return func() { challenged(t, post(h, envelope("", get), change)) }
-		},
+		}},
 	} {
-		a, b := cost(ask(known)), cost(ask(unknown))
-		if max(a, b)-min(a, b) > long/4 {
+		known, unknown := strings.Repeat("u", tc.long), strings.Repeat("u", tc.long-1)+"x"
+		d.accounts[known] = account{"s3cr3t", soap.LevelAdministrator}
+		cost := func(user string) int {
+			f := tc.ask(user)
+			return int(allocated(func() {
+				f()
+				if text := logged.take(); !strings.Contains(text, "the user or the password is wrong") {
+					t.Fatalf("%s: logged %.500s", name, text)
+				}
+			}))
+		}
+		if a, b := cost(known), cost(unknown); max(a, b)-min(a, b) > tc.long/4 {
 			t.Errorf("%s: a known user takes %d bytes, an unknown one %d", name, a, b)
 		}
 	}
-	logged.take()
 }

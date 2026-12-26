@@ -56,9 +56,10 @@ type Request struct {
 	To   string // wsa:To, empty without one
 }
 
-// Operation is one operation of a service.
+// Operation is one operation of a service. NewHandler panics on one without an
+// Access or a Handle.
 type Operation struct {
-	// Access is who may ask for it. Without one, nobody may.
+	// Access is who may ask for it.
 	Access Access
 
 	// Handle gives the reply: a struct that names its element, and those inside,
@@ -93,6 +94,11 @@ type Device interface {
 // NewHandler answers the requests of a camera, on any path. With noAuth, which
 // has to be asked for by name, no credential is looked at, and everybody may do
 // everything.
+//
+// It panics, as http.ServeMux does for a pattern given twice, when two operations
+// have the same namespace and name, be it in two services, when one has no Handle,
+// and when the Access of one is none of the constants, as when it is left out: these
+// are mistakes of the program, and not of its input.
 func NewHandler(d Device, noAuth bool, services ...Service) http.Handler {
 	return newHandler(d, noAuth, time.Now, rand.Text, services...)
 }
@@ -104,11 +110,31 @@ func newHandler(d Device, noAuth bool, now func() time.Time, draw func() string,
 		now: now, key: []byte(draw()), decoy: draw(),
 	}
 	for _, service := range services {
-		for name, operation := range service.Operations {
-			h.operations[xml.Name{Space: service.Namespace, Local: name}] = operation
+		for local, operation := range service.Operations {
+			name := xml.Name{Space: service.Namespace, Local: local}
+			if problem := h.problem(name, operation); problem != "" {
+				panic(fmt.Sprintf("soap: the operation %s in %s %s", name.Local, name.Space, problem))
+			}
+			h.operations[name] = operation
 		}
 	}
 	return h
+}
+
+// problem says why an operation cannot be added to those there are, and "" when it
+// can.
+func (h *handler) problem(name xml.Name, o Operation) string {
+	_, twice := h.operations[name]
+	switch {
+	case twice:
+		return "is there twice"
+	case o.Handle == nil:
+		return "has no Handle"
+	case !o.Access.known():
+		return "has no Access of ONVIF Core section 5.12.2.3"
+	default:
+		return ""
+	}
 }
 
 // handler has all its state to itself: the cameras of a process share nothing.

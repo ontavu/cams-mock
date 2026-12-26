@@ -47,9 +47,6 @@ func TestAccess(t *testing.T) {
 		{"Unrecoverable", soap.Unrecoverable, []soap.Level{a}},
 		{"ReadMedia", soap.ReadMedia, []soap.Level{a, o, u}},
 		{"Actuate", soap.Actuate, []soap.Level{a, o}},
-		// An operation whose class was forgotten is for nobody.
-		{"None", soap.Access(0), nil},
-		{"Unknown", soap.Access(99), nil},
 	}
 	operations := map[string]soap.Operation{}
 	for _, line := range table {

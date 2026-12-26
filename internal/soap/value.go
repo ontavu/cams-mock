@@ -34,11 +34,7 @@ const whiteSpace = " \t\r\n"
 // in Configuration/Name: the prefixes are the client's to choose, and etree would
 // compare them as they are written.
 func Text(e *etree.Element, path string) string {
-	found := e.FindElement(path)
-	if found == nil {
-		return ""
-	}
-	return textOf(found)
+	return textOf(e.FindElement(path))
 }
 
 // Bool is the xs:boolean at path below e, a path as that of Text, and whether

@@ -56,6 +56,7 @@ func FuzzHandler(f *testing.F) {
 	for _, body := range []string{
 		"", "<", "<a/>", envelope("", get), envelope("", "<d:Free><a><b>true</b></a></d:Free>"), envelope("", "<d:Free/><d:Free/>"),
 		envelope(oldToken, get), envelope("<w:Security><w:UsernameToken/></w:Security>", get),
+		envelope(oldToken+oldToken, get), envelope(strings.Replace(oldToken, "<w:Username>", `<x:Username xmlns:x="urn:x"/><w:Username>`, 1), get),
 		envelope(`<a:To>b</a:To><a:MessageID>c</a:MessageID><x e:mustUnderstand="1"/>`, "<d:Free/>"),
 		envelope("", "<x/>"), envelope("", "<d:Other/>"), "<!DOCTYPE a>" + envelope("", get), deep(65),
 		strings.Replace(envelope("", get), ns.SOAP, "http://schemas.xmlsoap.org/soap/envelope/", 1),

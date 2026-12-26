@@ -20,9 +20,11 @@ import (
 	"context"
 	"encoding/json"
 	"encoding/xml"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -116,6 +118,14 @@ func open(name string, handle func(context.Context, *soap.Request) (any, error))
 	}})
 }
 
+// uncalled is an operation that the requests of a test do not get to.
+func uncalled(t testing.TB) func(context.Context, *soap.Request) (any, error) {
+	return func(context.Context, *soap.Request) (any, error) {
+		t.Error("the operation is called")
+		return done{}, nil
+	}
+}
+
 const soap12 = "application/soap+xml; charset=utf-8"
 
 // envelope is a request, with prefixes that are not those of the replies.
@@ -165,6 +175,20 @@ func find(t testing.TB, w *httptest.ResponseRecorder, path ...xml.Name) *etree.E
 		at = at.ChildElements()[i]
 	}
 	return at
+}
+
+// allocated is how many bytes f takes from the heap: the least of a few runs, for
+// what else goes on in the process only adds to it.
+func allocated(f func()) uint64 {
+	least := uint64(math.MaxUint64)
+	for range 8 {
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		f()
+		runtime.ReadMemStats(&after)
+		least = min(least, after.TotalAlloc-before.TotalAlloc)
+	}
+	return least
 }
 
 func in(space, local string) xml.Name { return xml.Name{Space: space, Local: local} }

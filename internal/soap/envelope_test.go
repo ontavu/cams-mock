@@ -19,6 +19,7 @@ import (
 	"context"
 	"encoding/xml"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -97,22 +98,110 @@ func TestEnvelope_NotWellFormed(t *testing.T) {
 		"too many headers":         envelope(strings.Repeat("<x/>", 65), "<d:Get/>"),
 	} {
 		t.Run(name, func(t *testing.T) {
-			h := open("Get", func(context.Context, *soap.Request) (any, error) {
-				t.Error("the operation is called")
-				return done{}, nil
-			})
-			fault(t, post(h, body), http.StatusBadRequest, "s:Sender", "ter:WellFormed")
+			fault(t, post(open("Get", uncalled(t)), body), http.StatusBadRequest, "s:Sender", "ter:WellFormed")
 		})
 	}
 }
 
-// The log says what is wrong with the XML, and cuts it.
-func TestEnvelope_Log(t *testing.T) {
+// What a request may ask of the parser is bounded by its marks, and not by its
+// bytes alone.
+func TestEnvelope_Marks(t *testing.T) {
+	const most = 4096
+	h := open("Get", operation(soap.PreAuth).Handle)
+	// with is a request with so many "<" and "=" in all.
+	with := func(elements, attributes int) string {
+		bare := envelope("", "<d:Get></d:Get>")
+		var b strings.Builder
+		for i := range attributes - strings.Count(bare, "=") {
+			fmt.Fprintf(&b, " a%d='b'", i)
+		}
+		b.WriteString(">" + strings.Repeat("<x/>", elements-strings.Count(bare, "<")))
+		return envelope("", "<d:Get"+b.String()+"</d:Get>")
+	}
+	ok(t, post(h, with(most, 100)), in(ns.Device, "Done"))
+	ok(t, post(h, with(100, most)), in(ns.Device, "Done"))
+	ok(t, post(h, with(most, most)), in(ns.Device, "Done"))
+	fault(t, post(h, with(most+1, 100)), http.StatusBadRequest, "s:Sender", "ter:WellFormed")
+	fault(t, post(h, with(100, most+1)), http.StatusBadRequest, "s:Sender", "ter:WellFormed")
+}
+
+// What is over the bounds is refused before a tree is built of it, which would take
+// some 20 MB.
+func TestEnvelope_MarksCost(t *testing.T) {
+	h := soap.NewHandler(&device{}, false, soap.Service{Namespace: ns.Device, Operations: map[string]soap.Operation{
+		"Get": {Access: soap.PreAuth, Handle: uncalled(t)}}})
+	for name, body := range map[string]string{
+		"elements":   envelope("", "<d:Get>"+strings.Repeat("<a/>", 65000)+"</d:Get>"),
+		"attributes": envelope("", "<d:Get"+strings.Repeat(" a=''", 52000)+"/>"),
+	} {
+		// What it takes to read its bytes depends on the build: -race doubles it.
+		reading := allocated(func() {
+			if _, err := io.ReadAll(strings.NewReader(body)); err != nil {
+				t.Fatal(err)
+			}
+		})
+		cost := allocated(func() {
+			fault(t, post(h, body), http.StatusBadRequest, "s:Sender", "ter:WellFormed")
+		})
+		if cost > reading+1<<20 {
+			t.Errorf("%s: %d bytes are allocated, and %d to read it alone", name, cost, reading)
+		}
+	}
 	logged.take()
-	name := strings.Repeat("b", 100000)
-	fault(t, post(open("Get", nil), envelope("", "<d:Get>&"+name+";</d:Get>")), http.StatusBadRequest, "s:Sender", "ter:WellFormed")
-	if text := logged.take(); !strings.Contains(text, "invalid character entity &bb") || len(text) > 1000 {
-		t.Errorf("logged %d bytes: %.500s", len(text), text)
+}
+
+// The log says where a request stops being XML, and why, and repeats none of it: a
+// password can be where it breaks.
+func TestEnvelope_Log(t *testing.T) {
+	const secret = "s3cr3tPa5s"
+	// Its line is the seventh of the request.
+	password := func(text string) string {
+		return envelope("<w:Security><w:UsernameToken>\n<w:Password>"+text+"</w:Password></w:UsernameToken></w:Security>", get)
+	}
+	cutAfter := func(body string) string { return body[:strings.Index(body, secret)+len(secret)] }
+	good := password(secret)
+	for name, tc := range map[string]struct{ body, says string }{
+		"cut in the password":     {cutAfter(good), "the tags do not match"},
+		"cut in a tag":            {cutAfter(password("<" + secret)), "line 7: unexpected EOF"},
+		"cut in an end tag":       {cutAfter(password("</" + secret)), "line 7: unexpected EOF"},
+		"an entity":               {password("x&" + secret + ";"), "line 7: invalid character entity"},
+		"a long entity":           {password("x&" + strings.Repeat(secret, 1000) + ";"), "line 7: invalid character entity"},
+		"an ampersand":            {password(secret[:4] + "&" + secret[4:]), "line 7: invalid character entity"},
+		"a character by number":   {password("&#" + secret + ";"), "line 7: invalid character entity"},
+		"a less-than":             {password(secret[:3] + "<" + secret[3:]), "line 7: expected attribute name"},
+		"a tag left open":         {password("<" + secret + ">"), "the tags do not match"},
+		"an end of another":       {password("</" + secret + ">"), "the tags do not match"},
+		"an end with more":        {password("</" + secret + " x>"), "line 7"},
+		"an attribute alone":      {strings.Replace(good, "Password>"+secret, "Password "+secret+">", 1), "line 7: attribute name without ="},
+		"an attribute not quoted": {strings.Replace(good, "Password>"+secret, "Password a="+secret+">", 1), "line 7: unquoted or missing attribute value"},
+		"a tag in an attribute":   {strings.Replace(good, "Password>"+secret, `Password a="<`+secret+`">`, 1), "line 7: unescaped < inside quoted string"},
+		"a name that is none":     {password("<" + secret + "\u00d7>"), "line 7: invalid XML name"},
+		"a control character":     {password(secret + "\x01"), "line 7: illegal character code"},
+		"not UTF-8":               {password(secret + "\xff"), "line 7: invalid UTF-8"},
+		"an end of CDATA":         {password(secret + "]]>"), "line 7"},
+		"not a CDATA":             {password("<![" + secret), "line 7"},
+		"not a comment":           {password("<!-- " + secret + "--" + secret + " -->"), "line 7"},
+		"another version of XML":  {strings.Replace(good, `"1.0"`, `"`+secret+`"`, 1), "this is not XML: "},
+		"a version in the middle": {password(`<?xml version="` + secret + `"?>`), "this is not XML: "},
+		"a DTD":                   {`<!DOCTYPE ` + secret + `>` + good, "a DTD is not accepted"},
+		"text before it":          {secret + good, "text outside the Envelope"},
+		"an instruction after it": {good + "<?" + secret + "?>", "something after the Envelope"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			logged.take()
+			w := post(open("Get", uncalled(t)), tc.body)
+			fault(t, w, http.StatusBadRequest, "s:Sender", "ter:WellFormed")
+			text := logged.take()
+			if !strings.Contains(text, `"level":"debug"`) || !strings.Contains(text, tc.says) || len(text) > 1000 {
+				t.Errorf("logged %.500s, want %q", text, tc.says)
+			}
+			// Nor a piece of it.
+			for i := range len(secret) - 3 {
+				if piece := secret[i : i+4]; strings.Contains(text, piece) || strings.Contains(w.Body.String(), piece) {
+					t.Fatalf("%q is told: %.500s\n%s", piece, text, w.Body)
+				}
+			}
+		})
 	}
 }
 
@@ -126,7 +215,7 @@ func TestEnvelope_Version(t *testing.T) {
 		"another element": `<Body xmlns="` + ns.SOAP + `"/>`,
 	} {
 		t.Run(name, func(t *testing.T) {
-			reason := fault(t, post(open("Get", nil), body), http.StatusInternalServerError, "s:VersionMismatch")
+			reason := fault(t, post(open("Get", uncalled(t)), body), http.StatusInternalServerError, "s:VersionMismatch")
 			if reason != "SOAP version mismatch" {
 				t.Errorf("the reason is %q", reason)
 			}
@@ -167,6 +256,64 @@ func TestEnvelope_MustUnderstand(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The namespace of an attribute is found by a walk through all those of its element
+// and of what is above it: to look up all of thousands takes the square of that. How
+// many are looked up is bounded, and it is this number which is tested here, not the
+// time, which says nothing on a busy machine.
+func TestEnvelope_MustUnderstand_Often(t *testing.T) {
+	const most = 4
+	often := func(n int) string {
+		var b strings.Builder
+		for i := range n {
+			fmt.Fprintf(&b, " p%d:mustUnderstand='1'", i)
+		}
+		return b.String()
+	}
+	// The worst that is let through: all the blocks there can be, each with all it can
+	// have, below as many attributes as can be.
+	worst := envelope(strings.Repeat("<x"+often(most)+"/>", 64), "<d:Get/>")
+	var fill strings.Builder
+	for i := range 4096 - strings.Count(worst, "=") {
+		fmt.Fprintf(&fill, " a%d=''", i)
+	}
+	worst = strings.Replace(worst, "<e:Envelope", "<e:Envelope"+fill.String(), 1)
+
+	h := open("Get", operation(soap.PreAuth).Handle)
+	for name, tc := range map[string]struct {
+		header string
+		codes  []string // none for a good request
+	}{
+		"as often as can be":           {"<x" + often(most) + "/>", nil},
+		"the last of them ours":        {"<x" + often(most-1) + ` e:mustUnderstand="1"/>`, []string{"s:MustUnderstand"}},
+		"the first of them ours":       {`<x e:mustUnderstand="1"` + often(most-1) + "/>", []string{"s:MustUnderstand"}},
+		"said twice, true and false":   {`<x xmlns:f="` + ns.SOAP + `" e:mustUnderstand="1" f:mustUnderstand="0"/>`, []string{"s:MustUnderstand"}},
+		"said twice, false and true":   {`<x xmlns:f="` + ns.SOAP + `" e:mustUnderstand="0" f:mustUnderstand="1"/>`, []string{"s:MustUnderstand"}},
+		"too often":                    {"<x" + often(most+1) + "/>", []string{"s:Sender", "ter:WellFormed"}},
+		"too often, the first ours":    {`<x e:mustUnderstand="1"` + often(most) + "/>", []string{"s:Sender", "ter:WellFormed"}},
+		"too often, the last no one's": {"<x" + often(most) + ` mustUnderstand="1"/>`, []string{"s:Sender", "ter:WellFormed"}},
+		"too often in the last block":  {strings.Repeat("<x/>", 62) + "<x" + often(most+1) + "/>", []string{"s:Sender", "ter:WellFormed"}},
+		"far too often":                {"<x" + often(4000) + "/>", []string{"s:Sender", "ter:WellFormed"}},
+		"another name":                 {"<x" + strings.ReplaceAll(often(most+1), "must", "may") + "/>", nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := post(h, envelope("<a:MessageID>m</a:MessageID>"+tc.header, "<d:Get/>"))
+			switch len(tc.codes) {
+			case 0:
+				ok(t, w, in(ns.Device, "Done"))
+			case 1:
+				fault(t, w, http.StatusInternalServerError, tc.codes...)
+			default:
+				fault(t, w, http.StatusBadRequest, tc.codes...)
+			}
+			if _, relatesTo := addressing(t, w); relatesTo != "m" {
+				t.Errorf("RelatesTo is %q", relatesTo)
+			}
+		})
+	}
+	ok(t, post(h, worst), in(ns.Device, "Done"))
+	fault(t, post(h, strings.Replace(worst, "<e:Envelope", "<e:Envelope a=''", 1)), http.StatusBadRequest, "s:Sender", "ter:WellFormed")
 }
 
 // addressing gives the WS-Addressing properties of a reply, "-" for none.

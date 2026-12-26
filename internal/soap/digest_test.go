@@ -223,7 +223,7 @@ func TestNoMessage(t *testing.T) {
 	right := authorization(login{user: "u", password: "p", nonce: challenged(t, post(h, ""))}.header())
 	ok(t, post(h, envelope("", get), right), in(ns.Device, "Done"))
 	plain(t, post(h, "", right), http.StatusBadRequest)
-	plain(t, post(open("Get", nil), ""), http.StatusBadRequest)
+	plain(t, post(open("Get", uncalled(t)), ""), http.StatusBadRequest)
 }
 
 // Another scheme is as no credential.
@@ -233,6 +233,36 @@ func TestDigest_OtherSchemes(t *testing.T) {
 	for _, value := range []string{"", " ", "Basic dTpw", "Bearer x", `Digestive username="u"`, "u", ","} {
 		challenged(t, post(h, envelope("", get), authorization(value)))
 		ok(t, post(h, envelope(token("u", "p"), get), authorization(value)), in(ns.Device, "Done"))
+	}
+}
+
+// A header too long is a wrong Digest, whatever it says, and is not parsed.
+func TestDigest_Long(t *testing.T) {
+	const most = 4096
+	d := &device{accounts: map[string]account{"u": {"p", soap.LevelUser}}}
+	h := guarded(d, time.Now)
+	right := login{user: "u", password: "p", nonce: challenged(t, post(h, envelope("", get)))}.header() + `, opaque="`
+	of := func(n int) func(*http.Request) {
+		return authorization(right + strings.Repeat("x", n-len(right)-1) + `"`)
+	}
+	ok(t, post(h, envelope("", get), of(most)), in(ns.Device, "Done"))
+	logged.take()
+	challenged(t, post(h, envelope("", get), of(most+1)))
+	if text := logged.take(); !strings.Contains(text, "the header is over 4096 bytes") || strings.Contains(text, "xxx") {
+		t.Errorf("logged %.500s", text)
+	}
+	challenged(t, post(h, envelope(token("u", "p"), get), of(most+1)))
+	// Another scheme is still as no credential.
+	ok(t, post(h, envelope(token("u", "p"), get), authorization("Bearer "+strings.Repeat("x", most))), in(ns.Device, "Done"))
+
+	var b strings.Builder
+	b.WriteString("Digest ")
+	for i := 0; b.Len() < 1<<20; i++ {
+		fmt.Fprintf(&b, "a%d=b,", i)
+	}
+	long := authorization(b.String())
+	if cost := allocated(func() { challenged(t, post(h, envelope("", get), long)) }); cost > 100<<10 {
+		t.Errorf("%d bytes are allocated for a header of 1 MB", cost)
 	}
 }
 
