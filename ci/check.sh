@@ -55,6 +55,11 @@ fi
 log "go test -race"
 go test -race -count=1 -timeout 15m ./...
 
+# A test that needs multicast skips where there is none, and the run above says
+# nothing of it. This one says which of the two it was.
+log "found over multicast, by the client of cams-agent"
+go test -race -count=1 -v -run '^TestFoundByTheClientOfCamsAgent$' ./internal/discovery
+
 log "the working tree is unchanged"
 [ "$(tree_state)" = "$tree_before" ] || { git status --short; die "the checks changed the working tree"; }
 
