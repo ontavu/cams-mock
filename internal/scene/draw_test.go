@@ -13,11 +13,11 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-// Package uuid makes and reads the UUIDs of RFC 9562.
 package scene_test
 
 import (
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"slices"
 	"strings"
@@ -40,10 +40,18 @@ const mixed = `{"activities":[
 	{"kind":"person","lasts":"3s","when":[{"days":["wed","thu"],"every":"1m"}]}
 ]}`
 
-// instant reads a time of 2027 as clocks show it in a zone.
+// beats has two activities that start by a beat, on fractions of a second, and last
+// for a length that is drawn.
+const beats = `{"activities":[
+	{"kind":"vehicle","lasts":["2s","9s"],"when":[{"every":"1.5s"}]},
+	{"kind":"animal","lasts":["100ms","5s"],"when":[{"every":"3.5s"}]}
+]}`
+
+// instant reads a time of 2027 as clocks show it in a zone, with or without seconds.
 func instant(t testing.TB, zone *time.Location, text string) time.Time {
 	t.Helper()
-	at, err := time.ParseInLocation("2006-01-02 15:04", "2027-"+text, zone)
+	text = "2027-" + text
+	at, err := time.ParseInLocation("2006-01-02 15:04:05"[:len(text)], text, zone)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -162,6 +170,7 @@ func TestGolden(t *testing.T) {
 		length int // milliseconds
 		id     uint32
 	}
+	paris := location(t, "Europe/Paris")
 	for _, tc := range []struct {
 		policy   string
 		from, to string // in Paris
@@ -193,11 +202,48 @@ func TestGolden(t *testing.T) {
 			{scene.Vehicle, "11:00:40.000", 4000, 0x1cdf3bf5},
 			{scene.Vehicle, "11:00:50.000", 4000, 0x0aa3c9bf},
 		}},
+		{"city-street", "01-09 01:00", "01-09 02:00", []golden{
+			{scene.Vehicle, "00:02:44.638", 5784, 0x62cf96f7},
+			{scene.Vehicle, "00:06:15.147", 3831, 0x334851be},
+			{scene.Vehicle, "00:10:36.372", 4707, 0xb39c5586},
+			{scene.Vehicle, "00:11:01.930", 4717, 0x0dcff480},
+			{scene.Vehicle, "00:12:05.052", 3282, 0x667a2b5a},
+			{scene.Vehicle, "00:12:57.119", 4698, 0x4d6db979},
+			{scene.Vehicle, "00:13:16.535", 3380, 0xe0116181},
+			{scene.Vehicle, "00:24:56.011", 3120, 0x6ebbe50b},
+			{scene.Vehicle, "00:31:03.145", 5776, 0x4196629b},
+			{scene.Vehicle, "00:38:56.348", 2576, 0x105313ea},
+			{scene.Vehicle, "00:41:27.393", 2532, 0x47b06077},
+			{scene.Vehicle, "00:45:45.422", 3977, 0x02fc23cf},
+			{scene.Person, "00:47:16.587", 18106, 0x9258c532},
+			{scene.Vehicle, "00:50:07.726", 4937, 0xc850f3f4},
+			{scene.Vehicle, "00:50:38.004", 3140, 0x9fb34031},
+		}},
+		{"front-door", "01-09 09:00", "01-09 10:00", []golden{
+			{scene.Person, "08:32:29.351", 37684, 0xc3c6d951},
+			{scene.Person, "08:46:52.613", 18323, 0xff3f2fde},
+			{scene.DigitalInput, "08:50:24.797", 1000, 0xbdf00287},
+		}},
+		{"mine", "01-09 12:00:00", "01-09 12:00:10", []golden{ // beats
+			{scene.Vehicle, "11:00:00.000", 8643, 0x7c523c83},
+			{scene.Animal, "11:00:01.000", 1654, 0x8d143ab4},
+			{scene.Vehicle, "11:00:01.500", 2593, 0x8ac8ecbf},
+			{scene.Vehicle, "11:00:03.000", 5496, 0xe3e4cf8f},
+			{scene.Vehicle, "11:00:04.500", 7403, 0x469c657e},
+			{scene.Animal, "11:00:04.500", 4730, 0xf3f1bea3},
+			{scene.Vehicle, "11:00:06.000", 7601, 0x0ee3c1de},
+			{scene.Vehicle, "11:00:07.500", 4159, 0xf20e0cae},
+			{scene.Animal, "11:00:08.000", 4292, 0xe23dfcef},
+			{scene.Vehicle, "11:00:09.000", 5472, 0x3143a0f4},
+		}},
 	} {
-		paris := location(t, "Europe/Paris")
+		p := parse(t, beats, paris)
+		if tc.policy != "mine" {
+			p = builtin(t, tc.policy, paris)
+		}
 		from, to := instant(t, paris, tc.from), instant(t, paris, tc.to)
 		var got []golden
-		for _, a := range builtin(t, tc.policy, paris).Starting("lab-1", from, to) {
+		for _, a := range p.Starting("lab-1", from, to) {
 			got = append(got, golden{a.Kind, a.Start.Format("15:04:05.000"), int(a.End.Sub(a.Start).Milliseconds()), a.ID})
 		}
 		if !slices.Equal(got, tc.want) {
@@ -508,6 +554,59 @@ func TestStarting_Before1970(t *testing.T) {
 				break
 			}
 		}
+	}
+}
+
+// Nothing starts from the year 10000 on, and whatever is asked is answered at once.
+// Here a call that does not return is the failure: it was so for the beats, whose
+// milliseconds since 1970 pass over an int64 292 million years from now.
+func TestFarInstants(t *testing.T) {
+	const lasts = 12 * time.Second
+	p := parse(t, policy(activity(`"12s"`, `{"from":"00:01","to":"23:59","per_hour":600}`,
+		`{"from":"23:59","to":"00:01","every":"10s"}`)), nil)
+	end := time.Date(10000, time.January, 1, 0, 0, 0, 0, time.UTC)
+	for _, at := range []time.Time{
+		{}, time.UnixMilli(math.MinInt64), time.Date(9999, time.December, 31, 12, 0, 0, 0, time.UTC),
+		end, time.Date(300_000_000, time.January, 1, 0, 0, 0, 0, time.UTC), time.UnixMilli(math.MaxInt64),
+		time.Unix(1<<55, 0), time.Unix(9_223_372_036_854_775, 0),
+	} {
+		least, most := 500, 700
+		if !at.Before(end) {
+			least, most = 0, 0
+		}
+		if n := len(p.Starting("a", at, at.Add(time.Hour))); n < least || n > most {
+			t.Errorf("%d activities in the hour from %v, want %d to %d", n, at, least, most)
+		}
+		var active []scene.Activity
+		next := at.Add(time.Hour)
+		for _, a := range p.Starting("a", at.Add(-lasts), next) {
+			if !a.Start.After(at) && a.End.After(at) {
+				active = append(active, a)
+			}
+			for _, event := range []time.Time{a.Start, a.Crossing(), a.End} {
+				if event.After(at) && event.Before(next) {
+					next = event
+				}
+			}
+		}
+		if got := p.Active("a", at); !slices.Equal(got, active) {
+			t.Errorf("Active(%v) = %+v, want %+v", at, got, active)
+		}
+		if got := p.Next("a", at); !got.Equal(next) {
+			t.Errorf("Next(%v) = %v, want %v", at, got, next)
+		}
+	}
+
+	// The last ones come, and end in their time.
+	last := p.Starting("a", end.Add(-time.Minute), end.Add(time.Hour))
+	if len(last) != 6 || !last[5].Start.Equal(end.Add(-10*time.Second)) || !last[5].End.Equal(last[5].Start.Add(lasts)) {
+		t.Fatalf("the last minute of 9999 has %+v", last)
+	}
+	if got := p.Active("a", end.Add(time.Second)); !slices.Equal(got, last[5:]) {
+		t.Errorf("a second later, %+v are under way, want %+v", got, last[5:])
+	}
+	if got := p.Next("a", end); !got.Equal(last[5].End) {
+		t.Errorf("Next(%v) = %v, want %v", end, got, last[5].End)
 	}
 }
 

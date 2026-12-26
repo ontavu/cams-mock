@@ -13,7 +13,6 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-// Package uuid makes and reads the UUIDs of RFC 9562.
 package scene
 
 import (
@@ -25,12 +24,24 @@ import (
 	"time"
 )
 
+// endOfTime is the year 10000, the first that neither RFC 3339 nor our messages can
+// write: nothing starts from then on. Long after it, a count of milliseconds since
+// 1970 no longer fits an int64, and drawing would go on for ever.
+var endOfTime = time.Date(10000, time.January, 1, 0, 0, 0, 0, time.UTC)
+
 // Starting gives the activities that start at from or later, and before to, in the
-// order they start. Those that start together come in the order of the policy.
+// order they start. Those that start together come in the order of the policy. A to
+// after endOfTime is taken as endOfTime.
 //
 // Nothing is kept from one call to the next: every hour that the two instants touch
 // is drawn again, so the cost grows with the hours. Callers ask for a few.
 func (p *Policy) Starting(camera string, from, to time.Time) []Activity {
+	if to.After(endOfTime) {
+		to = endOfTime
+	}
+	if !from.Before(to) {
+		return nil
+	}
 	d := drawing{policy: p, camera: camera, from: from, to: to}
 	for n, pat := range p.patterns {
 		if pat.peak > 0 {

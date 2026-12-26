@@ -13,7 +13,6 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-// Package uuid makes and reads the UUIDs of RFC 9562.
 package scene
 
 import (
@@ -38,7 +37,7 @@ func readObject(raw json.RawMessage, spec any, fields string) error {
 	err := d.Decode(spec)
 	var notAnObject *json.UnmarshalTypeError
 	switch {
-	case errors.As(err, &notAnObject):
+	case errors.As(err, &notAnObject), string(raw) == "null": // no error to encoding/json
 		return fmt.Errorf("%s: want an object with %s", show(raw), fields)
 	case err != nil:
 		return fmt.Errorf("%w: want an object with %s", err, fields)
@@ -49,28 +48,14 @@ func readObject(raw json.RawMessage, spec any, fields string) error {
 	return nil
 }
 
-// item is an element of a list, with its place in it, from 1.
-type item struct {
-	place int
-	raw   json.RawMessage
-}
-
-// readList leaves out the nulls, which have a place all the same. It tells whether
-// raw is a list, and takes one that is not given as empty.
-func readList(raw json.RawMessage) (items []item, ok bool) {
+// readList tells whether raw is a list, and takes one that is not given as empty. A
+// null in it is an element like any other, for whoever reads the elements to refuse.
+func readList(raw json.RawMessage) (items []json.RawMessage, ok bool) {
 	if !given(raw) {
 		return nil, true
 	}
-	var all []json.RawMessage
-	if err := json.Unmarshal(raw, &all); err != nil {
-		return nil, false
-	}
-	for i, raw := range all {
-		if given(raw) {
-			items = append(items, item{i + 1, raw})
-		}
-	}
-	return items, true
+	err := json.Unmarshal(raw, &items)
+	return items, err == nil
 }
 
 // readText tells whether raw is a string.
@@ -89,7 +74,7 @@ func readDuration(key string, raw json.RawMessage, least, most time.Duration) (t
 	return d, nil
 }
 
-// given tells whether a field is there, and not null.
+// given tells whether a field of an object is there, and not null.
 func given(raw json.RawMessage) bool { return len(raw) > 0 && string(raw) != "null" }
 
 // show is what an error quotes of a value: on one line, and not too long.

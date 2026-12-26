@@ -13,13 +13,13 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-// Package uuid makes and reads the UUIDs of RFC 9562.
 package scene_test
 
 import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -74,19 +74,34 @@ func builtin(t testing.TB, name string, zone *time.Location) *scene.Policy {
 }
 
 // when is a policy of one activity with these windows.
-func when(windows ...string) string {
-	return `{"activities":[{"kind":"vehicle","lasts":"1s","when":[` + strings.Join(windows, ",") + `]}]}`
+func when(windows ...string) string { return policy(activity(`"1s"`, windows...)) }
+
+// lasting is a policy of one activity, every two minutes.
+func lasting(lasts string) string { return policy(activity(lasts, `{"every":"2m"}`)) }
+
+// activity is one of a policy, with its lasts and its windows.
+func activity(lasts string, windows ...string) string {
+	return `{"kind":"vehicle","lasts":` + lasts + `,"when":[` + strings.Join(windows, ",") + `]}`
 }
 
-// lasting is a policy of one activity, every ten seconds.
-func lasting(lasts string) string {
-	return `{"activities":[{"kind":"vehicle","lasts":` + lasts + `,"when":[{"every":"10s"}]}]}`
+// policy is one with these activities.
+func policy(activities ...string) string {
+	return `{"activities":[` + strings.Join(activities, ",") + `]}`
 }
 
-func repeated(n int) string {
-	one := `{"kind":"motion","lasts":"1s","when":[{"every":"1h"}]}`
-	return `{"activities":[` + strings.Repeat(one+",", n-1) + one + `]}`
+// minutes gives windows of a minute, one after the other from noon.
+func minutes(n int) []string {
+	var all []string
+	for i := range n {
+		start := time.Date(2027, time.January, 6, 12, i, 0, 0, time.UTC)
+		all = append(all, fmt.Sprintf(`{"from":%q,"to":%q,"every":"1m"}`,
+			start.Format("15:04"), start.Add(time.Minute).Format("15:04")))
+	}
+	return all
 }
+
+// repeated is a policy of n activities that are the same.
+func repeated(n int, activity string) string { return policy(slices.Repeat([]string{activity}, n)...) }
 
 // refusal is a policy that is refused, and what is said of it after its name.
 type refusal struct{ raw, says string }
@@ -102,16 +117,18 @@ func refusals() []refusal {
 		{`{"activities":[]}]`, `something follows its JSON value`},
 		{`{"activities":[],"colour":"red"}`, `json: unknown field "colour": ` + policyRule},
 		{`{}`, `no activities: want a list, [] when nothing happens`},
-		{`null`, `no activities: want a list, [] when nothing happens`},
+		{`null`, `null: ` + policyRule},
 		{`{"activities":null}`, `no activities: want a list, [] when nothing happens`},
 		{`{"activities":{}}`, `activities {}: want a list`},
 		{`{"timezone":3,"activities":[]}`, `timezone 3: want a string`},
 		{`{"timezone":"","activities":[]}`, `timezone "": ` + zoneRule},
 		{`{"timezone":"Local","activities":[]}`, `timezone "Local": ` + zoneRule},
 		{`{"timezone":"Mars","activities":[]}`, `timezone "Mars": ` + zoneRule + `: unknown time zone Mars`},
-		{repeated(33), `33 activities: want at most 32`},
+		{repeated(33, activity(`"1s"`, `{"every":"1h"}`)), `33 activities: want at most 32`},
 
-		{`{"activities":[null,3]}`, `activity 2: 3: ` + activityRule},
+		{`{"activities":[null]}`, `activity 1: null: ` + activityRule},
+		{policy(activity(`"1s"`, `{"every":"1h"}`), `null`), `activity 2: null: ` + activityRule},
+		{policy(activity(`"1s"`, `{"every":"1h"}`), `3`), `activity 2: 3: ` + activityRule},
 		{`{"activities":[{"kind":"animal","colour":"red"}]}`,
 			`activity 1, animal: json: unknown field "colour": ` + activityRule},
 		{`{"activities":[{"colour":"red","kind":"animal"}]}`,
@@ -127,13 +144,18 @@ func refusals() []refusal {
 		{`{"activities":[{"kind":"motion","lasts":"1s"}]}`, `activity 1, motion: no window: want one at least in when`},
 		{`{"activities":[{"kind":"motion","lasts":"1s","when":null}]}`, `activity 1, motion: no window: want one at least in when`},
 		{when(), first + `no window: want one at least in when`},
-		{when(`null`), first + `no window: want one at least in when`},
+		{when(minutes(65)...), first + `65 windows: want at most 64`},
+		{when(slices.Repeat([]string{`{"every":"never"}`}, 65)...), first + `65 windows: want at most 64`},
 		{`{"activities":[{"kind":"digital-input","lasts":"1s","when":{"per_hour":1}}]}`,
 			`activity 1, digital-input: when {"per_hour":1}: want a list`},
 
 		{lasting(`["3s"]`), first + `lasts ["3s"]: ` + lastsRule},
 		{lasting(`[]`), first + `lasts []: ` + lastsRule},
 		{lasting("[\"3s\",\n \"4s\", \"5s\"]"), first + `lasts ["3s", "4s", "5s"]: ` + lastsRule},
+		{lasting(`["3s", null, "8s"]`), first + `lasts ["3s", null, "8s"]: ` + lastsRule},
+		{lasting(`[null]`), first + `lasts [null]: ` + lastsRule},
+		{lasting(`[null,"3s"]`), first + `lasts null: ` + lengthRule},
+		{lasting(`["3s",null]`), first + `lasts null: ` + lengthRule},
 		{lasting(`["8s","3s"]`), first + `lasts ["8s","3s"]: want the lower bound first`},
 		{lasting(`["99ms","3s"]`), first + `lasts "99ms": ` + lengthRule},
 		{lasting(`["3s","1h1ms"]`), first + `lasts "1h1ms": ` + lengthRule},
@@ -145,6 +167,8 @@ func refusals() []refusal {
 
 	all = append(all,
 		refusal{when(`"always"`), window + `"always": ` + windowRule},
+		refusal{when(`null`), window + `null: ` + windowRule},
+		refusal{when(`{"days":["mon"],"every":"1m"}`, `null`), first + `window 2: null: ` + windowRule},
 		refusal{when(`{"every":"1s","colour":"red"}`), window + `json: unknown field "colour": ` + windowRule},
 		refusal{when(`{"every":"10s","per_hour":3}`), window + `per_hour and every: want one of them`},
 		refusal{when(`{}`), window + `neither per_hour nor every: want one of them`},
@@ -153,14 +177,14 @@ func refusals() []refusal {
 			`{"to":"01:00","from":"00:00","per_hour":3600},{"from":"02:00","to":"03:00","per_hour":0.1},` +
 			`{"from":"04:00","to":"05:00","per_hour":4000}]}]}`,
 			`activity 2, vehicle: window 3: per_hour 4000: want over 0, up to 3600`},
-		refusal{when(`null`, `{"per_hour":-1}`), first + `window 2: per_hour -1: want over 0, up to 3600`},
+		refusal{when(`{"days":["mon"],"every":"1m"}`, `{"per_hour":-1}`), first + `window 2: per_hour -1: want over 0, up to 3600`},
 		refusal{when(`{"from":"06:00","per_hour":1}`), window + `from without to: want both, or neither for all day`},
 		refusal{when(`{"from":null,"to":"06:00","per_hour":1}`), window + `to without from: want both, or neither for all day`},
 		refusal{when(`{"from":"06:00","to":"06:00","per_hour":1}`),
 			window + `from and to are both "06:00": leave them out for all day`},
 		refusal{when(`{"days":"mon","per_hour":1}`), window + `days "mon": want a list`},
 		refusal{when(`{"days":[],"per_hour":1}`), window + `days []: want one at least, or no days for every day`},
-		refusal{when(`{"days":[null],"per_hour":1}`), window + `days [null]: want one at least, or no days for every day`},
+		refusal{when(`{"days":[null],"per_hour":1}`), window + `days: null: ` + dayRule},
 		refusal{when(`{"days":["mon","tue","mon"],"per_hour":1}`), window + `days: "mon" is given twice`},
 	)
 	for _, value := range []string{`3600.001`, `-0.5`, `1e400`, `-1e400`} {
@@ -183,12 +207,17 @@ func refusals() []refusal {
 			refusal{when(`{"from":` + value + `,"to":"07:00","per_hour":1}`), window + `from ` + value + `: ` + hourRule},
 			refusal{when(`{"from":"07:00","to":` + value + `,"per_hour":1}`), window + `to ` + value + `: ` + hourRule})
 	}
-	for _, value := range []string{`"Mon"`, `"monday"`, `""`, `1`, `["mon"]`} {
+	for _, value := range []string{`"Mon"`, `"monday"`, `""`, `1`, `["mon"]`, `null`} {
 		all = append(all, refusal{when(`{"days":["sun",` + value + `],"per_hour":1}`), window + `days: ` + value + `: ` + dayRule})
 	}
 	for _, pair := range overlaps {
 		if pair.at != "" {
 			all = append(all, refusal{when(pair.a, pair.b), first + `window 2: it overlaps window 1, both hold ` + pair.at})
+		}
+	}
+	for _, whole := range wholes {
+		if whole.says != "" {
+			all = append(all, refusal(whole))
 		}
 	}
 	return all
@@ -235,6 +264,84 @@ func TestParse_NameTaken(t *testing.T) {
 	}
 }
 
+// The name separates policies in the draw, and shows in messages and logs.
+func TestParse_BadName(t *testing.T) {
+	const quiet = `{"activities":[]}`
+	for name, quoted := range map[string]string{
+		"": `""`, "\x00": `"\x00"`, "a\x00b": `"a\x00b"`, "mine\n": `"mine\n"`, "\x7f": `"\x7f"`, "a\u0085": `"a\u0085"`,
+	} {
+		p, err := scene.Parse(name, json.RawMessage(quiet), nil)
+		want := `bad event policy ` + quoted + `: want a name, with no control character in it`
+		if p != nil || !errors.Is(err, scene.ErrBadPolicy) || err.Error() != want {
+			t.Errorf("Parse(%q) = %v, %v, want %s", name, p, err, want)
+		}
+	}
+	for _, name := range []string{"m", " ", "my street", "Entrée", "通り", "a/b\"c"} {
+		if _, err := scene.Parse(name, json.RawMessage(quiet), nil); err != nil {
+			t.Error(err)
+		}
+	}
+}
+
+const (
+	tooMany = ` activities an hour, adding up the busiest window of each activity: want at most 3600`
+	tooLong = ` activities under way at once on average, adding up the busiest window and the longest lasts of each activity:` +
+		` want at most 32, with fewer an hour or shorter ones`
+)
+
+// wholes are policies that are within the limits of the whole, or at them, and some
+// that pass them by little, with what is said then.
+var wholes = []struct{ raw, says string }{
+	{policy(activity(`"1s"`, `{"per_hour":3600}`)), ``},
+	{policy(activity(`"1s"`, `{"per_hour":1800}`), activity(`"1s"`, `{"per_hour":1800}`)), ``},
+	{policy(activity(`"1s"`, `{"per_hour":1800}`), activity(`"1s"`, `{"per_hour":1800.001}`)), `3600.001` + tooMany},
+	{policy(activity(`"1s"`, `{"every":"2s"}`), activity(`"1s"`, `{"every":"2s"}`)), ``},
+	{policy(activity(`"1s"`, `{"every":"2s"}`), activity(`"1s"`, `{"every":"1.999s"}`)), `3600.90045` + tooMany},
+	{policy(activity(`"1s"`, `{"every":"2s"}`), activity(`"1s"`, `{"per_hour":1800}`)), ``},
+	{policy(activity(`"1s"`, `{"every":"2s"}`), activity(`"1s"`, `{"per_hour":1801}`)), `3601` + tooMany},
+	{repeated(2, activity(`"1s"`, `{"per_hour":3600}`)), `7200` + tooMany},
+	{repeated(32, activity(`"1h"`, `{"every":"1s"}`)), `115200` + tooMany},
+	// The busiest window of an activity counts, of either sort, and no other.
+	{policy(activity(`"1s"`, `{"days":["mon"],"per_hour":3000}`, `{"days":["tue"],"per_hour":2000}`, `{"days":["wed"],"every":"2s"}`),
+		activity(`"1s"`, `{"days":["mon"],"every":"10s"}`, `{"days":["tue"],"every":"6s"}`, `{"days":["wed"],"per_hour":500}`)), ``},
+	{policy(activity(`"1s"`, `{"days":["mon"],"per_hour":3000}`, `{"days":["tue"],"every":"2s"}`),
+		activity(`"1s"`, `{"days":["mon"],"per_hour":10}`, `{"days":["tue"],"every":"5s"}`)), `3720` + tooMany},
+	// It does not matter that they are busy at different hours.
+	{policy(activity(`"1s"`, `{"from":"06:00","to":"07:00","per_hour":2000}`),
+		activity(`"1s"`, `{"from":"18:00","to":"19:00","per_hour":2000}`)), `4000` + tooMany},
+
+	{policy(activity(`"32s"`, `{"per_hour":3600}`)), ``},
+	{policy(activity(`"32.001s"`, `{"per_hour":3600}`)), `32.001` + tooLong},
+	{policy(activity(`"32s"`, `{"every":"1s"}`)), ``},
+	{policy(activity(`"33s"`, `{"every":"1s"}`)), `33` + tooLong},
+	{policy(activity(`"1h"`, `{"per_hour":32}`)), ``},
+	{policy(activity(`"1h"`, `{"per_hour":32.5}`)), `32.5` + tooLong},
+	{policy(activity(`"1h"`, `{"per_hour":16}`), activity(`"160s"`, `{"every":"10s"}`)), ``},
+	{policy(activity(`"1h"`, `{"per_hour":16}`), activity(`"161s"`, `{"every":"10s"}`)), `32.1` + tooLong},
+	{policy(activity(`["1s","320s"]`, `{"every":"10s"}`)), ``},
+	{policy(activity(`["1s","321s"]`, `{"every":"10s"}`)), `32.1` + tooLong},
+
+	// Met exactly, though the sum of the floats is a little over: 13 every 13 s are
+	// 3600 an hour, and one every 7 s for 224 s is 32 at once.
+	{repeated(13, activity(`"1s"`, `{"every":"13s"}`)), ``},
+	{policy(activity(`"224s"`, `{"every":"7s"}`)), ``},
+
+	// What is wrong with one activity comes first.
+	{policy(activity(`"1h"`, `{"every":"1s"}`), activity(`"1h"`, `{"every":"1s"}`), activity(`"2h"`, `{"every":"1s"}`)),
+		`activity 3, vehicle: lasts "2h": ` + lengthRule},
+}
+
+func TestParse_Whole(t *testing.T) {
+	for _, tc := range wholes {
+		if tc.says != "" {
+			continue // one of the refusals
+		}
+		if _, err := scene.Parse("mine", json.RawMessage(tc.raw), nil); err != nil {
+			t.Errorf("%.300s: %v", tc.raw, err)
+		}
+	}
+}
+
 // overlaps are pairs of windows, with the first minute that both hold, if any.
 var overlaps = []struct{ a, b, at string }{
 	{`{"per_hour":1}`, `{"per_hour":2}`, "sun 00:00"},
@@ -273,8 +380,8 @@ func TestParse_Overlap(t *testing.T) {
 			}
 		}
 	}
-	// The places are those of the list, a null counted.
-	_, err := scene.Parse("mine", json.RawMessage(when(`{"days":["mon"],"every":"1m"}`, `null`,
+	// The places are those of the list.
+	_, err := scene.Parse("mine", json.RawMessage(when(`{"days":["mon"],"every":"1m"}`, `{"days":["tue"],"every":"1m"}`,
 		`{"days":["fri"],"every":"1m"}`, `{"days":["thu"],"from":"23:00","to":"01:00","every":"1m"}`)), nil)
 	want := `bad event policy "mine": activity 1, vehicle: window 4: it overlaps window 3, both hold fri 00:00`
 	if err == nil || err.Error() != want {
@@ -298,12 +405,13 @@ func TestParse_Limits(t *testing.T) {
 		{when(`{"every":"1s"}`), 3600, time.Second},
 		{when(`{"every":"1.001s"}`), 3597, time.Second},
 		{when(`{"every":"1h"}`), 1, time.Second},
-		{lasting(`"100ms"`), 360, 100 * time.Millisecond},
-		{lasting(`"1h"`), 360, time.Hour},
-		{lasting(`["1.5s","1.5s"]`), 360, 1500 * time.Millisecond},
-		{lasting(`["100ms","100ms"]`), 360, 100 * time.Millisecond},
-		{lasting(`["1h","60m"]`), 360, time.Hour},
-		{repeated(32), 32, time.Second},
+		{lasting(`"100ms"`), 30, 100 * time.Millisecond},
+		{lasting(`"1h"`), 30, time.Hour},
+		{lasting(`["1.5s","1.5s"]`), 30, 1500 * time.Millisecond},
+		{lasting(`["100ms","100ms"]`), 30, 100 * time.Millisecond},
+		{lasting(`["1h","60m"]`), 30, time.Hour},
+		{repeated(32, activity(`"1s"`, `{"every":"1h"}`)), 32, time.Second},
+		{when(minutes(64)...), 60, time.Second},
 		{when(`{"from":"11:59","to":"12:01","every":"1s"}`), 60, time.Second},
 		{when(`{"from":"12:59","to":"00:00","every":"1s"}`), 60, time.Second},
 		{when(`{"from":"23:59","to":"12:01","every":"1s"}`), 60, time.Second},
@@ -329,15 +437,15 @@ func TestParse_Limits(t *testing.T) {
 	}
 }
 
-// null anywhere is as if absent, for the draw too.
+// A field that is null is as if absent, for the draw too.
 func TestParse_Null(t *testing.T) {
 	const plain = `{"activities":[
 		{"kind":"animal","lasts":["1s","2s"],"when":[{"days":["wed"],"per_hour":60},{"days":["thu"],"every":"1m"}]},
 		{"kind":"person","lasts":"1s","when":[{"every":"1h"}]}]}`
-	const nulls = `{"timezone":null,"activities":[null,
-		{"kind":"animal","lasts":["1s",null,"2s"],"when":[null,
-			{"days":[null,"wed"],"from":null,"to":null,"every":null,"per_hour":60},
-			{"days":["thu",null],"per_hour":null,"every":"1m"},null]},null,
+	const nulls = `{"timezone":null,"activities":[
+		{"kind":"animal","lasts":["1s","2s"],"when":[
+			{"days":["wed"],"from":null,"to":null,"every":null,"per_hour":60},
+			{"days":["thu"],"per_hour":null,"every":"1m"}]},
 		{"kind":"person","lasts":"1s","when":[{"days":null,"every":"1h"}]}]}`
 	from := time.Date(2027, time.January, 6, 0, 0, 0, 0, time.UTC)
 	want := parse(t, plain, nil).Starting("a", from, from.AddDate(0, 0, 3))
@@ -411,6 +519,58 @@ func TestBuiltins_Copied(t *testing.T) {
 	}
 }
 
+// The policies built in are those of the design, number by number: the draw over a
+// month cannot tell 90 activities an hour from 95.
+func TestBuiltins_Written(t *testing.T) {
+	type windowSpec struct {
+		Days     []string
+		From, To string
+		PerHour  float64 `json:"per_hour"`
+		Every    string
+	}
+	type activitySpec struct {
+		Kind  scene.Kind
+		Lasts any // a string, or a list of two
+		When  []windowSpec
+	}
+	type policySpec struct {
+		Timezone   string
+		Activities []activitySpec
+	}
+	written := builtinFile(t)
+	hours := func(from, to string, perHour float64) windowSpec {
+		return windowSpec{From: from, To: to, PerHour: perHour}
+	}
+	for name, want := range map[string]policySpec{
+		"quiet": {},
+		"rural-road": {Activities: []activitySpec{
+			{scene.Vehicle, []any{"3s", "8s"}, []windowSpec{
+				hours("06:00", "09:00", 20), hours("09:00", "21:00", 8), hours("21:00", "06:00", 0.5)}},
+			{scene.Animal, []any{"5s", "30s"}, []windowSpec{hours("22:00", "05:00", 0.3)}},
+			{scene.Person, []any{"10s", "40s"}, []windowSpec{{Days: []string{"sat", "sun"}, From: "10:00", To: "18:00", PerHour: 1}}},
+		}},
+		"city-street": {Activities: []activitySpec{
+			{scene.Vehicle, []any{"2s", "6s"}, []windowSpec{
+				hours("07:00", "10:00", 240), hours("10:00", "16:00", 150), hours("16:00", "20:00", 280),
+				hours("20:00", "00:00", 90), hours("00:00", "07:00", 20)}},
+			{scene.Person, []any{"5s", "20s"}, []windowSpec{hours("07:00", "20:00", 60), hours("20:00", "07:00", 6)}},
+		}},
+		"front-door": {Activities: []activitySpec{
+			{scene.Person, []any{"10s", "60s"}, []windowSpec{hours("08:00", "20:00", 0.5)}},
+			{scene.DigitalInput, "1s", []windowSpec{hours("08:00", "20:00", 0.3)}},
+		}},
+		"steady": {Activities: []activitySpec{{scene.Vehicle, "4s", []windowSpec{{Every: "10s"}}}}},
+	} {
+		var got policySpec
+		if err := json.Unmarshal(written[name], &got); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if got, want := fmt.Sprintf("%+v", got), fmt.Sprintf("%+v", want); got != want {
+			t.Errorf("%s is written\n%s\nwant\n%s", name, got, want)
+		}
+	}
+}
+
 // lastsOf gives the bounds of what the activities of each kind last, read from a
 // policy that was accepted.
 func lastsOf(t *testing.T, raw []byte) map[scene.Kind][2]time.Duration {
@@ -431,11 +591,7 @@ func lastsOf(t *testing.T, raw []byte) map[scene.Kind][2]time.Duration {
 			values = []any{a.Lasts}
 		}
 		for _, value := range values {
-			text, isText := value.(string)
-			if !isText {
-				continue // null
-			}
-			d, err := time.ParseDuration(text)
+			d, err := time.ParseDuration(fmt.Sprint(value))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -480,6 +636,9 @@ func FuzzParse(f *testing.F) {
 	}
 	f.Add([]byte(when(`{"per_hour":3600}`)), "a", int64(-62_135_596_800_000))
 	f.Add([]byte(lasting(`["100ms","1h"]`)), "a", int64(1))
+	for _, millis := range []int64{math.MinInt64, math.MaxInt64, math.MaxInt64 / 2, 253_402_300_800_000 - 1} { // the last in 9999
+		f.Add([]byte(mixed), "a", millis)
+	}
 	f.Add([]byte(``), "", int64(0))
 	f.Fuzz(func(t *testing.T, raw []byte, camera string, millis int64) {
 		p, err := scene.Parse("mine", raw, nil)
@@ -490,7 +649,9 @@ func FuzzParse(f *testing.F) {
 			return
 		}
 		lasts := lastsOf(t, raw)
-		from := time.UnixMilli(millis % 100_000_000_000_000).UTC() // some 3,000 years on each side of 1970
+		// Not in the first hour that UnixMilli can tell: Next looks back by an hour at
+		// most, where the beats have no count of milliseconds to go by.
+		from := time.UnixMilli(max(millis, math.MinInt64+time.Hour.Milliseconds())).UTC()
 		to := from.Add(90 * time.Minute)
 		starting := p.Starting(camera, from, to)
 		if err := checkActivities(starting, lasts, from, to); err != nil {

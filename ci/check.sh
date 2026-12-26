@@ -41,6 +41,15 @@ go mod tidy -diff || die "go.mod or go.sum is not tidy, run 'go mod tidy'"
 log "go vet"
 go vet ./...
 
+# A file that starts as a copy of another may keep the comment of its package. go doc
+# then prints that for the wrong one, and go vet says nothing.
+log "package comments name their own package"
+misnamed="$(grep -rn --include='*.go' '^// Package ' . | while IFS=: read -r file line comment; do
+    read -r _ _ name _ <<<"$comment"
+    grep -qxF -e "package $name" -e "package ${name}_test" "$file" || printf '\n%s:%s: %s' "$file" "$line" "$comment"
+done)"
+[ -z "$misnamed" ] || die "these comments name another package than that of their file:$misnamed"
+
 log "go build"
 CGO_ENABLED=0 go build -o "$scratch/cams-mock" ./bin/cams-mock
 "$scratch/cams-mock" --help >/dev/null

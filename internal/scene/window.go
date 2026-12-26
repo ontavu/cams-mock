@@ -13,7 +13,6 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-// Package uuid makes and reads the UUIDs of RFC 9562.
 package scene
 
 import (
@@ -122,10 +121,10 @@ func readDays(raw json.RawMessage) (days [7]bool, err error) {
 		return days, fmt.Errorf("days %s: want one at least, or no days for every day", show(raw))
 	}
 	for _, item := range list {
-		name, _ := readText(item.raw) // "" is no day either
+		name, _ := readText(item) // "" is no day either
 		day := slices.Index(dayNames[:], name)
 		if day < 0 {
-			return days, fmt.Errorf("days: %s: want mon, tue, wed, thu, fri, sat or sun", show(item.raw))
+			return days, fmt.Errorf("days: %s: want mon, tue, wed, thu, fri, sat or sun", show(item))
 		}
 		if days[day] {
 			return days, fmt.Errorf("days: %q is given twice", name)

@@ -13,7 +13,6 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-// Package uuid makes and reads the UUIDs of RFC 9562.
 // Package scene is what happens in front of a camera, and when: a pure function of
 // a policy, of the camera's name and of the time. Whoever asks twice about the same
 // instants, after a restart or not, gets the same activities, and there is no state
@@ -26,8 +25,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
+	"strings"
 	"time"
+	"unicode"
 
 	"github.com/ontavu/cams-go-utils/utils"
 	"github.com/ontavu/cams-mock/internal/tz"
@@ -38,8 +40,14 @@ const ErrBadPolicy = utils.ConstError("bad event policy")
 
 const (
 	maxActivities = 32 // in one policy
+	maxWindows    = 64 // in one activity
 
 	minLasts, maxLasts = 100 * time.Millisecond, time.Hour
+
+	// Of a policy as a whole, since a camera draws all of its activities again and
+	// again: those that start in an hour, and those under way at once on average.
+	maxPolicyRate = 3600
+	maxUnderWay   = 32
 )
 
 // Policy says what happens in front of the cameras that have it. It never changes
@@ -60,12 +68,16 @@ type pattern struct {
 }
 
 // Parse reads a policy as the configuration file writes it. Its hours are those of
-// zone, UTC if nil, unless it has a timezone of its own. A null is as if absent. The
-// name is part of the draw, and cannot be that of a policy built in.
+// zone, UTC if nil, unless it has a timezone of its own. A field that is null is as
+// if absent. The name is part of the draw, where a NUL ends it, and of messages: it
+// has no control character, and cannot be that of a policy built in.
 //
 // A key given twice in one object is not seen here: config has refused it in the
 // whole file.
 func Parse(name string, raw json.RawMessage, zone *time.Location) (*Policy, error) {
+	if name == "" || strings.ContainsFunc(name, unicode.IsControl) {
+		return nil, fmt.Errorf("%w %.64q: want a name, with no control character in it", ErrBadPolicy, name)
+	}
 	if _, taken := builtins()[name]; taken {
 		return nil, fmt.Errorf("%w %.64q: a policy built in has this name: want another", ErrBadPolicy, name)
 	}
@@ -118,18 +130,47 @@ func readPolicy(raw json.RawMessage) (*Policy, error) {
 	if len(activities) > maxActivities {
 		return nil, fmt.Errorf("%d activities: want at most %d", len(activities), maxActivities)
 	}
-	for _, a := range activities {
-		pat, err := readPattern(a.raw)
+	for i, item := range activities {
+		pat, err := readPattern(item)
 		switch {
 		case err != nil && pat.kind != "":
-			return nil, fmt.Errorf("activity %d, %s: %w", a.place, pat.kind, err)
+			return nil, fmt.Errorf("activity %d, %s: %w", i+1, pat.kind, err)
 		case err != nil:
-			return nil, fmt.Errorf("activity %d: %w", a.place, err)
+			return nil, fmt.Errorf("activity %d: %w", i+1, err)
 		}
 		p.patterns = append(p.patterns, pat)
 		p.longest = max(p.longest, pat.longest)
 	}
-	return p, nil
+	return p, p.checkWhole()
+}
+
+// checkWhole refuses activities that are too many together, though each is within
+// its own limits. It takes each at its busiest, even when they are so at different
+// hours.
+func (p *Policy) checkWhole() error {
+	var rate, underWay float64
+	for _, pat := range p.patterns {
+		busiest := pat.peak
+		for _, w := range pat.windows {
+			if w.every > 0 {
+				busiest = max(busiest, 3600/w.every.Seconds())
+			}
+		}
+		rate += busiest
+		underWay += busiest * pat.longest.Seconds() / 3600
+	}
+	// To the millionth, as they are shown: floats that add up to a limit on paper may
+	// pass it in their last bits.
+	rate, underWay = math.Round(rate*1e6)/1e6, math.Round(underWay*1e6)/1e6
+	if rate > maxPolicyRate {
+		return fmt.Errorf("%v activities an hour, adding up the busiest window of each activity: want at most %d",
+			rate, maxPolicyRate)
+	}
+	if underWay > maxUnderWay {
+		return fmt.Errorf("%v activities under way at once on average, adding up the busiest window and the longest lasts"+
+			" of each activity: want at most %d, with fewer an hour or shorter ones", underWay, maxUnderWay)
+	}
+	return nil
 }
 
 // readPattern gives the kind with an error, once it is known.
@@ -165,14 +206,17 @@ func readPattern(raw json.RawMessage) (pattern, error) {
 	if len(windows) == 0 {
 		return pat, errors.New("no window: want one at least in when")
 	}
+	if len(windows) > maxWindows {
+		return pat, fmt.Errorf("%d windows: want at most %d", len(windows), maxWindows)
+	}
 	var taken week
-	for _, item := range windows {
-		w, err := readWindow(item.raw)
+	for i, item := range windows {
+		w, err := readWindow(item)
 		if err == nil {
-			err = taken.add(w, item.place)
+			err = taken.add(w, i+1)
 		}
 		if err != nil {
-			return pat, fmt.Errorf("window %d: %w", item.place, err)
+			return pat, fmt.Errorf("window %d: %w", i+1, err)
 		}
 		pat.windows = append(pat.windows, w)
 		pat.peak = max(pat.peak, w.rate)
@@ -194,10 +238,10 @@ func readLasts(raw json.RawMessage) (shortest, longest time.Duration, err error)
 	if len(bounds) != 2 {
 		return 0, 0, fmt.Errorf("lasts %s: %s", show(raw), want)
 	}
-	if shortest, err = readDuration("lasts", bounds[0].raw, minLasts, maxLasts); err != nil {
+	if shortest, err = readDuration("lasts", bounds[0], minLasts, maxLasts); err != nil {
 		return 0, 0, err
 	}
-	if longest, err = readDuration("lasts", bounds[1].raw, minLasts, maxLasts); err != nil {
+	if longest, err = readDuration("lasts", bounds[1], minLasts, maxLasts); err != nil {
 		return 0, 0, err
 	}
 	if shortest > longest {
