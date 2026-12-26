@@ -22,11 +22,15 @@
 //		`<trt:GetProfile><trt:ProfileToken>none</trt:ProfileToken></trt:GetProfile>`)
 //	role, subcodes := reply.Fault()
 //
+// All is in memory, with no port. In a bubble of testing/synctest it works as out of one,
+// and an operation that waits, as PullMessages, does it by the clock of the bubble.
+//
 // Only tests import it, which ci/check.sh checks. As it needs the package device, the
 // tests of that one are in the package device_test.
 //
 // A function that is given a t fails the test when it cannot do what it is for, and has
-// to be called from the goroutine of the test.
+// to be called from the goroutine of the test. The calls of a Client may be in another,
+// as one that waits while the test goes on.
 package servicetest
 
 import (
@@ -40,7 +44,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -100,22 +103,34 @@ func Camera(t testing.TB, change ...func(*camera.Spec)) *camera.Camera {
 
 // Server serves a camera.
 type Server struct {
-	URL string // as http://127.0.0.1:40123, with no path
+	URL string // http://camera.invalid, with no path: Post and Client alone can reach it
 
 	cam    *camera.Camera
 	client *http.Client
 }
 
-// Serve answers for a camera, with these services and its logins, until the test ends.
-// It listens on a port of its own, and not on that of the camera.
+// Serve answers for a camera, with these services and its logins, until the test ends. The
+// context of a request that still waits is then done.
+//
+// A server is for the bubble of testing/synctest that it is made in, or for outside of
+// any. To call it from elsewhere, as when Serve is before synctest.Test and Post inside, is
+// a fatal error of the Go runtime, which ends the tests of the whole package: "receive on
+// synctest channel from outside bubble", or the like.
 func Serve(t testing.TB, cam *camera.Camera, services ...soap.Service) *Server {
 	t.Helper()
-	server := httptest.NewServer(soap.NewHandler(device.Guard(cam), false, services...))
-	t.Cleanup(server.Close)
-	client, address := server.Client(), server.Listener.Addr().String()
-	client.Transport.(*http.Transport).DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
-		return new(net.Dialer).DialContext(ctx, network, address)
-	}
+	network := newListener()
+	server := &httptest.Server{Listener: network, Config: &http.Server{
+		Handler: soap.NewHandler(device.Guard(cam), false, services...),
+	}}
+	server.Start()
+	t.Cleanup(func() {
+		// Close waits for the requests that are being answered: PullMessages may take a
+		// minute, which nobody waits for any more.
+		server.CloseClientConnections()
+		server.Close()
+	})
+	client := server.Client()
+	client.Transport.(*http.Transport).DialContext = network.dial
 	return &Server{URL: server.URL, cam: cam, client: client}
 }
 
@@ -179,7 +194,7 @@ func newToken(user string, now time.Time) *token {
 // "". A user that the camera has not, or has with another password, is one like another:
 // the camera refuses it. The path is that of the URL, as "/onvif/media_service", and may
 // have a query. The operation is the one element of the Body, in XML, where the prefixes
-// of ns are declared, and no other: "<tds:GetHostname/>".
+// of ns are declared, and no other: "<tds:GetHostname/>". A Cleanup may call it too.
 //
 // A reply that says to be SOAP, and is not one envelope with one element in its Body,
 // fails the test.
@@ -198,7 +213,9 @@ func (s *Server) Post(t testing.TB, user, path, operation string) *Reply {
 	if err != nil {
 		t.Fatalf("write %s: %v", operation, err)
 	}
-	request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, s.URL+path, bytes.NewReader(text))
+	// In a Cleanup, the context of the test is over.
+	ctx := context.WithoutCancel(t.Context())
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, s.URL+path, bytes.NewReader(text))
 	if err != nil {
 		t.Fatalf("post to %s: %v", path, err)
 	}
@@ -289,14 +306,17 @@ type Reply struct {
 }
 
 // Tree is Body as a text for a test to compare whole: a line for each element, two
-// spaces further in for each it is inside, with its name, its attributes in the order of
-// theirs, then its text.
+// spaces further in for each it is inside, with its name, its attributes sorted by their
+// name, then by their value, then its text.
 //
 //	trt:GetProfileResponse
 //	  trt:Profile fixed="true" token="main"
 //	    tt:Name "main"
 //
-// Every line ends, the last one too. Without a Body there is none.
+// Every line ends, the last one too. Without a Body there is none. The tree of the
+// Header, which has the wsa:Action, is that of a Reply made with it:
+//
+//	(&servicetest.Reply{Body: reply.Body.FindElement("../../Header")}).Tree()
 //
 // A name has the prefix that ns gives its namespace, whatever the one on the wire. A
 // name in another namespace, or in none, has it in full, as {urn:x}Name and {}Name; an
@@ -307,9 +327,10 @@ type Reply struct {
 // included. The text of an element is all that it has outside the elements in it, be it in
 // pieces; white space alone between elements is no text. Comments are left out.
 //
-// The declarations of prefixes are attributes too, as xmlns:tns1="…", where a text may
-// use them, but not that of the default namespace, which the names show already. Those of
-// the envelope are not in the Body.
+// The declarations of prefixes are attributes too, as xmlns:tns1="…", of the element
+// that they are on, but not that of the default namespace, which the names show already.
+// A prefix in a text or in a value is only a part of it: when it is declared above Body, as
+// on the envelope, or nowhere, nothing shows what it stands for.
 func (r *Reply) Tree() string {
 	var b strings.Builder
 	if r.Body != nil {

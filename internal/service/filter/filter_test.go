@@ -94,7 +94,14 @@ func TestRead(t *testing.T) {
 			"<n:TopicExpression Dialect=\" \n d\t\">\r\n\t tns1:a b \n</n:TopicExpression>",
 			topic("tns1:a b", map[string]string{"tns1": ns.Topics}),
 		},
+		"what is white space elsewhere, and not in XML": {
+			`<n:TopicExpression Dialect="&#xA0;d&#x85;">&#xA0;a&#x85;</n:TopicExpression>`,
+			camera.FilterSpec{Topics: []camera.Expression{{Dialect: "\u00a0d\u0085", Text: "\u00a0a\u0085"}}},
+		},
 		"no text": {`<n:TopicExpression Dialect="d"/>`, topic("", nil)},
+		"a Dialect in another case is none": {
+			`<n:TopicExpression Dialect="d" dialect="x" DIALECT="y">a</n:TopicExpression>`, topic("a", nil),
+		},
 		"a Dialect of another namespace is none": {
 			`<n:TopicExpression Dialect="d" far:Dialect="x">a</n:TopicExpression>`, topic("a", nil),
 		},
@@ -136,6 +143,10 @@ func TestRead(t *testing.T) {
 		"several, next to all that ends a name": {
 			`<n:TopicExpression Dialect="d" xmlns:a="A" xmlns:b="B" xmlns:c="C" xmlns:_d.1-é="D" xmlns:e2="E">a:x/b:y|(c:z)[@_d.1-é:t=1-e2:*]</n:TopicExpression>`,
 			topic("a:x/b:y|(c:z)[@_d.1-é:t=1-e2:*]", map[string]string{"a": "A", "b": "B", "c": "C", "_d.1-é": "D", "e2": "E"}),
+		},
+		"names with a mark and a middle dot": {
+			"<n:TopicExpression Dialect=\"d\" xmlns:e\u0301t=\"A\" xmlns:t=\"B\" xmlns:a·b=\"C\" xmlns:b=\"D\">e\u0301t:x/a·b:y</n:TopicExpression>",
+			topic("e\u0301t:x/a·b:y", map[string]string{"e\u0301t": "A", "a·b": "C"}),
 		},
 		"a part of a longer name is none": {
 			`<n:TopicExpression Dialect="d" xmlns:a="A" xmlns:b="B">x-a:y/xb:y/a-x:y/a/b</n:TopicExpression>`, topic("x-a:y/xb:y/a-x:y/a/b", nil),
@@ -184,29 +195,59 @@ func TestReadKeepsWhatIsUsedAmongMany(t *testing.T) {
 // What cannot be honoured is refused, and said by its name.
 func TestReadRefuses(t *testing.T) {
 	const good = `<n:TopicExpression Dialect="d">tns1:a</n:TopicExpression>`
-	long := strings.Repeat("a", 5000)
+	// named is an element whose name has that many bytes, with its namespace.
+	named := func(size int) (string, xml.Name) {
+		name := xml.Name{Space: "urn:" + strings.Repeat("n", 100), Local: strings.Repeat("a", size-104)}
+		return `<` + name.Local + ` xmlns="` + name.Space + `"/>`, name
+	}
+	longest, itsName := named(256)
+	tooLong, _ := named(257)
 	for name, test := range map[string]struct {
 		inside string
+		want   xml.Name
 		says   []string
 	}{
 		"an expression of WS-BaseNotification that is not offered": {
-			good + `<n:ProducerProperties Dialect="d">a</n:ProducerProperties>`, []string{`"ProducerProperties"`, ns.WSNT}},
-		"a topic of another namespace":   {`<v:TopicExpression>tns1:a</v:TopicExpression>`, []string{`"TopicExpression"`, ns.Event}},
-		"a topic of the default":         {`<TopicExpression>tns1:a</TopicExpression>`, []string{`"TopicExpression"`, "urn:default"}},
-		"a topic of none":                {`<x:TopicExpression>tns1:a</x:TopicExpression>`, []string{`"TopicExpression"`, `""`}},
-		"a content of another namespace": {`<far:MessageContent>a</far:MessageContent>`, []string{`"MessageContent"`, "urn:far"}},
-		"a long name":                    {`<` + long + `/>`, []string{`"aaaa`}},
-		"text beside the expressions":    {good + `tns1:b`, []string{"text"}},
-		"an element in an expression":    {`<n:TopicExpression>tns1:a<b/>/c</n:TopicExpression>`, []string{`"b"`, "TopicExpression"}},
+			good + `<n:ProducerProperties Dialect="d">a</n:ProducerProperties>`,
+			xml.Name{Space: ns.WSNT, Local: "ProducerProperties"}, []string{`"ProducerProperties"`, ns.WSNT}},
+		"a topic of another namespace": {`<v:TopicExpression>tns1:a</v:TopicExpression>`,
+			xml.Name{Space: ns.Event, Local: "TopicExpression"}, []string{`"TopicExpression"`, ns.Event}},
+		"a topic of the default": {`<TopicExpression>tns1:a</TopicExpression>`,
+			xml.Name{Space: "urn:default", Local: "TopicExpression"}, []string{`"TopicExpression"`, "urn:default"}},
+		"a topic of none": {`<x:TopicExpression>tns1:a</x:TopicExpression>`,
+			xml.Name{Local: "TopicExpression"}, []string{`"TopicExpression"`, `""`}},
+		"a content of another namespace": {`<far:MessageContent>a</far:MessageContent>`,
+			xml.Name{Space: "urn:far", Local: "MessageContent"}, []string{`"MessageContent"`, "urn:far"}},
+		"the longest name":          {longest, itsName, []string{`"aaaa`}},
+		"a name that is longer":     {tooLong, xml.Name{}, []string{`"aaaa`}},
+		"a name of 200 KB":          {`<` + strings.Repeat("a", 200<<10) + `/>`, xml.Name{}, []string{`"aaaa`}},
+		"a namespace of 200 KB":     {`<a xmlns="` + strings.Repeat("n", 200<<10) + `"/>`, xml.Name{}, []string{`"a"`, `"nnnn`}},
+		"text before an expression": {`tns1:b` + good, xml.Name{Space: ns.Event, Local: "Filter"}, []string{"text"}},
+		"text beside an expression": {good + `tns1:b`, xml.Name{Space: ns.Event, Local: "Filter"}, []string{"text"}},
+		"an element in an expression": {`<n:TopicExpression>tns1:a<b/>/c</n:TopicExpression>`,
+			xml.Name{Space: "urn:default", Local: "b"}, []string{`"b"`, "TopicExpression"}},
+		"one that the expression declares": {`<n:MessageContent xmlns:near="urn:expression"><near:b/></n:MessageContent>`,
+			xml.Name{Space: "urn:expression", Local: "b"}, []string{`"b"`, "MessageContent"}},
+		"one that declares itself": {`<n:MessageContent xmlns:near="urn:expression"><near:b xmlns:near="urn:own"/></n:MessageContent>`,
+			xml.Name{Space: "urn:own", Local: "b"}, []string{`"b"`, "MessageContent"}},
+		"one of 200 KB in an expression": {`<n:TopicExpression><` + strings.Repeat("a", 200<<10) + `/></n:TopicExpression>`,
+			xml.Name{}, []string{`"aaaa`, "TopicExpression"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			spec, err := filter.Read(element(t, around(test.inside), "Filter"))
+			var unknown *filter.Unknown
 			var fault *soap.Fault
-			if !errors.As(err, &fault) {
-				t.Fatalf("read %+v, %v, want a fault", spec, err)
+			if !errors.As(err, &unknown) || !errors.As(err, &fault) {
+				t.Fatalf("read %+v, %v, want an Unknown and a fault", spec, err)
 			}
 			if !reflect.DeepEqual(spec, camera.FilterSpec{}) {
 				t.Errorf("read %+v beside the fault", spec)
+			}
+			if unknown.Name != test.want {
+				t.Errorf("the name is %.300v, want %v", unknown.Name, test.want)
+			}
+			if fault != unknown.Fault || err.Error() != fault.Error() {
+				t.Errorf("the error is %v, and its fault %v", err, fault)
 			}
 			if fault.Receiver || !slices.Equal(fault.Subcodes, []string{"ter:InvalidArgVal"}) {
 				t.Errorf("the fault is %v", fault)
@@ -284,7 +325,7 @@ func TestElement(t *testing.T) {
 	const own = ` xmlns="http://docs.oasis-open.org/wsn/b-2"`
 	want := `<tt:Filter>` +
 		`<TopicExpression` + own + ` xmlns:b="urn:&#34;&lt;&amp;&gt;" xmlns:tns1="` + ns.Topics + `" Dialect="` + concreteSet + `">tns1:a|b:c</TopicExpression>` +
-		`<TopicExpression` + own + `>&lt;d&gt; &amp; &#34;e&#34;&#xA;</TopicExpression>` +
+		`<TopicExpression` + own + ` Dialect="">&lt;d&gt; &amp; &#34;e&#34;&#xA;</TopicExpression>` +
 		`<MessageContent` + own + ` Dialect="i">f</MessageContent>` +
 		`</tt:Filter>`
 	if !strings.Contains(got, want) {
@@ -325,7 +366,7 @@ func TestElementReadsBackTheSame(t *testing.T) {
 			text := strings.Join(names, "|") + "|undeclared"
 			spec := camera.FilterSpec{
 				Topics:   []camera.Expression{{Dialect: concreteSet, Text: text, Prefixes: prefixes}},
-				Contents: []camera.Expression{{Dialect: itemFilter, Text: text, Prefixes: prefixes}},
+				Contents: []camera.Expression{{Dialect: itemFilter, Text: text, Prefixes: prefixes}, {Text: text, Prefixes: prefixes}},
 			}
 			document := write(t, "tt:Filter", spec, xml.Attr{Name: xml.Name{Local: "xmlns:outer"}, Value: "urn:outer"},
 				xml.Attr{Name: xml.Name{Local: "xmlns"}, Value: "urn:default"})
@@ -422,6 +463,16 @@ func TestThroughAService(t *testing.T) {
 	if got := get(); got != want {
 		t.Errorf("the tree is\n%swant\n%s", got, want)
 	}
+	// The schema wants a Dialect, which this client did not send.
+	if reply := set("<f:TopicExpression>wsnt:Device</f:TopicExpression>"); reply.Status != http.StatusOK {
+		t.Fatalf("the filter is refused: %s", reply.Raw)
+	}
+	want = tree(`      tt:Filter
+        wsnt:TopicExpression Dialect="" xmlns:wsnt="` + ns.Topics + `" "wsnt:Device"
+`)
+	if got := get(); got != want {
+		t.Errorf("without a Dialect, the tree is\n%swant\n%s", got, want)
+	}
 	role, subcodes := set("<f:ProducerProperties/>").Fault()
 	if role != "Sender" || !slices.Equal(subcodes, []string{"ter:InvalidArgVal"}) {
 		t.Errorf("the fault is %q, %q", role, subcodes)
@@ -455,9 +506,9 @@ func FuzzRead(f *testing.F) {
 		}
 		spec, err := filter.Read(e)
 		if err != nil {
-			var fault *soap.Fault
-			if !errors.As(err, &fault) {
-				t.Fatalf("the error is no fault: %v", err)
+			var unknown *filter.Unknown
+			if !errors.As(err, &unknown) || len(unknown.Name.Space)+len(unknown.Name.Local) > 256 {
+				t.Fatalf("the error is %v", err)
 			}
 			return
 		}

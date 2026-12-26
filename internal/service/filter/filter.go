@@ -44,6 +44,27 @@ const (
 // whiteSpace is that of XML 1.0 section 2.3.
 const whiteSpace = " \t\r\n"
 
+// maxName is how many bytes the two parts of the name in an Unknown may have together.
+const maxName = 256
+
+// Unknown is the error of Read: something in the filter that is no expression it knows.
+type Unknown struct {
+	// Name is that of the element that is refused, be it one inside an expression, or
+	// that of the filter for a text that is in no expression. Its Space is empty for a
+	// prefix that is declared nowhere, as for no namespace. Over 256 bytes, both parts
+	// together, there is no Name at all: a part of one would be the name of something else.
+	Name xml.Name
+
+	// Fault is the answer of a service that has none of its own for this: s:Sender and
+	// ter:InvalidArgVal, with a reason that says what is refused.
+	Fault *soap.Fault
+}
+
+func (u *Unknown) Error() string { return u.Fault.Error() }
+
+// Unwrap gives the Fault.
+func (u *Unknown) Unwrap() error { return u.Fault }
+
 // Read gives the filter in e, whatever the name of e: the wsnt:TopicExpression inside,
 // and the wsnt:MessageContent, or tev:MessageContent as some clients have it, each in
 // their order. A nil e, as etree gives for an element that is not there, is an empty
@@ -56,9 +77,9 @@ const whiteSpace = " \t\r\n"
 // e has to be in its document still, as what is inside the Body of a soap.Request.
 //
 // Anything else in the filter is refused, for to pass over it would let through events
-// that the client did not ask for. That is the only error, and wraps a *soap.Fault,
-// s:Sender and ter:InvalidArgVal, whose reason names it. How many expressions there may
-// be, and how long, is for the camera to say: see camera.FilterSpec.
+// that the client did not ask for. That is the only error, an *Unknown, which wraps a
+// *soap.Fault. How many expressions there may be, and how long, is for the camera to say:
+// see camera.FilterSpec.
 //
 // The filter keeps nothing of the document, which may be let go.
 func Read(e *etree.Element) (camera.FilterSpec, error) {
@@ -76,7 +97,7 @@ func Read(e *etree.Element) (camera.FilterSpec, error) {
 		switch token := token.(type) {
 		case *etree.CharData:
 			if !token.IsWhitespace() {
-				return camera.FilterSpec{}, refuse("text that is in no expression")
+				return camera.FilterSpec{}, refuse(nameOf(e), "text that is in no expression")
 			}
 		case *etree.Element:
 			own := scope{}
@@ -94,7 +115,7 @@ func Read(e *etree.Element) (camera.FilterSpec, error) {
 			case xml.Name{Space: ns.WSNT, Local: messageContent}, xml.Name{Space: ns.Event, Local: messageContent}:
 				all = &spec.Contents
 			default:
-				return camera.FilterSpec{}, refuse("%.64q of the namespace %.64q", name.Local, name.Space)
+				return camera.FilterSpec{}, refuse(name, "%.64q of the namespace %.64q", name.Local, name.Space)
 			}
 			expression, err := read(token, resolve)
 			if err != nil {
@@ -106,11 +127,16 @@ func Read(e *etree.Element) (camera.FilterSpec, error) {
 	return spec, nil
 }
 
-// refuse is the fault of a filter that has what it should not.
-func refuse(format string, args ...any) *soap.Fault {
-	return &soap.Fault{Subcodes: []string{"ter:InvalidArgVal"}, Reason: fmt.Sprintf(
-		"the filter has "+format+": want TopicExpression and MessageContent of "+ns.WSNT+" alone", args...)}
+// refuse is the error of a filter that has what it should not, under that name.
+func refuse(name xml.Name, format string, args ...any) *Unknown {
+	if len(name.Space)+len(name.Local) > maxName {
+		name = xml.Name{}
+	}
+	return &Unknown{Name: name, Fault: &soap.Fault{Subcodes: []string{"ter:InvalidArgVal"}, Reason: fmt.Sprintf(
+		"the filter has "+format+": want TopicExpression and MessageContent of "+ns.WSNT+" alone", args...)}}
 }
+
+func nameOf(e *etree.Element) xml.Name { return xml.Name{Space: e.NamespaceURI(), Local: e.Tag} }
 
 // read reads one expression, where resolve gives the namespace of a prefix, or "".
 func read(e *etree.Element, resolve func(prefix string) string) (camera.Expression, error) {
@@ -120,7 +146,7 @@ func read(e *etree.Element, resolve func(prefix string) string) (camera.Expressi
 		case *etree.CharData:
 			text.WriteString(token.Data)
 		case *etree.Element:
-			return camera.Expression{}, refuse("an element, %.64q, inside a %s", token.Tag, e.Tag)
+			return camera.Expression{}, refuse(nameOf(token), "an element, %.64q, inside a %s", token.Tag, e.Tag)
 		}
 	}
 	x := camera.Expression{Text: trim(text.String())}
@@ -189,6 +215,8 @@ func (s scope) add(e *etree.Element) {
 // Each expression declares its prefixes itself: Read gives the same filter again,
 // whatever is declared around it. A prefix that the client declared nowhere is the
 // exception: XML has no way to say that it stands for nothing where a reply declares it.
+//
+// Each has its Dialect, be it empty: the schema of WS-BaseNotification wants one.
 func Element(name string, spec camera.FilterSpec) any {
 	if len(spec.Topics)+len(spec.Contents) == 0 {
 		return nil
@@ -207,7 +235,7 @@ type element struct {
 type expression struct {
 	XMLName  xml.Name
 	Prefixes []xml.Attr `xml:",any,attr"`
-	Dialect  string     `xml:"Dialect,attr,omitempty"`
+	Dialect  string     `xml:"Dialect,attr"`
 	Text     string     `xml:",chardata"`
 }
 

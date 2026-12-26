@@ -246,26 +246,6 @@ func TestClockIsTheCameras(t *testing.T) {
 	}
 }
 
-func TestServerStopsWithItsTest(t *testing.T) {
-	var server *servicetest.Server
-	t.Run("one", func(t *testing.T) {
-		server = servicetest.Serve(t, servicetest.Camera(t))
-		response, err := http.Get(server.URL)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := response.Body.Close(); err != nil {
-			t.Error(err)
-		}
-	})
-	if response, err := http.Get(server.URL); err == nil {
-		t.Errorf("the server still answers, %d", response.StatusCode)
-		if err := response.Body.Close(); err != nil {
-			t.Error(err)
-		}
-	}
-}
-
 // reply is one made by hand, of the first element in the root of a document.
 func reply(t testing.TB, document string) *servicetest.Reply {
 	t.Helper()
@@ -296,7 +276,8 @@ func TestTree(t *testing.T) {
 		"attributes, sorted, each in its namespace": {
 			`<tt:A z="1" xml:lang="en" b-c="2" b="2" zz:b="3" o:b="4" a=" &quot;&#10;"/>`,
 			`tt:A a=" \"\n" b="2" b-c="2" tt:b="3" xml:lang="en" z="1" {urn:other}b="4"` + "\n"},
-		"an attribute twice": {`<tt:A b="1" b="1" tt:b="1" zz:b="2"/>`, `tt:A b="1" b="1" tt:b="1" tt:b="2"` + "\n"},
+		"an attribute twice, sorted by the values": {`<tt:A b="2" b="1" b="1" zz:b="2" tt:b="1"/>`,
+			`tt:A b="1" b="1" b="2" tt:b="1" tt:b="2"` + "\n"},
 		"the prefixes that a text may use, and not the default": {
 			`<tt:A xmlns:tns1="urn:not topics" xmlns="urn:x">tns1:a</tt:A>`, `tt:A xmlns:tns1="urn:not topics" "tns1:a"` + "\n"},
 		"text as it is":          {"<tt:A> é\n\t\"</tt:A>", `tt:A " é\n\t\""` + "\n"},
@@ -377,6 +358,31 @@ func TestFaultOnTheWire(t *testing.T) {
 `
 	if got := server.Post(t, "", "/", "<tds:GetUsers/>").Tree(); got != want {
 		t.Errorf("the tree is\n%swant\n%s", got, want)
+	}
+}
+
+// A reply may have a Header before its Body, which is read as it is told in Tree.
+func TestHeader(t *testing.T) {
+	const action = "http://docs.oasis-open.org/wsn/bw-2/SubscriptionManager/UnsubscribeResponse"
+	unsubscribe := func(reply string) soap.Operation {
+		return soap.Operation{Access: soap.PreAuth, ReplyAction: reply, Handle: func(context.Context, *soap.Request) (any, error) {
+			return unsubscribed{}, nil
+		}}
+	}
+	server := servicetest.Serve(t, servicetest.Camera(t),
+		soap.Service{Namespace: ns.WSNT, Operations: map[string]soap.Operation{"Unsubscribe": unsubscribe(action)}},
+		soap.Service{Namespace: ns.Event, Operations: map[string]soap.Operation{"Unsubscribe": unsubscribe("")}})
+	for operation, want := range map[string]string{
+		"<wsnt:Unsubscribe/>": "s:Header\n  wsa:Action \"" + action + "\"\n",
+		"<tev:Unsubscribe/>":  "",
+	} {
+		reply := server.Post(t, "", "/", operation)
+		if got := reply.Tree(); got != "wsnt:UnsubscribeResponse\n" {
+			t.Errorf("%s: the tree is %q", operation, got)
+		}
+		if got := (&servicetest.Reply{Body: reply.Body.FindElement("../../Header")}).Tree(); got != want {
+			t.Errorf("%s: the tree of the Header is %q, want %q", operation, got, want)
+		}
 	}
 }
 
