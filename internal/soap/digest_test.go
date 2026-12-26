@@ -327,6 +327,10 @@ func TestBothCredentials(t *testing.T) {
 	refused(t, post(h, envelope(token("guest", "g"), set), digest("admin", "a")))
 	refused(t, post(h, envelope(token("admin", "x"), get), digest("admin", "a")))
 	refused(t, post(h, envelope("<w:Security><w:UsernameToken/></w:Security>", get), digest("admin", "a")))
+	// A right Digest does not settle which of two tokens is meant.
+	refused(t, post(h, envelope(token("admin", "a")+token("admin", "a"), get), digest("admin", "a")))
+	refused(t, post(h, envelope("<w:Security/><w:Security/>", get), digest("admin", "a")))
+	refused(t, post(h, envelope("<w:Security><w:UsernameToken/><w:UsernameToken/></w:Security>", get), digest("admin", "a")))
 	challenged(t, post(h, envelope(token("admin", "a"), get), digest("admin", "x")))
 	challenged(t, post(h, envelope(token("admin", "x"), get), digest("admin", "x")))
 	challenged(t, post(h, envelope(token("admin", "a"), get), authorization("Digest x")))

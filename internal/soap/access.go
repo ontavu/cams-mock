@@ -77,7 +77,11 @@ type identity struct {
 // operation. Of two credentials, that of HTTP is judged first, and it is the user
 // of the token who asks: figure 4 of ONVIF Core section 5.12.1.
 func (h *handler) authorize(r *http.Request, security []*etree.Element, access Access) error {
-	if h.noAuth || access.allows(LevelAnonymous) {
+	if h.noAuth {
+		return nil
+	}
+	if access.allows(LevelAnonymous) {
+		h.remember(security)
 		return nil
 	}
 	var who identity
@@ -93,7 +97,7 @@ func (h *handler) authorize(r *http.Request, security []*etree.Element, access A
 		return denied("", err.Error(), notAuthorized())
 	}
 	if token != nil {
-		if who, err = h.checkToken(token); err != nil {
+		if who, err = h.checkToken(token, false); err != nil {
 			return err
 		}
 	}
@@ -104,6 +108,18 @@ func (h *handler) authorize(r *http.Request, security []*etree.Element, access A
 		return denied(who.name, "the level is not enough", notAuthorized())
 	}
 	return nil
+}
+
+// remember has a right token good no more, when no credential was asked for: many clients
+// send one with every request, and whoever overhears it could use it for an operation of
+// their choice. What the token is worth is told to nobody, neither the client nor the log.
+func (h *handler) remember(security []*etree.Element) {
+	if h.noAuth {
+		return
+	}
+	if token, err := findToken(security); err == nil && token != nil {
+		h.checkToken(token, true)
+	}
 }
 
 // account gives what the password of a user is compared with. For an unknown one,

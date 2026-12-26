@@ -35,5 +35,5 @@ func (u *UsedTokens) Len() int                                    { return len(u
 
 // NewHandlerAt is NewHandler with another clock and other secrets.
 func NewHandlerAt(d Device, noAuth bool, now func() time.Time, draw func() string, services ...Service) http.Handler {
-	return newHandler(d, noAuth, now, draw, services...)
+	return newHandler(NewLimits(), d, noAuth, now, draw, services...)
 }

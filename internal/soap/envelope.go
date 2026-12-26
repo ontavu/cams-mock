@@ -20,6 +20,7 @@ package soap
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -86,14 +87,14 @@ func readMessage(data []byte) (message, error) {
 	return m, nil
 }
 
-// readHeader reads all the blocks before it refuses one that is not understood, for
+// readHeader reads all the blocks before it refuses one for its mustUnderstand, for
 // the identifier.
 func (m *message) readHeader(header *etree.Element) error {
 	blocks := header.ChildElements()
 	if len(blocks) > maxHeaderBlocks {
 		return notWellFormed("want at most %d blocks in the Header", maxHeaderBlocks)
 	}
-	var refused error
+	var malformed, refused error
 	for _, block := range blocks {
 		switch name := nameOf(block); {
 		case name == xml.Name{Space: ns.WSSE, Local: "Security"}:
@@ -106,18 +107,17 @@ func (m *message) readHeader(header *etree.Element) error {
 				return generic(false, "ter:InvalidArgVal", "Argument Value Invalid",
 					fmt.Sprintf("the MessageID is over %d bytes", maxMessageID))
 			}
-			m.id = id
+			// It is kept as long as the operation takes, and may be a small part of a long text.
+			m.id = strings.Clone(id)
 		case name.Space != ns.WSA:
 			must, err := mustUnderstand(block)
-			if err != nil {
-				return err
-			}
+			malformed = cmp.Or(malformed, err)
 			if must {
 				refused = &Fault{code: "s:MustUnderstand", Reason: "SOAP header blocks not understood"}
 			}
 		}
 	}
-	return refused
+	return cmp.Or(malformed, refused)
 }
 
 // mustUnderstand is the attribute of SOAP 1.2 part 1 section 5.2.3.

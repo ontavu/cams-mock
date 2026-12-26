@@ -61,9 +61,10 @@ func findToken(security []*etree.Element) (*etree.Element, error) {
 	}
 }
 
-// checkToken judges a wsse:UsernameToken, ONVIF Core section 5.12.3. Nobody
-// learns of the camera's clock, nor has a token remembered, without the password.
-func (h *handler) checkToken(token *etree.Element) (identity, error) {
+// checkToken judges a wsse:UsernameToken, ONVIF Core section 5.12.3, and remembers a
+// right one. Nobody learns of the camera's clock, nor has a token remembered, without the
+// password. With quiet, the log is not told of a clock that is wrong.
+func (h *handler) checkToken(token *etree.Element, quiet bool) (identity, error) {
 	var twice error
 	part := func(space, local string) *etree.Element {
 		found, err := onlyChild(token, xml.Name{Space: space, Local: local})
@@ -101,9 +102,11 @@ func (h *handler) checkToken(token *etree.Element) (identity, error) {
 	}
 	shown := h.device.At(now)
 	if difference := at.Sub(shown); difference.Abs() > maxSkew {
-		utils.Logger.Warn().Str("user", cut(user)).Time("camera", shown).Time("token", at).
-			Stringer("difference", difference).
-			Msg("login refused: the password is right, and the clock of the client over a minute from the camera's")
+		if !quiet {
+			utils.Logger.Warn().Str("user", cut(user)).Time("camera", shown).Time("token", at).
+				Stringer("difference", difference).
+				Msg("login refused: the password is right, and the clock of the client over a minute from the camera's")
+		}
 		return refuse("the token is not of the camera's time")
 	}
 	if !h.used.add(user, digest, now) {

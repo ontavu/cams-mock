@@ -16,8 +16,8 @@
 package soap
 
 import (
+	"bytes"
 	"context"
-	"crypto/rand"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -46,7 +46,11 @@ const (
 	faultAction = "http://www.w3.org/2005/08/addressing/soap/fault"
 )
 
-// Request is what an operation is asked.
+// tooMany is what a client is told whose large body has no place.
+const tooMany = "too many large requests at once"
+
+// Request is what an operation is asked. A string of it may be a small part of a long
+// text, which is kept with it: what is to last is cloned.
 type Request struct {
 	// Body is the operation's own element. It is still in its document, where the
 	// prefixes that its text may hold are bound.
@@ -65,12 +69,38 @@ type Operation struct {
 	// Handle gives the reply: a struct that names its element, and those inside,
 	// with the prefixes of ns, as in `xml:"trt:Profiles"`. An error that is not, or
 	// does not wrap, a *Fault is a failure of the camera: it goes to the log, and the
-	// client is told of a failure and no more.
+	// client is told of a failure and no more. The reply may be in a Then.
 	Handle func(context.Context, *Request) (any, error)
+
+	// Waits is for an operation that may wait for long, as PullMessages. Few requests of
+	// a process are handled at once, see Limits, and one that waits would keep the others
+	// out: its Handle is called without a place among them. In return it lets go of the
+	// request before it waits: by then it has read all that it needs, and cloned the
+	// strings that it keeps, and nothing that it uses later, a closure included, leads to
+	// the Request, to its Body or to an element of it. Go then frees the megabytes that
+	// they may take, for nothing else here keeps them.
+	Waits bool
 
 	// ReplyAction is the wsa:Action of the reply, for the operations that have one,
 	// ONVIF Core section 9.
 	ReplyAction string
+}
+
+// Then is what a Handle may return, by value, in place of a reply: Do is called once
+// Reply is sent. It is for what has to come after the answer, as a reboot, ONVIF Core
+// section 8.3.13.
+type Then struct {
+	Reply any // as a Handle returns it
+
+	// Do is called in the goroutine of the request once Reply was written and flushed, and
+	// also when that failed: a client that left has asked for it all the same. It is not
+	// called when a fault is sent instead: Reply cannot be written as XML, or Handle gives
+	// an error beside it. A nil is a mistake of the program: a failure, and nothing done.
+	//
+	// It does not use the context of Handle, which ends when the client leaves, as many do
+	// once they have their reply. It may last: the request has no place of Limits any more.
+	// A panic in it goes to the log.
+	Do func()
 }
 
 // Service is the operations of a namespace, by their name.
@@ -93,20 +123,21 @@ type Device interface {
 
 // NewHandler answers the requests of a camera, on any path. With noAuth, which
 // has to be asked for by name, no credential is looked at, and everybody may do
-// everything.
+// everything. It has limits of its own: the cameras of a process share theirs, by the
+// NewHandler of Limits.
 //
 // It panics, as http.ServeMux does for a pattern given twice, when two operations
 // have the same namespace and name, be it in two services, when one has no Handle,
 // and when the Access of one is none of the constants, as when it is left out: these
 // are mistakes of the program, and not of its input.
 func NewHandler(d Device, noAuth bool, services ...Service) http.Handler {
-	return newHandler(d, noAuth, time.Now, rand.Text, services...)
+	return NewLimits().NewHandler(d, noAuth, services...)
 }
 
 // newHandler is given the clock of the host, and what draws a secret.
-func newHandler(d Device, noAuth bool, now func() time.Time, draw func() string, services ...Service) http.Handler {
+func newHandler(l *Limits, d Device, noAuth bool, now func() time.Time, draw func() string, services ...Service) http.Handler {
 	h := &handler{
-		device: d, noAuth: noAuth, operations: map[xml.Name]Operation{},
+		limits: l, device: d, noAuth: noAuth, operations: map[xml.Name]Operation{},
 		now: now, key: []byte(draw()), decoy: draw(),
 	}
 	for _, service := range services {
@@ -137,8 +168,10 @@ func (h *handler) problem(name xml.Name, o Operation) string {
 	}
 }
 
-// handler has all its state to itself: the cameras of a process share nothing.
+// handler has all its state to itself: the cameras of a process share their limits
+// alone.
 type handler struct {
+	limits     *Limits
 	device     Device
 	noAuth     bool
 	operations map[xml.Name]Operation
@@ -150,43 +183,60 @@ type handler struct {
 
 // exchange is a request being answered, and what the answer needs of it.
 type exchange struct {
-	w         http.ResponseWriter
-	r         *http.Request
-	operation string    // for the log
-	header    addressed // of the reply
+	w          http.ResponseWriter
+	r          *http.Request
+	operation  string    // for the log
+	header     addressed // of the reply
+	body, tree place     // among those of the limits
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	data, status, problem := h.receive(w, r)
-	if status != http.StatusOK {
-		utils.Logger.Debug().Int("status", status).Str("reason", problem).Msg("request refused")
-		http.Error(w, problem, status)
-		return
-	}
-	x := &exchange{w: w, r: r}
+	x := &exchange{w: w, r: r, body: place{of: h.limits.bodies}, tree: place{of: h.limits.trees}}
+	defer x.giveBack()
 	defer func() {
 		if v := recover(); v != nil {
 			x.panicked(v)
+			x.sendFailure()
 		}
 	}()
+	data, status, problem := h.receive(x)
+	if status != http.StatusOK {
+		if problem != tooMany { // which is counted
+			utils.Logger.Debug().Int("status", status).Str("reason", problem).Msg("request refused")
+		}
+		x.refuse(status, problem)
+		return
+	}
 	content, err := h.serve(x, data)
+	then, more := content.(Then)
+	if more {
+		content = then.Reply
+	}
+	if err == nil && more && then.Do == nil {
+		err = errors.New("the operation gives a Then without a Do")
+	}
+	if err == nil {
+		err = x.send(http.StatusOK, content)
+	}
 	if err != nil {
 		x.fail(err)
 		return
 	}
-	if err := x.send(http.StatusOK, content); err != nil {
-		x.fail(err)
+	if more {
+		x.after(then.Do)
 	}
 }
 
-// receive reads what is posted. Until there is a message, what is wrong is said by
-// HTTP alone, ONVIF Core section 5.11.2.4.
-func (h *handler) receive(w http.ResponseWriter, r *http.Request) (data []byte, status int, problem string) {
+// receive reads what is posted, and waits for its turn. Until there is a message, what
+// is wrong is said by HTTP alone, ONVIF Core section 5.11.2.4.
+func (h *handler) receive(x *exchange) (data []byte, status int, problem string) {
+	const restarting = "the camera is restarting"
 	if h.device.Down() {
-		return nil, http.StatusServiceUnavailable, "the camera is restarting"
+		return nil, http.StatusServiceUnavailable, restarting
 	}
+	r := x.r
 	if r.Method != http.MethodPost {
-		w.Header().Set("Allow", http.MethodPost)
+		x.w.Header().Set("Allow", http.MethodPost)
 		return nil, http.StatusMethodNotAllowed, "want POST"
 	}
 	media, _, _ := strings.Cut(r.Header.Get("Content-Type"), ";")
@@ -194,9 +244,15 @@ func (h *handler) receive(w http.ResponseWriter, r *http.Request) (data []byte, 
 	if !strings.EqualFold(media, "application/soap+xml") && !strings.EqualFold(media, "text/xml") {
 		return nil, http.StatusUnsupportedMediaType, "want application/soap+xml"
 	}
-	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
+	data, err := x.read()
 	var tooLarge *http.MaxBytesError
 	switch {
+	case errors.Is(err, errNoPlace):
+		h.limits.refused.add(time.Now())
+		x.w.Header().Set("Retry-After", "1")
+		// Otherwise net/http reads the rest of the body before it answers.
+		x.w.Header().Set("Connection", "close")
+		return nil, http.StatusServiceUnavailable, tooMany
 	case errors.As(err, &tooLarge):
 		return nil, http.StatusRequestEntityTooLarge, fmt.Sprintf("want at most %d bytes", maxBody)
 	case err != nil:
@@ -204,11 +260,43 @@ func (h *handler) receive(w http.ResponseWriter, r *http.Request) (data []byte, 
 	case len(data) == 0 && (h.noAuth || r.Header.Get("Authorization") != ""):
 		return nil, http.StatusBadRequest, "there is no message"
 	}
+	if !x.tree.wait(r.Context()) {
+		return nil, http.StatusServiceUnavailable, "the request ended before its turn"
+	}
+	if h.device.Down() { // since then
+		return nil, http.StatusServiceUnavailable, restarting
+	}
 	return data, http.StatusOK, ""
+}
+
+// errNoPlace is a large body when there are too many already.
+var errNoPlace = errors.New(tooMany)
+
+// read gives the body, which has to have a place for more than freeBody.
+func (x *exchange) read() ([]byte, error) {
+	var data bytes.Buffer
+	body := http.MaxBytesReader(x.w, x.r.Body, maxBody)
+	if x.r.ContentLength <= freeBody { // -1 when it is not known
+		// One more, to know whether there is more.
+		if _, err := data.ReadFrom(io.LimitReader(body, freeBody+1)); err != nil || data.Len() <= freeBody {
+			return data.Bytes(), err
+		}
+	}
+	if !x.body.take() {
+		return nil, errNoPlace
+	}
+	// All of it at once when the client says how much: to grow leaves the memory of twice
+	// as much to be freed.
+	data.Grow(bytes.MinRead + int(min(x.r.ContentLength, maxBody)))
+	_, err := data.ReadFrom(body)
+	return data.Bytes(), err
 }
 
 // serve gives the content of the reply. An operation that is not offered is said
 // to be so to anybody: it has no access class.
+//
+// Nothing of the message is used once Handle is called, which may wait for minutes: what
+// no variable leads to is freed.
 func (h *handler) serve(x *exchange, data []byte) (any, error) {
 	if len(data) == 0 {
 		// libcurl, set for HTTP Digest, asks for the challenge that way before it posts
@@ -216,25 +304,42 @@ func (h *handler) serve(x *exchange, data []byte) (any, error) {
 		return nil, fmt.Errorf("no message: %w", h.challenge(false))
 	}
 	m, err := readMessage(data)
+	x.body.giveBack()
 	x.header.RelatesTo = m.id
 	if err != nil {
+		h.remember(m.security)
 		return nil, err
 	}
 	name := nameOf(m.body)
 	x.operation = cut(name.Local)
 	operation, ok := h.operations[name]
-	switch {
-	case ok:
-	case strings.HasPrefix(name.Space, onvifNamespaces), name.Space == ns.WSNT:
-		return nil, NotSupported(x.operation)
-	default:
+	if !ok {
+		h.remember(m.security)
+		if strings.HasPrefix(name.Space, onvifNamespaces) || name.Space == ns.WSNT {
+			return nil, NotSupported(x.operation)
+		}
 		return nil, generic(false, "ter:UnknownAction", "Unknown Action", x.operation)
 	}
 	x.header.Action = operation.ReplyAction
 	if err := h.authorize(x.r, m.security, operation.Access); err != nil {
 		return nil, err
 	}
+	if operation.Waits {
+		x.tree.giveBack()
+	}
 	return operation.Handle(x.r.Context(), &Request{Body: m.body, Path: x.r.URL.Path, To: m.to})
+}
+
+// giveBack gives back the places that the request still holds.
+func (x *exchange) giveBack() {
+	x.body.giveBack()
+	x.tree.giveBack()
+}
+
+// refuse answers by HTTP alone.
+func (x *exchange) refuse(status int, text string) {
+	x.giveBack() // the client may be slow to read
+	http.Error(x.w, text, status)
 }
 
 // send writes a reply, or gives an error and has sent nothing.
@@ -243,6 +348,7 @@ func (x *exchange) send(status int, content any) error {
 	if err != nil {
 		return err
 	}
+	x.giveBack() // the client may be slow to read
 	x.w.Header().Set("Content-Type", contentType)
 	x.w.Header().Set("Content-Length", strconv.Itoa(len(document)))
 	x.w.WriteHeader(status)
@@ -251,6 +357,22 @@ func (x *exchange) send(status int, content any) error {
 		utils.Logger.Debug().Str("operation", x.operation).Err(err).Msg("reply not sent")
 	}
 	return nil
+}
+
+// after does what comes after the reply. A panic in it goes to the log alone: the client
+// was answered.
+func (x *exchange) after(do func()) {
+	defer func() {
+		if v := recover(); v != nil {
+			x.panicked(v)
+		}
+	}()
+	// Without it, net/http sends the reply when the handler returns.
+	if err := http.NewResponseController(x.w).Flush(); err != nil {
+		// Too late to say so to a client that is gone, and some writers have no Flush.
+		utils.Logger.Debug().Str("operation", x.operation).Err(err).Msg("reply not flushed")
+	}
+	do()
 }
 
 // fail answers with what err wraps, a fault or a challenge, or else with a fault
@@ -262,7 +384,7 @@ func (x *exchange) fail(err error) {
 	case errors.As(err, &login):
 		utils.Logger.Debug().Str("operation", x.operation).Err(err).Msg("request refused")
 		x.w.Header().Set("WWW-Authenticate", string(login))
-		http.Error(x.w, "Unauthorized", http.StatusUnauthorized)
+		x.refuse(http.StatusUnauthorized, "Unauthorized")
 		return
 	case errors.As(err, &fault):
 		utils.Logger.Debug().Str("operation", x.operation).Err(err).Msg("request refused")
@@ -279,8 +401,8 @@ func (x *exchange) fail(err error) {
 	}
 }
 
-// panicked answers after a panic. The log has not what the panic was given, in
-// which there may be a part of the request, but for an error of the Go runtime.
+// panicked logs a panic, but not what it was given, in which there may be a part of the
+// request, unless it is an error of the Go runtime.
 func (x *exchange) panicked(v any) {
 	text := fmt.Sprintf("%T", v)
 	if err, ok := v.(runtime.Error); ok {
@@ -288,7 +410,6 @@ func (x *exchange) panicked(v any) {
 	}
 	utils.Logger.Error().Str("operation", x.operation).Str("panic", text).Bytes("stack", debug.Stack()).
 		Msg("operation panicked")
-	x.sendFailure()
 }
 
 func (x *exchange) sendFault(f *Fault) error {

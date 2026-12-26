@@ -285,30 +285,36 @@ func TestEnvelope_MustUnderstand_Often(t *testing.T) {
 		header string
 		codes  []string // none for a good request
 	}{
-		"as often as can be":           {"<x" + often(most) + "/>", nil},
-		"the last of them ours":        {"<x" + often(most-1) + ` e:mustUnderstand="1"/>`, []string{"s:MustUnderstand"}},
-		"the first of them ours":       {`<x e:mustUnderstand="1"` + often(most-1) + "/>", []string{"s:MustUnderstand"}},
-		"said twice, true and false":   {`<x xmlns:f="` + ns.SOAP + `" e:mustUnderstand="1" f:mustUnderstand="0"/>`, []string{"s:MustUnderstand"}},
-		"said twice, false and true":   {`<x xmlns:f="` + ns.SOAP + `" e:mustUnderstand="0" f:mustUnderstand="1"/>`, []string{"s:MustUnderstand"}},
-		"too often":                    {"<x" + often(most+1) + "/>", []string{"s:Sender", "ter:WellFormed"}},
-		"too often, the first ours":    {`<x e:mustUnderstand="1"` + often(most) + "/>", []string{"s:Sender", "ter:WellFormed"}},
-		"too often, the last no one's": {"<x" + often(most) + ` mustUnderstand="1"/>`, []string{"s:Sender", "ter:WellFormed"}},
-		"too often in the last block":  {strings.Repeat("<x/>", 62) + "<x" + often(most+1) + "/>", []string{"s:Sender", "ter:WellFormed"}},
-		"far too often":                {"<x" + often(4000) + "/>", []string{"s:Sender", "ter:WellFormed"}},
-		"another name":                 {"<x" + strings.ReplaceAll(often(most+1), "must", "may") + "/>", nil},
+		"as often as can be":                                  {"<x" + often(most) + "/>", nil},
+		"the last of them ours":                               {"<x" + often(most-1) + ` e:mustUnderstand="1"/>`, []string{"s:MustUnderstand"}},
+		"the first of them ours":                              {`<x e:mustUnderstand="1"` + often(most-1) + "/>", []string{"s:MustUnderstand"}},
+		"said twice, true and false":                          {`<x xmlns:f="` + ns.SOAP + `" e:mustUnderstand="1" f:mustUnderstand="0"/>`, []string{"s:MustUnderstand"}},
+		"said twice, false and true":                          {`<x xmlns:f="` + ns.SOAP + `" e:mustUnderstand="0" f:mustUnderstand="1"/>`, []string{"s:MustUnderstand"}},
+		"too often":                                           {"<x" + often(most+1) + "/>", []string{"s:Sender", "ter:WellFormed"}},
+		"too often, the first ours":                           {`<x e:mustUnderstand="1"` + often(most) + "/>", []string{"s:Sender", "ter:WellFormed"}},
+		"too often, the last no one's":                        {"<x" + often(most) + ` mustUnderstand="1"/>`, []string{"s:Sender", "ter:WellFormed"}},
+		"too often in the last block":                         {strings.Repeat("<x/>", 62) + "<x" + often(most+1) + "/>", []string{"s:Sender", "ter:WellFormed"}},
+		"far too often":                                       {"<x" + often(4000) + "/>", []string{"s:Sender", "ter:WellFormed"}},
+		"too often, and before it one that is not understood": {`<x e:mustUnderstand="1"/><x` + often(most+1) + "/>", []string{"s:Sender", "ter:WellFormed"}},
+		"too often, and after it one that is not understood":  {"<x" + often(most+1) + `/><x e:mustUnderstand="1"/>`, []string{"s:Sender", "ter:WellFormed"}},
+		"another name":                                        {"<x" + strings.ReplaceAll(often(most+1), "must", "may") + "/>", nil},
 	} {
 		t.Run(name, func(t *testing.T) {
-			w := post(h, envelope("<a:MessageID>m</a:MessageID>"+tc.header, "<d:Get/>"))
-			switch len(tc.codes) {
-			case 0:
-				ok(t, w, in(ns.Device, "Done"))
-			case 1:
-				fault(t, w, http.StatusInternalServerError, tc.codes...)
-			default:
-				fault(t, w, http.StatusBadRequest, tc.codes...)
-			}
-			if _, relatesTo := addressing(t, w); relatesTo != "m" {
-				t.Errorf("RelatesTo is %q", relatesTo)
+			// The fault has the identifier, be it after the block.
+			const id = "<a:MessageID>m</a:MessageID>"
+			for _, header := range []string{id + tc.header, tc.header + id} {
+				w := post(h, envelope(header, "<d:Get/>"))
+				switch len(tc.codes) {
+				case 0:
+					ok(t, w, in(ns.Device, "Done"))
+				case 1:
+					fault(t, w, http.StatusInternalServerError, tc.codes...)
+				default:
+					fault(t, w, http.StatusBadRequest, tc.codes...)
+				}
+				if _, relatesTo := addressing(t, w); relatesTo != "m" {
+					t.Errorf("RelatesTo is %q", relatesTo)
+				}
 			}
 		})
 	}

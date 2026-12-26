@@ -20,7 +20,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/ontavu/cams-mock/internal/ns"
 	"github.com/ontavu/cams-mock/internal/soap"
@@ -83,7 +85,7 @@ func TestAccess(t *testing.T) {
 	}
 }
 
-// What does not ask for a credential does not look at one, be it wrong.
+// What does not ask for a credential is answered whatever comes with it.
 func TestNoCredentialLookedAt(t *testing.T) {
 	d := &device{accounts: map[string]account{"u": {"p", soap.LevelUser}}}
 	services := soap.Service{Namespace: ns.Device, Operations: map[string]soap.Operation{
@@ -114,7 +116,88 @@ func TestNoCredentialLookedAt(t *testing.T) {
 			ok(t, post(free, envelope(tc.header, "<d:Kept/>"), change), in(ns.Device, "Done"))
 		})
 	}
-	// Nor is it remembered as used.
-	ok(t, post(asking, envelope(spent, "<d:Read/>")), in(ns.Device, "Done"))
+	// A right token is remembered as used all the same.
 	refused(t, post(asking, envelope(spent, "<d:Read/>")))
+}
+
+// watched is a camera that tells whose account it was asked for.
+type watched struct {
+	device
+	asked []string
+}
+
+func (w *watched) Account(name string) (string, soap.Level, bool) {
+	w.asked = append(w.asked, name)
+	return w.device.Account(name)
+}
+
+// A right token is good once, whatever it came with: many clients put one on every
+// request, and whoever overhears it could use it for an operation of their choice. The
+// answer to the first is the same with a token of any sort, or without one: a client
+// whose clock is wrong has to get the time. The log says nothing of it.
+func TestTokenNotAskedFor(t *testing.T) {
+	services := soap.Service{Namespace: ns.Device, Operations: map[string]soap.Operation{
+		"GetSystemDateAndTime": operation(soap.PreAuth), "Set": operation(soap.WriteSystem)}}
+	const set = "<d:Set/>"
+	for name, tc := range map[string]struct {
+		header, body string
+		status       int
+	}{
+		"an operation for anybody":              {"", "<d:GetSystemDateAndTime/>", 200},
+		"an operation that is not offered":      {"", "<d:Other/>", 500},
+		"an operation that is unknown":          {"", "<x/>", 400},
+		"no operation":                          {"", "", 400},
+		"a header block that is not understood": {`<x e:mustUnderstand="1"/>`, set, 500},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := &watched{device: device{accounts: map[string]account{"admin": {"s3cr3t", soap.LevelAdministrator}}}}
+			now := noon
+			clock := func() time.Time { return now }
+			h := soap.NewHandlerAt(d, false, clock, func() string { return "drawn" }, services)
+			// send gives the answer, and what the log has of it.
+			send := func(h http.Handler, token string) (answer, says string) {
+				logged.take()
+				w := post(h, envelope(token+tc.header, tc.body))
+				if w.Code != tc.status {
+					t.Errorf("status is %d, want %d: %s", w.Code, tc.status, w.Body)
+				}
+				for line := range strings.Lines(logged.take()) {
+					_, line, _ = strings.Cut(line, `"time":`)
+					_, line, _ = strings.Cut(line, ",")
+					says += line
+				}
+				return w.Body.String(), says
+			}
+			answer, says := send(h, "")
+			right, late := newToken("admin", "s3cr3t", noon), newToken("admin", "s3cr3t", noon.Add(2*time.Minute))
+			wrong := right
+			wrong.nonce, wrong.password = rand64(), "wrong"
+			for what, header := range map[string]string{
+				"a right token": right.String(), "of another time": late.String(), "of another password": wrong.String(),
+				"of nobody": newToken("nobody", "s3cr3t", noon).String(), "empty": "<w:Security><w:UsernameToken/></w:Security>",
+				"two of Security": "<w:Security/><w:Security/>",
+			} {
+				if got, tells := send(h, header); got != answer || tells != says {
+					t.Errorf("%s: the answer is %s, want %s\nlogged %s, want %s", what, got, answer, tells, says)
+				}
+			}
+			refused(t, post(h, envelope(right.String(), set)))
+			if got, tells := send(h, right.String()); got != answer || tells != says {
+				t.Errorf("used: the answer is %s, want %s\nlogged %s, want %s", got, answer, tells, says)
+			}
+			// What was not a right one of its time is not remembered.
+			wrong.password = "s3cr3t"
+			ok(t, post(h, envelope(wrong.String(), set)), in(ns.Device, "Done"))
+			now = noon.Add(time.Minute)
+			ok(t, post(h, envelope(late.String(), set)), in(ns.Device, "Done"))
+
+			// With noAuth none is looked at.
+			d.asked = nil
+			send(soap.NewHandlerAt(d, true, clock, func() string { return "drawn" }, services), newToken("admin", "s3cr3t", now).String())
+			if len(d.asked) != 0 {
+				t.Errorf("the camera is asked for the accounts of %q", d.asked)
+			}
+		})
+	}
+	logged.take()
 }

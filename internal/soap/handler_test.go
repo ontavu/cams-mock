@@ -452,3 +452,142 @@ func TestClientGone(t *testing.T) {
 		t.Errorf("logged as errors: %v", got)
 	}
 }
+
+// The client has the whole reply before what is to be done after it comes to its end,
+// over a connection.
+func TestThen(t *testing.T) {
+	read, over := make(chan struct{}), make(chan struct{})
+	server := httptest.NewServer(open("Get", func(context.Context, *soap.Request) (any, error) {
+		return soap.Then{Reply: done{}, Do: func() {
+			defer close(over)
+			select {
+			case <-read:
+			case <-time.After(10 * time.Second): // for the test to end if it is wrong
+				t.Error("the client has no reply before it is done")
+			}
+		}}, nil
+	}))
+	defer server.Close()
+	reply, err := server.Client().Post(server.URL, soap12, strings.NewReader(envelope("", "<d:Get/>")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ok(t, recorded(t, reply), in(ns.Device, "Done"))
+	close(read)
+	<-over
+}
+
+// told is a client whose replies are told of, with what is done between them.
+type told struct {
+	*httptest.ResponseRecorder
+	events []string
+	broken bool // the reply cannot be sent
+}
+
+func (w *told) Write(p []byte) (int, error) {
+	w.events = append(w.events, "write")
+	if w.broken {
+		return 0, io.ErrClosedPipe
+	}
+	return w.ResponseRecorder.Write(p)
+}
+
+func (w *told) FlushError() error {
+	w.events = append(w.events, "flush")
+	if w.broken {
+		return io.ErrClosedPipe
+	}
+	return nil
+}
+
+// unflushed cannot be told to flush.
+type unflushed struct{ http.ResponseWriter }
+
+func TestThen_Order(t *testing.T) {
+	for name, tc := range map[string]struct {
+		reply     any
+		err       error
+		noDo      bool
+		broken    bool
+		unflushed bool
+		events    []string
+		says      string // in the log, for a failure of ours
+	}{
+		"a reply":                      {reply: done{}, events: []string{"write", "flush", "do"}},
+		"a client that is gone":        {reply: done{}, broken: true, events: []string{"write", "flush", "do"}},
+		"nothing to flush with":        {reply: done{}, unflushed: true, events: []string{"write", "do"}},
+		"a reply that cannot be made":  {reply: struct{ F func() }{}, events: []string{"write"}, says: "func()"},
+		"no reply":                     {events: []string{"write"}, says: "no element"},
+		"a reply in a reply":           {reply: soap.Then{Reply: done{}, Do: func() {}}, events: []string{"write"}, says: "func()"},
+		"nothing to do":                {reply: done{}, noDo: true, events: []string{"write"}, says: "Do"},
+		"nothing to do, and no reply":  {noDo: true, events: []string{"write"}, says: "Do"},
+		"a fault beside it":            {reply: done{}, err: soap.Invalid("ter:No", "no"), events: []string{"write"}},
+		"an error of ours, beside it":  {reply: done{}, err: errors.New("broken"), events: []string{"write"}, says: "broken"},
+		"a fault beside nothing to do": {err: soap.Invalid("ter:No", "no"), noDo: true, events: []string{"write"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			logged.take()
+			client := &told{ResponseRecorder: httptest.NewRecorder(), broken: tc.broken}
+			h := open("Get", func(context.Context, *soap.Request) (any, error) {
+				then := soap.Then{Reply: tc.reply, Do: func() { client.events = append(client.events, "do") }}
+				if tc.noDo {
+					then.Do = nil
+				}
+				return then, tc.err
+			})
+			post(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				if tc.unflushed {
+					h.ServeHTTP(unflushed{client}, r)
+					return
+				}
+				h.ServeHTTP(client, r)
+			}), envelope("", "<d:Get/>"))
+			if !slices.Equal(client.events, tc.events) {
+				t.Errorf("what is done is %q, want %q", client.events, tc.events)
+			}
+			failures := entries(t, "error")
+			switch {
+			case tc.says != "":
+				fault(t, client.ResponseRecorder, http.StatusInternalServerError, "s:Receiver", "ter:Action")
+				if len(failures) != 1 || failures[0]["operation"] != "Get" || !strings.Contains(fmt.Sprint(failures[0]["error"]), tc.says) {
+					t.Errorf("logged %v, want one that says %q", failures, tc.says)
+				}
+			case tc.err != nil:
+				fault(t, client.ResponseRecorder, http.StatusBadRequest, "s:Sender", "ter:InvalidArgVal", "ter:No")
+			case !tc.broken:
+				ok(t, client.ResponseRecorder, in(ns.Device, "Done"))
+			}
+			if tc.says == "" && len(failures) != 0 {
+				t.Errorf("logged as errors: %v", failures)
+			}
+		})
+	}
+}
+
+// A panic after the reply is told of as another, in the log alone: the client has its
+// reply, and the server goes on, on the same connection.
+func TestThen_Panic(t *testing.T) {
+	const secret = "s3cr3t"
+	server := httptest.NewServer(open("Get", func(context.Context, *soap.Request) (any, error) {
+		return soap.Then{Reply: done{}, Do: func() { panic(secret) }}, nil
+	}))
+	defer server.Close()
+	logged.take()
+	for range 2 {
+		reply, err := server.Client().Post(server.URL, soap12, strings.NewReader(envelope("", "<d:Get/>")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ok(t, recorded(t, reply), in(ns.Device, "Done"))
+	}
+	server.Close() // which waits for the requests
+	text := logged.take()
+	if strings.Count(text, "\n") != 2 || strings.Contains(text, secret) {
+		t.Errorf("logged %s", text)
+	}
+	for _, want := range []string{`"level":"error"`, `"operation":"Get"`, `"panic":"string"`, "TestThen_Panic", "handler_test.go"} {
+		if strings.Count(text, want) < 2 {
+			t.Errorf("the log has not twice %s: %s", want, text)
+		}
+	}
+}
