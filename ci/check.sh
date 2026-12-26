@@ -64,6 +64,13 @@ if grep -qx 'github.com/juju/errors' <<<"$deps"; then
     die "github.com/juju/errors is linked: wrap with fmt.Errorf and %w"
 fi
 
+# It is code like any other to the compiler, since tests of several packages share it.
+log "only tests import servicetest"
+imports="$(go list -f '{{range .Imports}}{{$.ImportPath}} imports {{.}}{{"\n"}}{{end}}' ./...)"
+if grep '/internal/service/servicetest$' <<<"$imports"; then
+    die "servicetest is for tests alone: import it from a _test.go file"
+fi
+
 log "go test -race"
 go test -race -count=1 -timeout 15m ./...
 
