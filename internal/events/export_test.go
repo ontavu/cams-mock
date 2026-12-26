@@ -19,3 +19,26 @@ import "time"
 
 // Step is the step of the loop, for a test to give it a time of its own.
 func (b *Broker) Step(now time.Time) { b.step(now) }
+
+// HostDate is the date that the loop goes by, and LastStep that of its last step.
+var HostDate = hostDate
+
+func (b *Broker) LastStep() time.Time { return b.lastStep }
+
+// Held is how many subscriptions the broker holds, one that is over included for as long
+// as nothing has closed it.
+func (b *Broker) Held() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.subscriptions)
+}
+
+// WaitPushes waits for the goroutines of Push to end.
+func (b *Broker) WaitPushes() { b.pushes.Wait() }
+
+// Queued is how many events wait, for a subscription that is over too.
+func (s *Subscription) Queued() int {
+	s.broker.mu.Lock()
+	defer s.broker.mu.Unlock()
+	return len(s.queue)
+}

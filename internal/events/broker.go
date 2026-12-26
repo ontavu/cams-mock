@@ -123,7 +123,7 @@ func New(cam *camera.Camera, policy *scene.Policy) *Broker {
 		policy: policy,
 		line: []Item{{"VideoSourceConfigurationToken", config}, {"VideoAnalyticsConfigurationToken", ""},
 			{"Rule", lineRule}},
-		lastStep:      time.Now().UTC(),
+		lastStep:      hostDate(time.Now()),
 		properties:    []property{{topic: motionAlarm, source: []Item{{"Source", source}}, data: "State", of: isMotion}},
 		subscriptions: map[string]*Subscription{},
 	}
@@ -183,9 +183,7 @@ func (b *Broker) Run(ctx context.Context) {
 // how the state of the properties differs: whoever was asleep for hours has no use for
 // what it missed.
 func (b *Broker) step(now time.Time) (next time.Time) {
-	// The policy goes by the date. UTC leaves out the monotonic reading, which would be
-	// compared in its place, and stands still while the host sleeps.
-	date := now.UTC()
+	date := hostDate(now)
 	at := b.lastStep
 	if oldest := date.Add(-maxLate); at.Before(oldest) {
 		at = oldest
@@ -208,6 +206,11 @@ func (b *Broker) step(now time.Time) (next time.Time) {
 		b.tell(at, now, true)
 	}
 }
+
+// hostDate is a time of the host's clock as the policy goes by it: its date alone. UTC
+// leaves out the monotonic reading, which would be compared in its place, and stands still
+// while the host sleeps: the loop would then tell of all those hours at once.
+func hostDate(now time.Time) time.Time { return now.UTC() }
 
 // tell publishes what changed at an instant of the policy, then what crosses the line at
 // that very instant. The present is for the life of the subscriptions.
@@ -244,13 +247,16 @@ func (b *Broker) publish(e *Event, now time.Time) {
 	}
 }
 
-// sweep closes the subscriptions that have expired, and logs what the others have
-// dropped, each once a minute at most.
+// sweep closes the subscriptions that have expired, which nobody may ever ask for again,
+// and logs what the others have dropped, each once a minute at most.
 func (b *Broker) sweep(now time.Time) {
 	dropped := map[string]int{}
 	b.mu.Lock()
 	for id, s := range b.subscriptions {
-		if !s.isOver(now) && s.dropped > 0 && now.Sub(s.logged) >= time.Minute {
+		if s.isOver(now) { // which closes it, if it has expired
+			continue
+		}
+		if s.dropped > 0 && now.Sub(s.logged) >= time.Minute {
 			dropped[id] = s.dropped
 			s.dropped, s.logged = 0, now
 		}
@@ -285,7 +291,13 @@ func (b *Broker) PullPoint(f *Filter, life time.Duration) (*Subscription, error)
 // five seconds, and has to return when its context ends, which it does with the
 // subscription too. What it fails to deliver is not given again, and five failures in a
 // row close the subscription.
+//
+// The first call to deliver may come before Push has returned. Push panics if deliver is
+// nil, as http.HandleFunc does for a handler: it is a mistake of the program.
 func (b *Broker) Push(f *Filter, life time.Duration, deliver func(context.Context, []*Event) error) (*Subscription, error) {
+	if deliver == nil {
+		panic("events: Push with a nil deliver")
+	}
 	return b.subscribe(f, life, deliver)
 }
 

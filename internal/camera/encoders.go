@@ -248,8 +248,8 @@ type Metadata struct {
 	SessionTimeout time.Duration
 }
 
-// FilterSpec is a filter of events as a client wrote it: the event is of one of
-// the topics, and its content matches. Whether it can be read is not known here.
+// FilterSpec is a filter of events as a client wrote it: an event has to pass every
+// one of the expressions. Whether they can be read is not known here.
 type FilterSpec struct{ Topics, Contents []Expression }
 
 // Expression is a text in a language, with the namespaces its prefixes stood

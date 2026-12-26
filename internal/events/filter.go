@@ -50,11 +50,19 @@ const (
 	// maxNesting bounds the parentheses and the brackets that are open at once in a
 	// content expression, and so the stack that it takes to read and to try it.
 	maxNesting = 32
+
+	// What a filter holds for as long as its subscription lives is bounded over all its
+	// content expressions together: by the bytes of their text, and by their operands,
+	// each a test, a not or a parenthesis. A real filter has a hundred bytes or so, and
+	// two or three operands.
+	maxContentLen = 4096
+	maxOperands   = 128
 )
 
 // Filter tells which events a subscription is for. It never changes once made.
 type Filter struct {
-	topics   []string // those let through, or none for all of them
+	byTopic  bool     // it has expressions on topics, and lets through these alone:
+	topics   []string // those of every expression, which may be none
 	contents []test[*Event]
 }
 
@@ -63,8 +71,9 @@ type test[T any] func(T) bool
 
 // ParseFilter reads a filter. The topics offered are all those that events may have.
 //
-// Every error wraps one of the sentinels of this package. A filter over the limits of
-// camera.FilterSpec is an invalid expression, of the sort that has too much.
+// Every error wraps one of the sentinels of this package. A filter over a limit, of
+// camera.FilterSpec or of this package, is an invalid expression, of the sort that has too
+// much.
 func ParseFilter(spec camera.FilterSpec, offered []Topic) (*Filter, error) {
 	for _, e := range spec.Topics {
 		if e.Dialect != DialectConcrete && e.Dialect != DialectConcreteSet {
@@ -83,39 +92,45 @@ func ParseFilter(spec camera.FilterSpec, offered []Topic) (*Filter, error) {
 		return nil, fmt.Errorf("%w: %w", ErrContentExpression, err)
 	}
 
-	f := &Filter{}
-	for _, e := range spec.Topics {
+	f := &Filter{byTopic: len(spec.Topics) > 0}
+	for i, e := range spec.Topics {
 		matches, err := readTopics(e)
 		if err != nil {
 			return nil, err
 		}
+		var all []string
 		for _, topic := range offered {
 			if matches(topic.Path) {
-				f.topics = append(f.topics, topic.Path)
+				all = append(all, topic.Path)
 			}
 		}
-	}
-	// One that is offered is enough: a client may ask for what other cameras have too.
-	if len(spec.Topics) > 0 && len(f.topics) == 0 {
-		return nil, fmt.Errorf("%w: %s", ErrTopicNotSupported, quote(spec.Topics[0].Text))
-	}
-	for _, e := range spec.Contents {
-		matches, err := readContent(e)
-		if err != nil {
-			return nil, err
+		// Each expression is judged alone, and one topic that is offered is enough: a client
+		// may ask for what other cameras have too.
+		if len(all) == 0 {
+			return nil, fmt.Errorf("%w: %s", ErrTopicNotSupported, quote(e.Text))
 		}
-		f.contents = append(f.contents, matches)
+		if i > 0 { // what an earlier one has left out stays out, be there nothing left
+			all = slices.DeleteFunc(all, func(topic string) bool { return !slices.Contains(f.topics, topic) })
+		}
+		f.topics = all
 	}
+	contents, err := readContents(spec.Contents)
+	if err != nil {
+		return nil, err
+	}
+	f.contents = contents
 	return f, nil
 }
 
-// Match tells whether the filter lets an event through: it is of one of the topics, if
-// there is any, and passes every test of its content. A nil Filter matches all.
+// Match tells whether the filter lets an event through: every one of its expressions, on
+// topics and on contents alike, is true of it. WS-BaseNotification 1.3 section 4.2 has it
+// so: no notification "if any of the filter expressions evaluates to false". What is or
+// is within one expression, as the bar between topics. A nil Filter matches all.
 func (f *Filter) Match(e *Event) bool {
 	if f == nil {
 		return true
 	}
-	if len(f.topics) > 0 && !slices.Contains(f.topics, e.Topic) {
+	if f.byTopic && !slices.Contains(f.topics, e.Topic) {
 		return false
 	}
 	return passesAll(f.contents, e)
@@ -183,16 +198,32 @@ func readPath(path string, prefixes map[string]string) (node string, ours bool, 
 	return topicPrefix + strings.Join(names, "/"), ours, nil
 }
 
-// readContent reads an expression on the content of a message, ONVIF Core section
-// 9.4.4.
-func readContent(e camera.Expression) (test[*Event], error) {
-	p := &parser{rest: e.Text, prefixes: e.Prefixes}
-	p.next()
-	matches := expression(p, p.items)
-	if p.token != "" {
-		p.fail("'and', 'or' or the end")
+// readContents reads the expressions on the content of a message, ONVIF Core section
+// 9.4.4, within the limits of all of them together.
+func readContents(all []camera.Expression) ([]test[*Event], error) {
+	size := 0
+	for _, e := range all {
+		size += len(e.Text)
 	}
-	return matches, p.err
+	if size > maxContentLen {
+		return nil, fmt.Errorf("%w: %w: %d bytes: want at most %d for all those of a filter together",
+			ErrContentExpression, camera.ErrBadSetting, size, maxContentLen)
+	}
+	var tests []test[*Event]
+	operands := 0
+	for _, e := range all {
+		p := &parser{rest: e.Text, prefixes: e.Prefixes, operands: operands}
+		p.next()
+		tests = append(tests, expression(p, p.items))
+		if p.token != "" {
+			p.fail("'and', 'or' or the end")
+		}
+		if p.err != nil {
+			return nil, p.err
+		}
+		operands = p.operands
+	}
+	return tests, nil
 }
 
 // parser reads a subset of XPath 1.0, token by token. The first error ends the text, so
@@ -203,6 +234,7 @@ type parser struct {
 	rest     string
 	prefixes map[string]string
 	open     int // parentheses and brackets
+	operands int // read so far, those of the expressions before this one included
 	err      error
 }
 
@@ -294,6 +326,11 @@ func expression[T any](p *parser, one func() test[T]) test[T] {
 }
 
 func operand[T any](p *parser, one func() test[T]) test[T] {
+	if p.operands++; p.operands > maxOperands && p.err == nil {
+		p.err = fmt.Errorf("%w: %w: want at most %d tests, nots and parentheses for all those of a filter together",
+			ErrContentExpression, camera.ErrBadSetting, maxOperands)
+		p.token, p.rest = "", "" // as fail does
+	}
 	negated := p.take("not")
 	if !negated && p.token != "(" {
 		return one()
@@ -347,7 +384,8 @@ func (p *parser) attribute() test[Item] {
 		p.fail(`a string between " or '`)
 		return nil
 	}
-	text := p.token[1 : len(p.token)-1]
+	// A piece of a string keeps the whole of it, which here may be a whole request.
+	text := strings.Clone(p.token[1 : len(p.token)-1])
 	p.next()
 	if name == "Name" {
 		return func(i Item) bool { return i.Name == text }

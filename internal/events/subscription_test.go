@@ -254,13 +254,12 @@ func TestPull_Cancelled(t *testing.T) {
 func TestSubscription_OutOfRange(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		_, b := serve(t, builtin(t, "quiet"))
-		deliver := func(context.Context, []*events.Event) error { return nil }
 		s := pullPoint(t, b, nil)
 		for _, life := range []time.Duration{-1, 0, events.MaxLife + 1} {
 			if got, err := b.PullPoint(nil, life); !errors.Is(err, events.ErrOutOfRange) || got != nil {
 				t.Errorf("PullPoint(%v) = %v, %v, want %v", life, got, err, events.ErrOutOfRange)
 			}
-			if got, err := b.Push(nil, life, deliver); !errors.Is(err, events.ErrOutOfRange) || got != nil {
+			if got, err := b.Push(nil, life, deliverNothing); !errors.Is(err, events.ErrOutOfRange) || got != nil {
 				t.Errorf("Push(%v) = %v, %v, want %v", life, got, err, events.ErrOutOfRange)
 			}
 			if _, err := s.Renew(life); !errors.Is(err, events.ErrOutOfRange) {
@@ -298,7 +297,6 @@ func TestSubscription_OutOfRange(t *testing.T) {
 func TestSubscription_Limit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		_, b := serve(t, builtin(t, "quiet"))
-		deliver := func(context.Context, []*events.Event) error { return nil }
 		b.Watch(nil) // it does not count
 		// Their ends are not at a whole minute, when the loop wakes up and would see them.
 		life := func(i int) time.Duration { return time.Duration(i+1)*time.Minute + time.Second }
@@ -310,7 +308,7 @@ func TestSubscription_Limit(t *testing.T) {
 			if i%2 == 0 {
 				s, err = b.PullPoint(nil, life(i))
 			} else {
-				s, err = b.Push(nil, life(i), deliver)
+				s, err = b.Push(nil, life(i), deliverNothing)
 			}
 			if err != nil {
 				t.Fatalf("subscription %d: %v", i+1, err)
@@ -326,7 +324,7 @@ func TestSubscription_Limit(t *testing.T) {
 			if _, err := b.PullPoint(nil, time.Minute); !errors.Is(err, events.ErrTooManySubscriptions) {
 				t.Errorf("a pull point %s: %v, want %v", when, err, events.ErrTooManySubscriptions)
 			}
-			if _, err := b.Push(nil, time.Minute, deliver); !errors.Is(err, events.ErrTooManySubscriptions) {
+			if _, err := b.Push(nil, time.Minute, deliverNothing); !errors.Is(err, events.ErrTooManySubscriptions) {
 				t.Errorf("a push %s: %v, want %v", when, err, events.ErrTooManySubscriptions)
 			}
 		}
@@ -384,6 +382,9 @@ func TestSubscription_Expires(t *testing.T) {
 			t.Errorf("Pull(): %v, want %v", err, events.ErrClosed)
 		}
 		s.Synchronize()
+		if n := s.Queued(); n != 0 {
+			t.Errorf("Synchronize() put %d events in the queue of one that is over", n)
+		}
 		if _, ok := b.Find("nothing"); ok {
 			t.Error("an unknown identifier is found")
 		}
@@ -559,6 +560,19 @@ func TestPush_Hangs(t *testing.T) {
 		want(t, got[2].all, crossed(t, p, 12*time.Second), "14s MotionAlarm Changed State=false")
 		wantCalls(t, prompt.calls(), 9*time.Second, 10*time.Second, 12*time.Second, 14*time.Second)
 	})
+}
+
+// Without a consumer nobody would ever take the events: it is a mistake of the program,
+// told at once and whatever else is wrong with the call.
+func TestPush_NoConsumer(t *testing.T) {
+	b := events.New(newCamera(t, cameraName), builtin(t, "quiet"))
+	defer func() {
+		if got := fmt.Sprint(recover()); !strings.Contains(got, "deliver") {
+			t.Errorf("Push() without a consumer panics with %q, want that deliver is nil", got)
+		}
+	}()
+	s, err := b.Push(nil, 0, nil)
+	t.Errorf("Push() without a consumer = %v, %v, want a panic", s, err)
 }
 
 func TestPush_FiveFailures(t *testing.T) {

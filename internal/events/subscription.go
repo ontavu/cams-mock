@@ -38,8 +38,9 @@ const (
 // closed, when its life is over unless renewed, or when the camera reboots. The oldest
 // event is dropped when there are too many.
 //
-// No goroutine nor timer looks at its life: it is seen to be over when it is looked for,
-// when another needs the room, and before any event is given to it.
+// It has no goroutine nor timer for its life: it is seen to be over when it is looked for,
+// when another needs the room, before any event is given to it, and at each step of the
+// loop, which is a minute later at most.
 type Subscription struct {
 	broker *Broker
 	id     string

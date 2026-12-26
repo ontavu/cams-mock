@@ -105,10 +105,15 @@ func TestFilter_Topics(t *testing.T) {
 			[]string{crossed, inside}},
 		{"one of the two is of another namespace", concreteSet, []string{"acme:RuleEngine//.|tns1:VideoSource//."},
 			[]string{motion}},
-		{"two expressions, of two dialects' form", concreteSet,
-			[]string{"tns1:VideoSource/MotionAlarm", "tns1:RuleEngine//."}, []string{motion, crossed, inside}},
-		{"two expressions, one not offered", concreteSet, []string{"tns1:PTZController//.", "tns1:VideoSource//."},
-			[]string{motion}},
+		// An event has to pass every expression: none widens what another lets through.
+		{"two expressions, that overlap", concreteSet,
+			[]string{"tns1:VideoSource//.|tns1:RuleEngine/LineDetector//.", "tns1:VideoAnalytics//.|tns1:RuleEngine//."},
+			[]string{crossed}},
+		{"two expressions, one within the other", concreteSet, []string{"tns1:RuleEngine/FieldDetector//.", "tns1:RuleEngine//."},
+			[]string{inside}},
+		{"two expressions, of no topic in common", concreteSet, []string{"tns1:VideoSource//.", "tns1:RuleEngine//."}, nil},
+		{"two expressions, of no topic in common, and one more", concreteSet,
+			[]string{"tns1:VideoSource//.", "tns1:RuleEngine//.", "tns1:VideoSource//."}, nil},
 		{"another prefix for the topics", concrete, []string{"o:VideoSource/MotionAlarm"}, []string{motion}},
 		{"a prefix on each name", concrete, []string{"tns1:RuleEngine/o:LineDetector/tns1:Crossed"}, []string{crossed}},
 		{"no topic", concrete, nil, []string{motion, crossed, inside, "RuleEngineering/Done", analytics, analysed}},
@@ -125,6 +130,20 @@ func TestFilter_Topics(t *testing.T) {
 				t.Errorf("it lets through %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+// Each expression is judged alone: one that nothing offered matches is refused, whatever
+// the others match.
+func TestParseFilter_NotOfferedInAnyPlace(t *testing.T) {
+	const good, other = "tns1:VideoSource//.", "tns1:PTZController//."
+	for _, texts := range [][]string{{other, good}, {good, other}, {good, other, good}} {
+		filter, err := events.ParseFilter(topicFilter(concreteSet, texts...), offer)
+		if !errors.Is(err, events.ErrTopicNotSupported) || filter != nil {
+			t.Errorf("%q: ParseFilter() = %v, %v, want %v", texts, filter, err, events.ErrTopicNotSupported)
+		} else if !strings.Contains(err.Error(), other) {
+			t.Errorf("%q: error %v, want one that quotes %s", texts, err, other)
+		}
 	}
 }
 
@@ -421,10 +440,57 @@ func TestParseFilter_Limits(t *testing.T) {
 	if !parseFilter(t, contentFilter(strings.Repeat("(", 30)+item+strings.Repeat(")", 30)), offer).Match(crossing("1", "2")) {
 		t.Error("a filter whose brackets are the 32nd refused the event")
 	}
-	// It is the depth that is bounded, not the number of parentheses.
+	// It is the depth that this limit bounds, and not the number of parentheses.
 	const good = `(boolean(//SimpleItem[@Name="Rule"]))`
-	if !parseFilter(t, contentFilter(good+strings.Repeat(" and "+good, 90)), offer).Match(crossing("1", "2")) {
-		t.Error("a filter of 91 terms refused the event")
+	if !parseFilter(t, contentFilter(good+strings.Repeat(" and "+good, 41)), offer).Match(crossing("1", "2")) {
+		t.Error("a filter of 42 terms refused the event")
+	}
+}
+
+// names is that many tests of a name, each true of a crossing.
+func names(n int) string { return strings.Repeat(`@Name="Rule"or`, n-1) + `@Name="Rule"` }
+
+// What a filter costs is bounded over all its content expressions together: each of
+// these is let through at the limit, and refused one beyond.
+func TestParseFilter_LimitsOfAllContents(t *testing.T) {
+	const (
+		text, operands = 4096, 128
+		head, tail     = `boolean(//SimpleItem[`, `])`
+		one            = head + `@Name="Rule"` + tail // of two operands
+	)
+	padded := func(size int) string { return one + strings.Repeat(" ", size-len(one)) }
+	for _, tc := range []struct {
+		name       string
+		at, beyond []string
+	}{
+		{"text", []string{padded(text)}, []string{padded(text + 1)}},
+		{"text of two", []string{padded(text / 2), padded(text / 2)}, []string{padded(text / 2), padded(text/2 + 1)}},
+		{"text of sixteen", slices.Repeat([]string{padded(text / 16)}, 16),
+			append(slices.Repeat([]string{padded(text / 16)}, 15), padded(text/16+1))},
+
+		{"tests of items", []string{one + strings.Repeat("and "+one, operands/2-1)},
+			[]string{"(" + one + ")" + strings.Repeat("and "+one, operands/2-1)}},
+		{"tests of attributes", []string{head + names(operands-1) + tail}, []string{head + names(operands) + tail}},
+		{"nots", []string{"not(not(" + head + "not(not(" + names(operands-5) + "))" + tail + "))"},
+			[]string{"not(not(" + head + "not(not(" + names(operands-4) + "))" + tail + "))"}},
+		{"parentheses", []string{"((" + head + "((" + names(operands-5) + "))" + tail + "))"},
+			[]string{"((" + head + "((" + names(operands-4) + "))" + tail + "))"}},
+		{"operands of sixteen", slices.Repeat([]string{head + names(operands/16-1) + tail}, 16),
+			append(slices.Repeat([]string{head + names(operands/16-1) + tail}, 15), head+names(operands/16)+tail)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if !parseFilter(t, contentFilter(tc.at...), offer).Match(crossing("1", "2")) {
+				t.Error("at the limit, it refused the event")
+			}
+			filter, err := events.ParseFilter(contentFilter(tc.beyond...), offer)
+			if !errors.Is(err, events.ErrContentExpression) || !errors.Is(err, camera.ErrBadSetting) || filter != nil {
+				t.Fatalf("one beyond: ParseFilter() = %v, %v, want %v and %v", filter, err,
+					events.ErrContentExpression, camera.ErrBadSetting)
+			}
+			if !strings.Contains(err.Error(), "want at most") && !strings.Contains(err.Error(), "of over 4096 bytes") {
+				t.Errorf("error %v, want one that says what is wanted", err)
+			}
+		})
 	}
 }
 
@@ -464,7 +530,8 @@ func FuzzFilter(f *testing.F) {
 	for _, content := range []string{
 		`boolean(//tt:SimpleItem[@Name="VideoSourceConfigurationToken" and @Value="1"] )`,
 		`not(boolean(//SimpleItem[(@Name='a' or @Name="b") and not(@Value="")])) or boolean(//ElementItem[@Name="c"])`,
-		nested(32), nested(33), strings.Repeat("(", 100), strings.Repeat("not(", 40), `"`, `boolean(//tt:SimpleItem[@Name="`, "\xff", "not",
+		nested(32), nested(33), `boolean(//SimpleItem[` + names(127) + `])`, `boolean(//SimpleItem[` + names(128) + `])`,
+		strings.Repeat("(", 100), strings.Repeat("not(", 40), `"`, `boolean(//tt:SimpleItem[@Name="`, "\xff", "not",
 	} {
 		f.Add(content)
 	}

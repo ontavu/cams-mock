@@ -111,6 +111,9 @@ func drain(t testing.TB, s *events.Subscription) []*events.Event {
 	return all
 }
 
+// deliverNothing is a consumer of Push that is glad of all.
+func deliverNothing(context.Context, []*events.Event) error { return nil }
+
 // sleepUntil sleeps until that long after start.
 func sleepUntil(since time.Duration) { time.Sleep(time.Until(start.Add(since))) }
 
@@ -470,6 +473,27 @@ func TestBroker_ClockSetBack(t *testing.T) {
 	})
 }
 
+// The policy goes by the date. A monotonic reading would be compared in its place, and
+// stands still while the host sleeps: what it missed would then be told all at once.
+func TestBroker_GoesByTheDate(t *testing.T) {
+	monotonic := func(t time.Time) bool { return strings.Contains(t.String(), " m=") }
+	now := time.Now()
+	if !monotonic(now) {
+		t.Fatalf("%v has no monotonic reading", now)
+	}
+	if got := events.HostDate(now); monotonic(got) || !got.Equal(now) {
+		t.Errorf("HostDate(%v) = %v, want the same date without its monotonic reading", now, got)
+	}
+	b := events.New(newCamera(t, cameraName), builtin(t, "quiet"))
+	if got := b.LastStep(); monotonic(got) {
+		t.Errorf("a new broker starts from %v, with a monotonic reading", got)
+	}
+	b.Step(now)
+	if got := b.LastStep(); monotonic(got) || !got.Equal(now) {
+		t.Errorf("a step at %v goes up to %v, want the same date without its monotonic reading", now, got)
+	}
+}
+
 // The policy has nothing after the last instant there is: the step has to return.
 func TestBroker_EndOfTime(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -486,7 +510,7 @@ func TestBroker_Reboot(t *testing.T) {
 		waiting, idle, stream := pullPoint(t, b, nil), pullPoint(t, b, nil), b.Watch(nil)
 		drain(t, waiting)
 		drain(t, stream)
-		pushed, err := b.Push(nil, events.MaxLife, func(context.Context, []*events.Event) error { return nil })
+		pushed, err := b.Push(nil, events.MaxLife, deliverNothing)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -519,7 +543,7 @@ func TestBroker_Reboot(t *testing.T) {
 		if _, err := b.PullPoint(nil, time.Minute); !errors.Is(err, events.ErrClosed) {
 			t.Errorf("PullPoint() while down: %v, want %v", err, events.ErrClosed)
 		}
-		if _, err := b.Push(nil, time.Minute, nil); !errors.Is(err, events.ErrClosed) {
+		if _, err := b.Push(nil, time.Minute, deliverNothing); !errors.Is(err, events.ErrClosed) {
 			t.Errorf("Push() while down: %v, want %v", err, events.ErrClosed)
 		}
 		if _, err := b.Watch(nil).Pull(t.Context(), time.Minute, 1); !errors.Is(err, events.ErrClosed) {
@@ -528,6 +552,104 @@ func TestBroker_Reboot(t *testing.T) {
 		time.Sleep(1)
 		synctest.Wait()
 		want(t, drain(t, pullPoint(t, b, nil)), "8s MotionAlarm Initialized State=false")
+	})
+}
+
+// Of all that a camera tells, only that it goes down closes the subscriptions.
+func TestBroker_OtherChangesCloseNothing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cam := newCamera(t, cameraName)
+		told := map[camera.ChangeKind]int{}
+		var b *events.Broker
+		var made []*events.Subscription
+		// It is told before the broker is, and subscribes as soon as the camera is up.
+		cam.OnChange(func(change camera.Change) {
+			told[change.Kind]++
+			if change.Kind == camera.CameUp {
+				made = []*events.Subscription{b.Watch(nil)}
+			}
+		})
+		b = events.New(cam, builtin(t, "quiet"))
+		var running sync.WaitGroup
+		running.Go(func() { cam.Run(t.Context()) })
+		running.Go(func() { b.Run(t.Context()) })
+		t.Cleanup(running.Wait)
+		open := func(after string) {
+			t.Helper()
+			for i, s := range made {
+				if _, ok := b.Find(s.ID()); !ok {
+					t.Errorf("%s closed subscription %d", after, i+1)
+				}
+			}
+		}
+
+		pushed, err := b.Push(nil, events.MaxLife, deliverNothing)
+		if err != nil {
+			t.Fatal(err)
+		}
+		made = []*events.Subscription{pushed, pullPoint(t, b, nil), b.Watch(nil)}
+		if err := cam.AddScopes([]string{"onvif://www.onvif.org/location/hall"}); err != nil {
+			t.Fatal(err)
+		}
+		open("a change of the scopes")
+		if err := cam.Detach(cam.Profiles()[0].Token, camera.SlotMetadata); err != nil {
+			t.Fatal(err)
+		}
+		open("a change of a profile")
+		cam.Reboot()
+		time.Sleep(camera.RebootTime)
+		synctest.Wait()
+		open("the camera that came up")
+		for _, kind := range []camera.ChangeKind{camera.ScopesChanged, camera.ProfileChanged, camera.WentDown, camera.CameUp} {
+			if told[kind] != 1 {
+				t.Errorf("change %d was told %d times, want once", kind, told[kind])
+			}
+		}
+	})
+}
+
+// The loop closes what has expired, though no client calls and nothing happens: else a
+// push would keep its goroutine, and a pull point its queue.
+func TestBroker_StepClosesTheExpired(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := events.New(newCamera(t, cameraName), builtin(t, "quiet"))
+		b.Watch(nil)
+		pushed, err := b.Push(nil, 10*time.Second, deliverNothing)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pushed.Close()
+		if _, err := b.PullPoint(nil, 10*time.Second); err != nil {
+			t.Fatal(err)
+		}
+		ended := make(chan struct{})
+		go func() {
+			b.WaitPushes()
+			close(ended)
+		}()
+		has := func(when string, held int, over bool) {
+			t.Helper()
+			synctest.Wait()
+			if got := b.Held(); got != held {
+				t.Errorf("%s: the broker holds %d subscriptions, want %d", when, got, held)
+			}
+			select {
+			case <-ended:
+				if !over {
+					t.Errorf("%s: the goroutine of the push has ended", when)
+				}
+			default:
+				if over {
+					t.Errorf("%s: the goroutine of the push is still there", when)
+				}
+			}
+		}
+		time.Sleep(10*time.Second - 1)
+		b.Step(time.Now())
+		has("just before their end", 3, false)
+		time.Sleep(1)
+		b.Step(time.Now())
+		has("at their end", 1, true)
 	})
 }
 
@@ -602,7 +724,7 @@ func TestBroker_RunEnds(t *testing.T) {
 		if _, err := b.PullPoint(nil, time.Minute); !errors.Is(err, events.ErrClosed) {
 			t.Errorf("PullPoint() after Run(): %v, want %v", err, events.ErrClosed)
 		}
-		if _, err := b.Push(nil, time.Minute, nil); !errors.Is(err, events.ErrClosed) {
+		if _, err := b.Push(nil, time.Minute, deliverNothing); !errors.Is(err, events.ErrClosed) {
 			t.Errorf("Push() after Run(): %v, want %v", err, events.ErrClosed)
 		}
 		if _, err := b.Watch(nil).Pull(t.Context(), 0, 1); !errors.Is(err, events.ErrClosed) {
@@ -759,6 +881,41 @@ func TestBroker_Memory(t *testing.T) {
 		}
 		runtime.KeepAlive(brokers)
 	})
+}
+
+// costliest is the filter that holds the most memory, of some eleven thousand shapes that
+// were tried. It is at both limits: 4 * (29 + 1 + 2) operands, most of them nots, which
+// cost more than the others, around strings that make up a text of 4096 bytes.
+func costliest() camera.FilterSpec {
+	name := `@Name="` + strings.Repeat("x", 419) + `"`
+	text := strings.Repeat("not(", 29) + "boolean(//SimpleItem[" + name + "or" + name + "])" + strings.Repeat(")", 29)
+	return contentFilter(slices.Repeat([]string{text}, 4)...)
+}
+
+// The memory of the filters of as many subscriptions, each with the costliest. Its texts
+// are pieces of whole requests, which nothing may keep.
+func TestBroker_MemoryOfFilters(t *testing.T) {
+	const cameras, most, request = 32, 16 << 20, 256 << 10
+	p := builtin(t, "steady")
+	before := heap()
+	var all []*events.Subscription
+	for i := range cameras {
+		b := events.New(newCamera(t, fmt.Sprint("lab-", i+1)), p)
+		for range events.MaxSubscriptions {
+			spec := costliest()
+			for j, e := range spec.Contents {
+				body := e.Text + strings.Repeat(" ", request)
+				spec.Contents[j].Text = body[:len(e.Text)]
+			}
+			all = append(all, pullPoint(t, b, parseFilter(t, spec, b.Topics())))
+		}
+	}
+	used := heap() - before
+	t.Logf("%d subscriptions with the costliest filter: %d bytes, %d for each", len(all), used, used/int64(len(all)))
+	if used > most {
+		t.Errorf("%d bytes, want at most %d", used, most)
+	}
+	runtime.KeepAlive(all)
 }
 
 // heap is what is in use of it.
