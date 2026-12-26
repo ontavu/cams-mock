@@ -129,6 +129,8 @@ func TestMatchScopes(t *testing.T) {
 		{"three dots", rfc3986, one("onvif://www.onvif.org/..."), one("onvif://www.onvif.org/..."), true},
 		{"a query and a fragment asked for", rfc3986, one("onvif://www.onvif.org/location?city=a/../b#c"), one(have), true},
 		{"a query and a fragment of the scope", rfc3986, one(have), one(have + "?a=1#b"), true},
+		{"a fragment alone", rfc3986, one("onvif://www.onvif.org/location#c"), one(have), true},
+		{"a fragment alone, of the scope", rfc3986, one(have), one(have + "#b"), true},
 		{"a query after no path", rfc3986, one("onvif://www.onvif.org?x"), one(have), true},
 		{"a URN", rfc3986, one("urn:uuid:" + string(cameraID)), one("URN:uuid:" + string(cameraID)), true},
 		{"another URN", rfc3986, one("urn:uuid"), one("urn:uuid:" + string(cameraID)), false},

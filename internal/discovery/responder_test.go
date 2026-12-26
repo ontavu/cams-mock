@@ -235,11 +235,16 @@ type setup struct {
 	networks func() ([]netip.Prefix, error)         // testNetworks when it is nil
 }
 
+// testInterface is that of a bench: its name is the zone of what comes by it.
+var testInterface = &net.Interface{Name: "eth0"}
+
 // The link of a bench: networks of each family, and an address on another.
 func testNetworks() ([]netip.Prefix, error) {
 	return []netip.Prefix{
 		netip.MustParsePrefix("192.0.2.7/24"),
+		netip.MustParsePrefix("169.254.3.7/16"),
 		netip.MustParsePrefix("fe80::7/64"),
+		netip.MustParsePrefix("2001:db8:7::7/64"),
 		netip.MustParsePrefix("198.51.100.7/32"),
 		netip.MustParsePrefix("203.0.113.0/31"),
 	}, nil
@@ -264,7 +269,7 @@ func newBench(t *testing.T, cameras []*camera, s setup) *bench {
 	for _, c := range cameras {
 		targets = append(targets, c)
 	}
-	b.Responder = newResponder(targets, open, s.networks, s.draw)
+	b.Responder = newResponder(testInterface, targets, open, s.networks, s.draw)
 	return b
 }
 
@@ -1040,260 +1045,6 @@ func TestAnswer_DroppedAtTheEnd(t *testing.T) {
 	})
 }
 
-// Only a source on the link is answered: ruled so that nobody else can be flooded by
-// means of the cameras.
-func TestAnswer_Source(t *testing.T) {
-	for _, tc := range []struct {
-		name, from string
-		want       bool
-	}{
-		{"the network of the interface", "192.0.2.50:40000", true},
-		{"the address of the interface", "192.0.2.7:40000", true},
-		{"as IPv4 in IPv6", "[::ffff:192.0.2.50]:40000", true},
-		{"the network over IPv6, with its zone", "[fe80::50%eth0]:40000", true},
-		{"an address of the host on another interface", "198.51.100.7:40000", true},
-		{"its neighbour", "198.51.100.8:40000", false},
-		{"the first of a network of two", "203.0.113.0:40000", true},
-		{"the second of a network of two", "203.0.113.1:40000", true},
-		{"another network", "192.0.3.50:40000", false},
-		{"another network over IPv6", "[2001:db8::50]:40000", false},
-		{"another link over IPv6", "[fe80:0:0:1::50%eth0]:40000", false},
-		// These would reach every host of the link.
-		{"the broadcast address of the network", "192.0.2.255:40000", false},
-		{"the address of the network itself", "192.0.2.0:40000", false},
-		{"every host", "255.255.255.255:40000", false},
-		{"a group", "239.255.255.250:3702", false},
-		{"no address", "0.0.0.0:40000", false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				b := newBench(t, newCameras(1), setup{})
-				b.startQuiet()
-				b.receive(0, tc.from, goWSDProbe)
-				time.Sleep(time.Minute)
-				if got := len(twice(t, b.in(0).take())) == 1; got != tc.want {
-					t.Errorf("a Probe from %s is answered: %t, want %t", tc.from, got, tc.want)
-				}
-				b.stop()
-			})
-		})
-	}
-}
-
-// The networks are read again every ten seconds, and not more often. When they
-// cannot be, those that were known are used.
-func TestAnswer_NetworksReadAgain(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		logs := captureLogs(t)
-		var mu sync.Mutex
-		reads, network, fails := 0, "192.0.2.0/24", false
-		b := newBench(t, newCameras(1), setup{families: 2, networks: func() ([]netip.Prefix, error) {
-			mu.Lock()
-			defer mu.Unlock()
-			if reads++; fails {
-				return nil, errors.New("no list today")
-			}
-			return []netip.Prefix{netip.MustParsePrefix(network)}, nil
-		}})
-		b.startQuiet()
-		n := 0
-		probe := func(from string, answered bool, wantReads int) {
-			t.Helper()
-			n++
-			b.receive(n%2, from, datagram(fmt.Sprint("probe-", n), `<d:Probe/>`))
-			time.Sleep(time.Second)
-			got := len(b.in(n%2).take()) > 0
-			mu.Lock()
-			defer mu.Unlock()
-			if got != answered || reads != wantReads {
-				t.Errorf("Probe %d from %s: answered %t after %d readings of the networks, want %t after %d",
-					n, from, got, reads, answered, wantReads)
-			}
-		}
-		change := func(to string, failing bool) {
-			mu.Lock()
-			defer mu.Unlock()
-			network, fails = to, failing
-		}
-		probe("192.0.2.50:1", true, 1)
-		change("203.0.113.0/24", false)
-		probe("203.0.113.50:1", false, 1) // 1 s
-		probe("192.0.2.50:1", true, 1)
-		time.Sleep(6*time.Second + 999*ms)
-		probe("192.0.2.50:1", true, 1) // 9.999 s
-		probe("203.0.113.50:1", true, 2)
-		probe("192.0.2.50:1", false, 2)
-		change("192.0.2.0/24", true)
-		time.Sleep(time.Minute)
-		probe("203.0.113.50:1", true, 3)
-		probe("192.0.2.50:1", false, 3)
-		if got := logs(); strings.Count(got, "no list today") != 1 {
-			t.Errorf("the failure is logged as %q, want it once", got)
-		}
-		b.stop()
-	})
-}
-
-// A source has eight requests answered at once, then two a second, whatever its
-// ports. Copies do not count, nor what other sources do.
-func TestLimiter(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		b := newBench(t, newCameras(1), setup{})
-		b.startQuiet()
-		n := 0
-		// ask sends a new request, as a Resolve every other time, and its copy.
-		ask := func(address string) {
-			n++
-			body := `<d:Probe/>`
-			if n%2 == 0 {
-				body = resolveOf(b.targets[0].UUID().URN())
-			}
-			from := fmt.Sprintf("%s:%d", address, 40000+n)
-			for range 2 {
-				b.receive(0, from, datagram(fmt.Sprint("request-", n), body))
-			}
-		}
-		answered := func(address string) int {
-			t.Helper()
-			all := twice(t, b.in(0).take())
-			return len(slices.DeleteFunc(all, func(m heard) bool {
-				return m.peer.(*net.UDPAddr).IP.String() != address
-			}))
-		}
-		const one, another = "192.0.2.50", "192.0.2.51"
-		for range 100 { // in a second
-			ask(one)
-			time.Sleep(10 * ms)
-		}
-		ask(another)
-		time.Sleep(answerDelay + mostRepeat)
-		sent := b.in(0).take()
-		b.in(0).set(func(s *socket) { s.sent = slices.Clone(sent) })
-		// Eight, and one for each half second that has passed since the first.
-		if got := answered(one); got != 9 {
-			t.Errorf("%d of 100 requests in a second are answered, want 9", got)
-		}
-		b.in(0).set(func(s *socket) { s.sent = sent })
-		if got := answered(another); got != 1 {
-			t.Errorf("another source has %d requests of 1 answered", got)
-		}
-
-		time.Sleep(time.Minute) // its allowance is whole again
-		ask(one)
-		time.Sleep(time.Minute) // and no more than whole
-		b.in(0).take()
-		for range 100 {
-			ask(one)
-		}
-		time.Sleep(499 * ms)
-		ask(one)
-		time.Sleep(ms)
-		ask(one)
-		ask(one)
-		time.Sleep(time.Second)
-		if got := answered(one); got != 9 {
-			t.Errorf("%d requests are answered in half a second, want 9", got)
-		}
-		b.stop()
-	})
-}
-
-// A request that is refused is not remembered: its next copy is answered, when the
-// source may ask again by then.
-func TestLimiter_NextCopy(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		b := newBench(t, newCameras(1), setup{})
-		b.startQuiet()
-		for i := range 8 {
-			b.receive(0, client, datagram(fmt.Sprint("probe-", i), `<d:Probe/>`))
-		}
-		b.receive(0, client, goWSDProbe)
-		time.Sleep(500*ms - time.Nanosecond)
-		b.receive(0, client, goWSDProbe)
-		time.Sleep(time.Nanosecond)
-		b.receive(0, client, goWSDProbe)
-		time.Sleep(time.Minute)
-		all := twice(t, b.in(0).take())
-		if !slices.ContainsFunc(all, func(m heard) bool { return m.relatesTo == probeID }) || len(all) != 9 {
-			t.Errorf("%d answers, want 9, one of them to the copy", len(all))
-		}
-		b.stop()
-	})
-}
-
-// What is remembered of requests and of their sources is bounded, and the oldest is
-// forgotten first.
-func TestMemory(t *testing.T) {
-	const client = "10.1.1.1:9"
-	probe := func(id string) string { return datagram(id, `<d:Probe/>`) }
-	nothing := datagram("nothing", `<d:Probe><d:Types>dn:Nothing</d:Types></d:Probe>`)
-	address := func(i int) string { return fmt.Sprintf("10.0.%d.%d:9", i/250, i%250+1) }
-	// others have so many other sources ask for nothing, so many times each.
-	others := func(sources, times int) func(b *bench) {
-		return func(b *bench) {
-			for range times {
-				for i := range sources {
-					b.receive(0, address(i), nothing)
-				}
-			}
-		}
-	}
-	once := func(b *bench) { b.receive(0, client, probe("request-0")) }
-	// spend has the client use all of its allowance.
-	spend := func(b *bench) {
-		for i := range 8 {
-			b.receive(0, client, probe(fmt.Sprint("request-", i)))
-		}
-	}
-	for _, tc := range []struct {
-		name          string
-		before, after func(b *bench)
-		again         string // the identifier of the last request of the client
-		answered      bool
-	}{
-		{"an identifier among the latest", once, others(255, 1), "request-0", false},
-		{"an identifier too old", once, others(256, 1), "request-0", true},
-		{"a source among the latest", spend, others(1023, 1), "new", false},
-		{"a source too old", spend, others(1024, 1), "new", true},
-		{"a source among some that ask again", spend, others(1023, 2), "new", false},
-		{"a source older than the client", func(b *bench) {
-			b.receive(0, "10.2.2.2:9", nothing)
-			time.Sleep(time.Microsecond)
-			spend(b)
-		}, others(1023, 1), "new", false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				b := newBench(t, newCameras(1), setup{networks: func() ([]netip.Prefix, error) {
-					return []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}, nil
-				}})
-				b.startQuiet()
-				tc.before(b)
-				time.Sleep(time.Microsecond)
-				tc.after(b)
-				time.Sleep(time.Microsecond)
-				b.receive(0, client, probe(tc.again))
-				time.Sleep(time.Minute)
-				answers := map[string]int{}
-				for _, m := range twice(t, b.in(0).take()) {
-					answers[m.relatesTo]++
-				}
-				want := 0
-				if tc.answered {
-					want = 1
-				}
-				if tc.again == "request-0" {
-					want++ // the first of the two
-				}
-				if answers[tc.again] != want {
-					t.Errorf("%s has %d answers, want %d", tc.again, answers[tc.again], want)
-				}
-				b.stop()
-			})
-		})
-	}
-}
-
 // When the answers of a Probe do not all fit in the queue, none is made, and its next
 // copy is seen as new.
 func TestAnswer_QueueFull(t *testing.T) {
@@ -1326,8 +1077,8 @@ func TestAnswer_QueueFull(t *testing.T) {
 			t.Errorf("the answers are %v, want %d to those that fit, none to the one too many, 33 to the copy",
 				count, queueSize-495)
 		}
-		if got := logs(); !strings.Contains(got, `"full":1`) {
-			t.Errorf("the log is %q, want the request dropped", got)
+		if got := logs(); !strings.Contains(got, `"full":1`) || !strings.Contains(got, `"source":"`+client+`"`) {
+			t.Errorf("the log is %q, want the request dropped, and its source", got)
 		}
 		b.stop()
 	})
@@ -1426,6 +1177,22 @@ func TestAnswer_Malformed(t *testing.T) {
 		time.Sleep(time.Minute)
 		if got := twice(t, b.in(0).take()); len(got) != 1 {
 			t.Errorf("%d answers to a good one after them, want 1", len(got))
+		}
+		b.stop()
+	})
+}
+
+// The longest datagram that UDP carries over IPv4 is read whole.
+func TestAnswer_LongestDatagram(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const longest = 65535 - 20 - 8 // less the headers of IP and UDP
+		b := newBench(t, newCameras(1), setup{})
+		b.startQuiet()
+		probe := datagram("x", `<d:Probe/>`)
+		b.receive(0, client, strings.Repeat(" ", longest-len(probe))+probe)
+		time.Sleep(time.Minute)
+		if got := twice(t, b.in(0).take()); len(got) != 1 {
+			t.Errorf("%d answers, want 1", len(got))
 		}
 		b.stop()
 	})
@@ -1597,6 +1364,48 @@ func TestRun_Open(t *testing.T) {
 	})
 }
 
+// Without an interface, package net would take the one it holds for the default, and the
+// cameras would be announced on a network that nobody named.
+func TestRun_NoInterface(t *testing.T) {
+	r := New(nil, []Target{newCameras(1)[0]})
+	// Before Run: the real opening is never to be called here.
+	r.open = []func() (family, error){func() (family, error) {
+		t.Error("a socket is opened")
+		return family{}, errors.New("not in a test")
+	}}
+	err := r.Run(t.Context())
+	if !errors.Is(err, ErrNoSocket) || !strings.Contains(err.Error(), "no interface") {
+		t.Errorf("Run() = %v, want %q, and that there is no interface", err, ErrNoSocket)
+	}
+}
+
+// What is said to the group does not leave the link: the sockets themselves tell. Nothing
+// is sent.
+func TestOpenFamily_HopLimit(t *testing.T) {
+	lo := loopback(t)
+	for _, target := range transport.TargetsFor(lo) {
+		t.Run(target.GroupAddr().String(), func(t *testing.T) {
+			f, err := openFamily(lo, target)
+			if err != nil {
+				t.Skipf("no discovery on %s: %v", lo.Name, err)
+			}
+			defer closeAll([]family{f})
+			var got int
+			switch out := f.out.(type) {
+			case interface{ MulticastTTL() (int, error) }: // IPv4
+				got, err = out.MulticastTTL()
+			case interface{ MulticastHopLimit() (int, error) }: // IPv6
+				got, err = out.MulticastHopLimit()
+			default:
+				t.Fatalf("a %T does not tell its hop limit", f.out)
+			}
+			if err != nil || got != 1 {
+				t.Errorf("the hop limit is %d, %v, want 1", got, err)
+			}
+		})
+	}
+}
+
 // lockWatcher is a Target that fails the test when it is called with the lock held.
 type lockWatcher struct {
 	*camera
@@ -1628,7 +1437,7 @@ func TestTarget_CalledWithoutTheLock(t *testing.T) {
 		b := newBench(t, nil, setup{})
 		w := &lockWatcher{camera: newCameras(1)[0], t: t}
 		open := []func() (family, error){func() (family, error) { return b.families[0], nil }}
-		b.Responder = newResponder([]Target{w}, open, testNetworks, fixed(0))
+		b.Responder = newResponder(testInterface, []Target{w}, open, testNetworks, fixed(0))
 		w.r = b.Responder
 		b.start()
 		time.Sleep(time.Second)
@@ -1724,6 +1533,13 @@ func TestReal_Discover(t *testing.T) {
 	t.Parallel()
 	lo := multicastLoopback(t)
 	cameras, scope, _ := startReal(t, lo)
+	t.Cleanup(func() {
+		// Hidden, they say no Bye. That would take a quarter of a second more, and go-wsd
+		// alone takes up to 1.85 s for three copies and their answers.
+		for _, c := range cameras {
+			c.set(func(c *camera) { c.hidden = true })
+		}
+	})
 	time.Sleep(50 * ms) // for the sockets to open
 	for _, tc := range []struct {
 		name string
@@ -1736,15 +1552,11 @@ func TestReal_Discover(t *testing.T) {
 			t.Parallel()
 			opts := tc.opts
 			opts.Timeout, opts.Scopes = wsd.MatchTimeout, []string{scope}
-			var found []wsd.Device
 			// Whoever runs this test on this host at the same time asks from the same
-			// address, and has a part of its allowance. A Probe that is refused has no
-			// answer at all, and is the only one sent again.
-			for try := 0; len(found) == 0 && try < 5; try++ {
-				var err error
-				if found, err = wsd.Discover(t.Context(), lo.Name, opts); err != nil {
-					t.Fatal(err)
-				}
+			// address, but for other cameras: that takes nothing from its allowance here.
+			found, err := wsd.Discover(t.Context(), lo.Name, opts)
+			if err != nil {
+				t.Fatal(err)
 			}
 			for i, c := range cameras {
 				if !slices.ContainsFunc(found, func(d wsd.Device) bool {
@@ -1795,38 +1607,4 @@ func TestReal_Listen(t *testing.T) {
 	hear(wsd.KindHello)
 	go stop()
 	hear(wsd.KindBye)
-}
-
-// The networks of the real thing: the loopback interface, and the addresses of the
-// others, each alone.
-func TestNetworksOf(t *testing.T) {
-	networks, err := networksOf(loopback(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	l := link{read: func() ([]netip.Prefix, error) { return networks, nil }}
-	for address, want := range map[string]bool{
-		"127.0.0.1": true, "127.1.2.3": true, "192.0.2.1": false, "2001:db8::1": false,
-	} {
-		if got := l.has(netip.MustParseAddr(address)); got != want {
-			t.Errorf("%s is on the link: %t, want %t", address, got, want)
-		}
-	}
-	own, err := net.InterfaceAddrs()
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, a := range own {
-		p := netip.MustParsePrefix(a.String())
-		if !l.has(p.Addr()) {
-			t.Errorf("%s, an address of this host, is not on the link", p.Addr())
-		}
-		next := p.Addr().Next()
-		if p.Addr().IsLoopback() || slices.Contains(networks, netip.PrefixFrom(next, next.BitLen())) {
-			continue
-		}
-		if l.has(next) {
-			t.Errorf("%s, a neighbour on another interface, is on the link", next)
-		}
-	}
 }

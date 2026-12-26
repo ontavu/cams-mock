@@ -17,7 +17,6 @@ package discovery
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"math/rand/v2"
@@ -112,6 +111,7 @@ type family struct {
 
 // Responder does the discovery of the cameras of a process.
 type Responder struct {
+	iface    *net.Interface
 	targets  []Target
 	places   map[uuid.UUID]int // of the targets
 	open     []func() (family, error)
@@ -125,19 +125,20 @@ type Responder struct {
 }
 
 // New makes the Responder of cameras that are reached by an interface. It does not
-// look at whether the interface is fit for it.
+// look at whether the interface is fit for it, but Run fails when there is none.
 func New(iface *net.Interface, targets []Target) *Responder {
 	var open []func() (family, error)
 	for _, t := range transport.TargetsFor(iface) {
 		open = append(open, func() (family, error) { return openFamily(iface, t) })
 	}
 	networks := func() ([]netip.Prefix, error) { return networksOf(iface) }
-	return newResponder(targets, open, networks, rand.N[time.Duration])
+	return newResponder(iface, targets, open, networks, rand.N[time.Duration])
 }
 
-func newResponder(targets []Target, open []func() (family, error), networks func() ([]netip.Prefix, error),
-	draw func(time.Duration) time.Duration) *Responder {
+func newResponder(iface *net.Interface, targets []Target, open []func() (family, error),
+	networks func() ([]netip.Prefix, error), draw func(time.Duration) time.Duration) *Responder {
 	r := &Responder{
+		iface:    iface,
 		targets:  targets,
 		places:   map[uuid.UUID]int{},
 		open:     open,
@@ -183,6 +184,10 @@ func (r *Responder) want(t Target, k kind) {
 // that cannot be opened is done without, and when none can be, Run fails with
 // ErrNoSocket.
 func (r *Responder) Run(ctx context.Context) error {
+	if r.iface == nil {
+		// Package net would take the default one, a network that nobody named.
+		return fmt.Errorf("%w: no interface was given", ErrNoSocket)
+	}
 	families, err := r.openAll()
 	if err != nil {
 		return err
@@ -195,7 +200,7 @@ func (r *Responder) Run(ctx context.Context) error {
 	s := &session{
 		Responder: r,
 		families:  families,
-		link:      link{read: r.networks},
+		link:      link{read: r.networks, zone: r.iface.Name},
 		requests:  make(chan received, requestQueue),
 		said:      make([]bool, len(r.targets)),
 		seen:      map[identity]time.Time{},
@@ -271,12 +276,6 @@ type received struct {
 type identity struct {
 	messageID string
 	source    netip.AddrPort
-}
-
-// allowance is what a source may still ask for: refill for each request.
-type allowance struct {
-	credit time.Duration // when it was last heard
-	heard  time.Time
 }
 
 // message is one that waits for its time to leave.
@@ -406,23 +405,29 @@ func (s *session) announce(target int, k kind) {
 }
 
 // accept makes the answers to a request wait for their times, each after a delay
-// of its own.
+// of its own. A request that brings none leaves no trace: nothing is remembered of it,
+// and nothing taken from the allowance of its source. Otherwise a flood of requests for
+// no camera would have what is known of the others forgotten. Those that are answered
+// hold places in the queue, which bounds how many there are.
 func (s *session) accept(q received) {
 	now := time.Now()
 	id := identity{messageID: q.messageID, source: q.source}
 	if first, ok := s.seen[id]; ok && now.Sub(first) < seenTime {
 		return
 	}
-	if !s.allows(q.source.Addr(), now) {
-		s.lost.limited++
+	found := q.matching(s.targets)
+	if len(found) == 0 {
+		return
+	}
+	if len(s.answers)+len(found) > maxAnswers {
+		// Not one of them, for half of the cameras would look like all of them. The next
+		// copy of the request may do better.
+		s.lost.full++
 		s.lost.source = q.source
 		return
 	}
-	found := q.matching(s.targets)
-	if len(s.answers)+len(found) > maxAnswers {
-		// Not one of them, for half of the cameras would look like all of them. The
-		// request is not remembered: the next copy of it may do better.
-		s.lost.full++
+	if !s.allows(q.source.Addr(), now) {
+		s.lost.limited++
 		s.lost.source = q.source
 		return
 	}
@@ -435,35 +440,6 @@ func (s *session) accept(q received) {
 		s.answers.add(message{due: now.Add(s.draw(maxDelay)), kind: answer, target: i,
 			relatesTo: q.messageID, via: q.via, to: q.from})
 	}
-}
-
-// allows tells whether a source may have one more request answered.
-func (s *session) allows(source netip.Addr, now time.Time) bool {
-	// Of a source not known, the zero time is so long ago that it has all its credit.
-	a := s.sources[source]
-	a.credit = min(a.credit+now.Sub(a.heard), burst*refill)
-	a.heard = now
-	ok := a.credit >= refill
-	if ok {
-		a.credit -= refill
-	}
-	remember(s.sources, maxSources, source, a, func(a allowance) time.Time { return a.heard })
-	return ok
-}
-
-// remember sets m[key]. When m has most entries already, the oldest is forgotten.
-func remember[K comparable, V any](m map[K]V, most int, key K, value V, at func(V) time.Time) {
-	if _, ok := m[key]; !ok && len(m) >= most {
-		var oldest K
-		var since time.Time
-		for k, v := range m {
-			if t := at(v); since.IsZero() || t.Before(since) {
-				oldest, since = k, t
-			}
-		}
-		delete(m, oldest)
-	}
-	m[key] = value
 }
 
 // deliver sends a copy of a message that is due, if its target is to be heard. The
@@ -595,82 +571,6 @@ func (s *session) read(ctx context.Context, c conn) {
 		case s.requests <- received{request: q, source: source, from: from, via: c}:
 		}
 	}
-}
-
-func sourceOf(from net.Addr) netip.AddrPort {
-	udp, ok := from.(*net.UDPAddr)
-	if !ok {
-		return netip.AddrPort{} // it is on no link
-	}
-	p := udp.AddrPort()
-	return netip.AddrPortFrom(p.Addr().Unmap(), p.Port())
-}
-
-// link tells who is answered: the hosts on the link of the cameras, and this one.
-// The port of discovery is open to every address of the host, so a datagram comes
-// from anywhere, with any source written in it. Answered, it would have the cameras
-// send a hundred times as much to whoever that is.
-type link struct {
-	read func() ([]netip.Prefix, error)
-
-	mu       sync.Mutex // for what follows: every reader asks
-	networks []netip.Prefix
-	since    time.Time
-}
-
-func (l *link) has(a netip.Addr) bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if now := time.Now(); l.since.IsZero() || now.Sub(l.since) >= networksTime {
-		l.since = now
-		networks, err := l.read()
-		if err != nil {
-			// What was known is better than nothing.
-			utils.Logger.Warn().Err(err).Msg("discovery: list the networks of the link")
-		} else {
-			l.networks = networks
-		}
-	}
-	a = a.WithZone("") // no network contains an address that has one
-	return slices.ContainsFunc(l.networks, func(p netip.Prefix) bool { return p.Contains(a) && isHost(p, a) })
-}
-
-// isHost tells whether an address of a network is that of one host. The first and
-// the last of an IPv4 network reach every host of it, except in the smallest, RFC
-// 3021: an answer there would be sent to all.
-func isHost(p netip.Prefix, a netip.Addr) bool {
-	if !a.Is4() || p.Bits() >= 31 {
-		return true
-	}
-	b := a.As4()
-	host := binary.BigEndian.Uint32(b[:]) << p.Bits()
-	return host != 0 && host != ^uint32(0)<<p.Bits()
-}
-
-// networksOf lists the networks of an interface, and each address of the host as a
-// network of its own: what is sent on the loopback interface may come from the
-// address of another.
-func networksOf(iface *net.Interface) ([]netip.Prefix, error) {
-	on, err := iface.Addrs()
-	if err != nil {
-		return nil, fmt.Errorf("the addresses of %s: %w", iface.Name, err)
-	}
-	own, err := net.InterfaceAddrs()
-	if err != nil {
-		return nil, fmt.Errorf("the addresses of this host: %w", err)
-	}
-	var networks []netip.Prefix
-	for i, a := range slices.Concat(on, own) {
-		p, err := netip.ParsePrefix(a.String())
-		if err != nil {
-			return nil, fmt.Errorf("an address of this host: %w", err)
-		}
-		if i >= len(on) {
-			p = netip.PrefixFrom(p.Addr(), p.Addr().BitLen())
-		}
-		networks = append(networks, p)
-	}
-	return networks, nil
 }
 
 // openFamily opens the sockets of a family on an interface.

@@ -41,7 +41,7 @@ const (
 // The limits of a request: more of anything, and it is dropped.
 const (
 	maxDatagram  = 64 << 10
-	maxMessageID = 256 // bytes
+	maxMessageID = 128 // bytes, as an answer writes it
 	maxTypes     = 32
 	maxScopes    = 32
 )
@@ -72,27 +72,28 @@ type request struct {
 
 // requestEnvelope is what is read of a request. The elements are known by their
 // namespaces, and the rest is skipped. Each list of attributes is there for the
-// prefixes that it declares.
+// prefixes that it declares. What there may be one of is a list too, for the decoder
+// would make one of two: the text of the last, with the attributes of both.
 type requestEnvelope struct {
 	XMLName xml.Name   `xml:"http://www.w3.org/2003/05/soap-envelope Envelope"`
 	Attrs   []xml.Attr `xml:",any,attr"`
 	Header  struct {
-		MessageID string `xml:"http://schemas.xmlsoap.org/ws/2004/08/addressing MessageID"`
+		MessageIDs []string `xml:"http://schemas.xmlsoap.org/ws/2004/08/addressing MessageID"`
 	} `xml:"http://www.w3.org/2003/05/soap-envelope Header"`
-	Body struct {
-		Attrs []xml.Attr `xml:",any,attr"`
-		Probe *struct {
+	Bodies []struct {
+		Attrs  []xml.Attr `xml:",any,attr"`
+		Probes []struct {
 			Attrs []xml.Attr `xml:",any,attr"`
-			Types struct {
+			Types []struct {
 				Attrs []xml.Attr `xml:",any,attr"`
 				Names string     `xml:",chardata"`
 			} `xml:"http://schemas.xmlsoap.org/ws/2005/04/discovery Types"`
-			Scopes struct {
+			Scopes []struct {
 				MatchBy string `xml:"MatchBy,attr"`
 				URIs    string `xml:",chardata"`
 			} `xml:"http://schemas.xmlsoap.org/ws/2005/04/discovery Scopes"`
 		} `xml:"http://schemas.xmlsoap.org/ws/2005/04/discovery Probe"`
-		Resolve *struct {
+		Resolves []struct {
 			Address string `xml:"http://schemas.xmlsoap.org/ws/2004/08/addressing EndpointReference>Address"`
 		} `xml:"http://schemas.xmlsoap.org/ws/2005/04/discovery Resolve"`
 	} `xml:"http://www.w3.org/2003/05/soap-envelope Body"`
@@ -118,27 +119,43 @@ func parse(datagram []byte) (request, bool) {
 	if _, err := tokenOf(d); !errors.Is(err, io.EOF) {
 		return request{}, false // there is something after the envelope
 	}
+	if len(e.Header.MessageIDs) != 1 || len(e.Bodies) != 1 {
+		return request{}, false
+	}
 
-	id := strings.TrimSpace(e.Header.MessageID)
-	if id == "" || len(id) > maxMessageID {
+	id := strings.TrimSpace(e.Header.MessageIDs[0])
+	var written bytes.Buffer // an answer repeats it, and writes & as &amp;
+	if err := xml.EscapeText(&written, []byte(id)); err != nil || id == "" || written.Len() > maxMessageID {
 		return request{}, false
 	}
 	// A copy: the identifier is kept, and would keep with it all the white space that
 	// came around it.
 	q := request{messageID: strings.Clone(id)}
 
-	switch p, r := e.Body.Probe, e.Body.Resolve; {
-	case p != nil && r == nil:
-		types, scopes := strings.Fields(p.Types.Names), strings.Fields(p.Scopes.URIs)
-		if len(types) > maxTypes || len(scopes) > maxScopes {
+	body := e.Bodies[0]
+	switch {
+	case len(body.Probes) == 1 && len(body.Resolves) == 0:
+		q.kind = probe
+		p := body.Probes[0]
+		if len(p.Types) > 1 || len(p.Scopes) > 1 {
 			return request{}, false
 		}
-		q.kind = probe
-		q.types = qualified(types, p.Types.Attrs, p.Attrs, e.Body.Attrs, e.Attrs)
-		q.scopes, q.matchBy = scopes, p.Scopes.MatchBy
-	case r != nil && p == nil:
+		for _, t := range p.Types {
+			names := strings.Fields(t.Names)
+			if len(names) > maxTypes {
+				return request{}, false
+			}
+			q.types = qualified(names, t.Attrs, p.Attrs, body.Attrs, e.Attrs)
+		}
+		for _, s := range p.Scopes {
+			q.scopes, q.matchBy = strings.Fields(s.URIs), s.MatchBy
+			if len(q.scopes) > maxScopes {
+				return request{}, false
+			}
+		}
+	case len(body.Resolves) == 1 && len(body.Probes) == 0:
 		q.kind = resolve
-		q.endpoint = strings.TrimSpace(r.Address)
+		q.endpoint = strings.TrimSpace(body.Resolves[0].Address)
 	default:
 		return request{}, false
 	}

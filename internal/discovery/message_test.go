@@ -129,6 +129,15 @@ func TestParse(t *testing.T) {
 			request{kind: probe, messageID: "x", types: []xml.Name{{Local: "Device"}}}},
 		{"no prefix nor default namespace", datagram("x", types("Device")),
 			request{kind: probe, messageID: "x", types: []xml.Name{{Local: "Device"}}}},
+		// What has the name of a part and another namespace is no part of the request.
+		{"the Types of another", datagram("x", `<d:Probe><wsa:Types>tds:Device</wsa:Types></d:Probe>`),
+			request{kind: probe, messageID: "x"}},
+		{"the Scopes of another", datagram("x", `<d:Probe><wsa:Scopes MatchBy="a">a:b</wsa:Scopes></d:Probe>`),
+			request{kind: probe, messageID: "x"}},
+		{"the EndpointReference of another", datagram("x", `<d:Resolve><d:EndpointReference><wsa:Address>`+someone+
+			`</wsa:Address></d:EndpointReference></d:Resolve>`), request{kind: resolve, messageID: "x"}},
+		{"the Address of another", datagram("x", `<d:Resolve><wsa:EndpointReference><d:Address>`+someone+
+			`</d:Address></wsa:EndpointReference></d:Resolve>`), request{kind: resolve, messageID: "x"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, ok := parse([]byte(tc.in))
@@ -174,7 +183,23 @@ func TestParse_Dropped(t *testing.T) {
 		{"another root", strings.ReplaceAll(good, "s:Envelope", "s:Letter")},
 		{"no MessageID", replaced("wsa:MessageID>x</wsa:MessageID", "wsa:Action>x</wsa:Action")},
 		{"an empty MessageID", datagram(" ", `<d:Probe/>`)},
-		{"a MessageID too long", datagram(strings.Repeat("x", 257), `<d:Probe/>`)},
+		{"a MessageID too long", datagram(strings.Repeat("x", 129), `<d:Probe/>`)},
+		{"a MessageID too long once escaped", datagram(strings.Repeat("&amp;", 25)+"xxxx", `<d:Probe/>`)},
+		{"a MessageID that only the answer escapes", datagram(strings.Repeat(`"`, 26), `<d:Probe/>`)},
+		{"the MessageID in a Header of another", strings.ReplaceAll(good, "s:Header", "d:Header")},
+		{"the Probe in a Body of another", strings.ReplaceAll(good, "s:Body", "d:Body")},
+		{"the Resolve of another", strings.ReplaceAll(datagram("x", resolveOf("urn:x")), "d:Resolve", "wsa:Resolve")},
+		// The decoder would make one of what is there twice.
+		{"two MessageIDs", datagram("x</wsa:MessageID><wsa:MessageID>x", `<d:Probe/>`)},
+		{"two MessageIDs, in as many Headers",
+			datagram("x</wsa:MessageID></s:Header><s:Header><wsa:MessageID>x", `<d:Probe/>`)},
+		{"two Bodies", datagram("x", `<d:Probe/></s:Body><s:Body><d:Probe/>`)},
+		{"two Bodies, one of them empty", datagram("x", `<d:Probe/></s:Body><s:Body>`)},
+		{"two Probes", datagram("x", `<d:Probe/><d:Probe/>`)},
+		{"two Resolves", datagram("x", resolveOf("urn:x")+resolveOf("urn:x"))},
+		{"two Types", datagram("x", `<d:Probe><d:Types xmlns:q="`+nsNetwork+
+			`"/><d:Types>q:NetworkVideoTransmitter</d:Types></d:Probe>`)},
+		{"two Scopes", datagram("x", `<d:Probe><d:Scopes/><d:Scopes/></d:Probe>`)},
 		{"an empty body", datagram("x", "")},
 		{"a body of another", datagram("x", `<d:Probed/>`)},
 		{"a prefix not declared", datagram("x", `<e:Probe/>`)},
@@ -204,14 +229,23 @@ func TestParse_Dropped(t *testing.T) {
 	}
 }
 
+// longestIDs are the longest identifiers of a request, as they come: each takes 128
+// bytes in an answer, which writes a quote as &#34;.
+var longestIDs = []string{
+	strings.Repeat("x", 128),
+	strings.Repeat("&amp;", 25) + "xxx",
+	strings.Repeat(`"`, 25) + "xxx",
+}
+
 // The limits themselves are accepted.
 func TestParse_Limits(t *testing.T) {
-	id := strings.Repeat("x", 256)
 	types, scopes := strings.Repeat("tds:Device ", 32), strings.Repeat("a:b ", 32)
-	got, ok := parse([]byte(datagram(id, fmt.Sprintf(
-		`<d:Probe><d:Types>%s</d:Types><d:Scopes>%s</d:Scopes></d:Probe>`, types, scopes))))
-	if !ok || got.messageID != id || len(got.types) != 32 || len(got.scopes) != 32 {
-		t.Fatalf("parse() = %+v, %t", got, ok)
+	for _, id := range longestIDs {
+		got, ok := parse([]byte(datagram(id, fmt.Sprintf(
+			`<d:Probe><d:Types>%s</d:Types><d:Scopes>%s</d:Scopes></d:Probe>`, types, scopes))))
+		if !ok || got.messageID != strings.ReplaceAll(id, "&amp;", "&") || len(got.types) != 32 || len(got.scopes) != 32 {
+			t.Errorf("parse() = %+v, %t, for the identifier %s", got, ok, id)
+		}
 	}
 }
 
@@ -330,6 +364,21 @@ func TestCompose_Size(t *testing.T) {
 		if len(got) == 0 || len(got) >= maxAnswerSize {
 			t.Errorf("%s takes %d bytes, want fewer than %d", k, len(got), maxAnswerSize)
 		}
+		// A client chooses its identifier, and the answer repeats it.
+		for _, id := range longestIDs {
+			q, ok := parse([]byte(datagram(id, `<d:Probe/>`)))
+			if !ok {
+				t.Fatalf("the identifier %s is dropped", id)
+			}
+			got, err := compose(k, c, q.messageID, answerID, sequence{InstanceID: 1<<32 - 1, MessageNumber: 1<<32 - 1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Logf("%s: %d bytes, to %s", k, len(got), id)
+			if len(got) >= 1500 {
+				t.Errorf("%s takes %d bytes to answer %s, want fewer than 1500", k, len(got), id)
+			}
+		}
 	}
 }
 
@@ -342,6 +391,7 @@ func FuzzParse(f *testing.F) {
 		datagram("&lt;&#13;&amp;&#x10FFFF;", `<d:Probe><d:Types>tds:Device q:x</d:Types></d:Probe>`),
 		datagram("x", `<d:Probe><d:Scopes MatchBy="`+nsDiscovery+`/strcmp0">a:b a:%</d:Scopes></d:Probe>`),
 		datagram("x", `<d:Hello/>`), datagram("x", `<d:Probe/><d:Resolve/>`),
+		datagram("x", `<d:Probe/></s:Body><s:Body><d:Probe/>`), datagram(longestIDs[1], `<d:Probe/>`),
 		`<!DOCTYPE a>` + goWSDProbe, goWSDProbe + "<!-- -->",
 	} {
 		f.Add([]byte(seed))
@@ -353,11 +403,14 @@ func FuzzParse(f *testing.F) {
 		if !ok {
 			return
 		}
-		if bodies := inBody(data); !slices.Contains(bodies, xml.Name{Space: nsDiscovery, Local: string(q.kind)}) {
+		bodies := inBody(data)
+		requests := slices.DeleteFunc(slices.Clone(bodies), func(n xml.Name) bool {
+			return n != xml.Name{Space: nsDiscovery, Local: "Probe"} && n != xml.Name{Space: nsDiscovery, Local: "Resolve"}
+		})
+		if len(requests) != 1 || requests[0].Local != string(q.kind) {
 			t.Errorf("a %q is found in a body of %q", q.kind, bodies)
 		}
-		if q.kind != probe && q.kind != resolve || q.messageID == "" || len(q.messageID) > 256 ||
-			len(q.types) > 32 || len(q.scopes) > 32 {
+		if q.kind != probe && q.kind != resolve || q.messageID == "" || len(q.types) > 32 || len(q.scopes) > 32 {
 			t.Errorf("%+q is accepted", q)
 		}
 		q.matching([]Target{c})
@@ -369,6 +422,10 @@ func FuzzParse(f *testing.F) {
 			if m := read(t, []packet{{data: string(answer)}})[0]; m.kind != k || m.relatesTo != q.messageID ||
 				m.camera != cameraID.URN() {
 				t.Errorf("the answer to %q is %+v", q.messageID, m)
+			}
+			_, id, _ := strings.Cut(string(answer), "<wsa:RelatesTo>")
+			if id, _, _ = strings.Cut(id, "</wsa:RelatesTo>"); id == "" || len(id) > 128 {
+				t.Errorf("the answer repeats the identifier as %d bytes: %s", len(id), id)
 			}
 		}
 	})
