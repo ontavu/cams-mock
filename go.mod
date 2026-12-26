@@ -4,12 +4,14 @@ go 1.26.7
 
 require (
 	github.com/ontavu/cams-go-utils v0.6.1
+	github.com/ontavu/go-swarm v0.1.0
 	github.com/ontavu/go-wsd/v2 v2.0.0
 	github.com/ontavu/onvif/v2 v2.0.2
 )
 
 require (
 	github.com/beevik/etree v1.8.0 // indirect
+	github.com/gofrs/uuid v4.4.0+incompatible // indirect
 	github.com/golang/protobuf v1.5.3 // indirect
 	github.com/grpc-ecosystem/go-grpc-middleware v1.4.0 // indirect
 	github.com/mattn/go-colorable v0.1.14 // indirect

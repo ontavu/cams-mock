@@ -16,6 +16,8 @@ github.com/envoyproxy/protoc-gen-validate v0.1.0/go.mod h1:iSmxcyjqTsJpI2R4NaDN7
 github.com/go-kit/log v0.1.0/go.mod h1:zbhenjAZHb184qTLMA9ZjW7ThYL0H2mk7Q6pNt4vbaY=
 github.com/go-logfmt/logfmt v0.5.0/go.mod h1:wCYkCAKZfumFQihp8CzCvQ3paCTfi41vtzG1KdI/P7A=
 github.com/go-stack/stack v1.8.0/go.mod h1:v0f6uXyyMGvRgIKkXu+yp6POWl0qKG85gN/melR3HDY=
+github.com/gofrs/uuid v4.4.0+incompatible h1:3qXRTX8/NbyulANqlc0lchS1gqAVxRgsuW1YrTJupqA=
+github.com/gofrs/uuid v4.4.0+incompatible/go.mod h1:b2aQJv3Z4Fp6yNu3cdSllBxTCLRxnplIgP/c0N/04lM=
 github.com/gogo/protobuf v1.3.2/go.mod h1:P1XiOD3dCwIKUDQYPy72D8LYyHL2YPYrpS2s69NZV8Q=
 github.com/golang/glog v0.0.0-20160126235308-23def4e6c14b/go.mod h1:SBH7ygxi8pfUlaOkMMuAQtPIUF8ecWP5IEl/CR7VP2Q=
 github.com/golang/mock v1.1.1/go.mod h1:oTYuIxOrZwtPieC+H1uAHpcLFnEyAGVDL/k47Jfbm0A=
@@ -43,6 +45,8 @@ github.com/mattn/go-isatty v0.0.20 h1:xfD0iDuEKnDkl03q4limB+vH+GxLEtL/jb4xVJSWWE
 github.com/mattn/go-isatty v0.0.20/go.mod h1:W+V8PltTTMOvKvAeJH7IuucS94S2C6jfK/D7dTCTo3Y=
 github.com/ontavu/cams-go-utils v0.6.1 h1:J82UMLowYq8oCY4a36BWgE5klKJiZRnzq/rpk1ANOUI=
 github.com/ontavu/cams-go-utils v0.6.1/go.mod h1:AdKr+l7T0BkL+cSEE6S9IJkpqKyfaMJjTJbZ9Xomo/I=
+github.com/ontavu/go-swarm v0.1.0 h1:HD9vWd66Z6Y3I6E9VwvKrw6ppPwMIUhinaBNmKHUARs=
+github.com/ontavu/go-swarm v0.1.0/go.mod h1:vSC2UgMO3dQXOwwB+f+EwRP+SWC7Isr87fP8nIi67o0=
 github.com/ontavu/go-wsd/v2 v2.0.0 h1:1eor1OC1RzfpewiXAbWs0NesYuGlusim34GN7xaJGkQ=
 github.com/ontavu/go-wsd/v2 v2.0.0/go.mod h1:IS+oMUsbTUVgV84bnnqm6UjpxO9hagcCH2K5ocqZ0/A=
 github.com/ontavu/onvif/v2 v2.0.2 h1:8xuoMaApPTfsKXGbJ6Kf0pwG7w9YGKthu5xbOlvWMIE=
