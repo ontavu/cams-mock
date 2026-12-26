@@ -259,7 +259,9 @@ type Expression struct {
 	Prefixes      map[string]string
 }
 
-func (f FilterSpec) check() error {
+// Check refuses a filter that is too large to be kept, or read. SetMetadata calls it,
+// and so does whoever takes a filter from a client by another way.
+func (f FilterSpec) Check() error {
 	all := slices.Concat(f.Topics, f.Contents)
 	if len(all) > maxExpressions {
 		return fmt.Errorf("%w: a filter of %d expressions: want at most %d", ErrBadSetting, len(all), maxExpressions)
@@ -317,7 +319,7 @@ func (c *Camera) SetMetadata(m Metadata) error {
 		if err := checkNamed(m.Name, m.SessionTimeout); err != nil {
 			return nil, err
 		}
-		if err := m.Filter.check(); err != nil {
+		if err := m.Filter.Check(); err != nil {
 			return nil, err
 		}
 		*have = m.clone()
