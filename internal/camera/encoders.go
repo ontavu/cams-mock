@@ -20,6 +20,7 @@ import (
 	"maps"
 	"math"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -63,6 +64,7 @@ const (
 // VideoMode is one way the pictures of the clip are encoded.
 type VideoMode struct {
 	Codec         Codec
+	Profile       string // of H.264: Baseline, Main, Extended or High, the words of ONVIF; "" for another codec
 	Width, Height int
 	FPS           float64
 	GOP           int // pictures from one key frame to the next
@@ -78,6 +80,10 @@ func (m VideoMode) check() error {
 	switch {
 	case m.Codec != H264 && m.Codec != H265 && m.Codec != JPEG:
 		return fmt.Errorf("%w: video codec %s: want H264, H265 or JPEG", ErrBadSetting, quote(string(m.Codec)))
+	case m.Codec == H264 && !slices.Contains([]string{"Baseline", "Main", "Extended", "High"}, m.Profile):
+		return fmt.Errorf("%w: mode %v: profile %s: want Baseline, Main, Extended or High", ErrBadSetting, m, quote(m.Profile))
+	case m.Codec != H264 && m.Profile != "":
+		return fmt.Errorf("%w: mode %v: profile %s: only H264 has one", ErrBadSetting, m, quote(m.Profile))
 	case m.Width < 1 || m.Height < 1:
 		return fmt.Errorf("%w: mode %v: want a size over 0", ErrBadSetting, m)
 	case !(m.FPS > 0) || math.IsInf(m.FPS, 1): // NaN compares with nothing
@@ -90,7 +96,7 @@ func (m VideoMode) check() error {
 
 func noMode(m VideoMode) error {
 	return fmt.Errorf("%w: the clip has no %s at %v pictures a second with a key frame every %d",
-		ErrBadSetting, quote(m.String()), m.FPS, m.GOP)
+		ErrBadSetting, quote(strings.TrimSpace(m.String()+" "+m.Profile)), m.FPS, m.GOP)
 }
 
 // AudioMode is how the sound is encoded. Without a Codec there is no sound, and

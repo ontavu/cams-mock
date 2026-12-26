@@ -52,7 +52,11 @@ func played(t testing.TB, c *camera.Camera) []string {
 
 func TestInitialProfiles(t *testing.T) {
 	mode := func(codec camera.Codec, width, height int) camera.VideoMode {
-		return camera.VideoMode{Codec: codec, Width: width, Height: height, FPS: 25, GOP: 25}
+		m := camera.VideoMode{Codec: codec, Width: width, Height: height, FPS: 25, GOP: 25}
+		if codec == camera.H264 {
+			m.Profile = "Main"
+		}
+		return m
 	}
 	modes := func(all ...camera.VideoMode) []camera.VideoMode { return all }
 	for _, tc := range []struct {

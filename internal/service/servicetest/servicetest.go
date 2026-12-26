@@ -79,8 +79,8 @@ func Camera(t testing.TB, change ...func(*camera.Spec)) *camera.Camera {
 		Name: "lab-1", Host: "127.0.0.1", HTTPPort: 8081, RTSPPort: 8554,
 		UUID: "f81ada53-def8-5b53-9543-7d39c333e5eb",
 		Modes: []camera.VideoMode{
-			{Codec: camera.H264, Width: 1280, Height: 720, FPS: 25, GOP: 25},
-			{Codec: camera.H264, Width: 640, Height: 360, FPS: 25, GOP: 25},
+			{Codec: camera.H264, Profile: "Main", Width: 1280, Height: 720, FPS: 25, GOP: 25},
+			{Codec: camera.H264, Profile: "Main", Width: 640, Height: 360, FPS: 25, GOP: 25},
 			{Codec: camera.JPEG, Width: 640, Height: 360, FPS: 10, GOP: 1},
 		},
 		Users: []camera.User{

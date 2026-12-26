@@ -37,8 +37,21 @@ func TestMaxFrameRate(t *testing.T) {
 	}
 }
 
+func TestProfilesOfH264(t *testing.T) {
+	var modes []camera.VideoMode
+	for _, profile := range []string{"Baseline", "Main", "Extended", "High"} {
+		mode := small
+		mode.Profile = profile
+		modes = append(modes, mode)
+	}
+	c := newCamera(t, func(s *camera.Spec) { s.Modes = modes })
+	if got := c.VideoModes(); !slices.Equal(got, modes) {
+		t.Errorf("VideoModes() = %+v, want %+v", got, modes)
+	}
+}
+
 func TestVideoEncoders(t *testing.T) {
-	slow := camera.VideoMode{Codec: camera.H264, Width: 640, Height: 360, FPS: 0.001, GOP: 2}
+	slow := camera.VideoMode{Codec: camera.H264, Profile: "Main", Width: 640, Height: 360, FPS: 0.001, GOP: 2}
 	c := newCamera(t, func(s *camera.Spec) { s.Modes = []camera.VideoMode{large, slow, jpeg} })
 	encoder := func(token string, mode camera.VideoMode, rate int) camera.VideoEncoder {
 		return camera.VideoEncoder{Token: token, Name: token, Mode: mode, Quality: 3, FrameRate: rate,
@@ -106,6 +119,7 @@ func TestSetVideoEncoder_Refused(t *testing.T) {
 		{"the token of another kind", func(v *camera.VideoEncoder) { v.Token = "metadata" }, camera.ErrNoConfig, "metadata"},
 		{"a mode that is none", func(v *camera.VideoEncoder) { v.Mode = hevc }, camera.ErrBadSetting, "H265 640x360"},
 		{"a mode of another GOP", func(v *camera.VideoEncoder) { v.Mode.GOP = 50 }, camera.ErrBadSetting, "H264 1280x720"},
+		{"a mode of another profile", func(v *camera.VideoEncoder) { v.Mode.Profile = "High" }, camera.ErrBadSetting, "H264 1280x720 High"},
 		{"a mode of another rate", func(v *camera.VideoEncoder) { v.Mode.FPS = 15 }, camera.ErrBadSetting, "H264 1280x720"},
 		{"a name too long", func(v *camera.VideoEncoder) { v.Name = strings.Repeat("a", 65) }, camera.ErrBadSetting, "name"},
 		{"no quality", func(v *camera.VideoEncoder) { v.Quality = 0.9 }, camera.ErrBadSetting, "quality"},

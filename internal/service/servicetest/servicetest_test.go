@@ -58,8 +58,8 @@ func TestCamera(t *testing.T) {
 		t.Errorf("the clock is %+v", got)
 	}
 	if got, want := cam.VideoModes(), []camera.VideoMode{
-		{Codec: camera.H264, Width: 1280, Height: 720, FPS: 25, GOP: 25},
-		{Codec: camera.H264, Width: 640, Height: 360, FPS: 25, GOP: 25},
+		{Codec: camera.H264, Profile: "Main", Width: 1280, Height: 720, FPS: 25, GOP: 25},
+		{Codec: camera.H264, Profile: "Main", Width: 640, Height: 360, FPS: 25, GOP: 25},
 		{Codec: camera.JPEG, Width: 640, Height: 360, FPS: 10, GOP: 1},
 	}; !slices.Equal(got, want) {
 		t.Errorf("the modes are %v, want %v", got, want)

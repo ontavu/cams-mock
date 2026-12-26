@@ -47,7 +47,7 @@ func newCamera(t testing.TB, name string) *camera.Camera {
 	cam, err := camera.New(camera.Spec{
 		Name: name, Host: "192.0.2.7", UUID: uuid.UUID("0f0e0d0c-0b0a-4908-8706-3f12abcdef01"),
 		HTTPPort: 8081, RTSPPort: 8554,
-		Modes: []camera.VideoMode{{Codec: camera.H264, Width: 640, Height: 360, FPS: 25, GOP: 25}},
+		Modes: []camera.VideoMode{{Codec: camera.H264, Profile: "Main", Width: 640, Height: 360, FPS: 25, GOP: 25}},
 	})
 	if err != nil {
 		t.Fatal(err)

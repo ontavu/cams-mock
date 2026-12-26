@@ -41,8 +41,8 @@ const (
 )
 
 var (
-	large = camera.VideoMode{Codec: camera.H264, Width: 1280, Height: 720, FPS: 25, GOP: 25}
-	small = camera.VideoMode{Codec: camera.H264, Width: 640, Height: 360, FPS: 25, GOP: 25}
+	large = camera.VideoMode{Codec: camera.H264, Profile: "Main", Width: 1280, Height: 720, FPS: 25, GOP: 25}
+	small = camera.VideoMode{Codec: camera.H264, Profile: "Main", Width: 640, Height: 360, FPS: 25, GOP: 25}
 	hevc  = camera.VideoMode{Codec: camera.H265, Width: 640, Height: 360, FPS: 25, GOP: 25}
 	jpeg  = camera.VideoMode{Codec: camera.JPEG, Width: 640, Height: 360, FPS: 12.5, GOP: 1}
 
@@ -363,6 +363,11 @@ func TestNew_Refused(t *testing.T) {
 		bad("no mode", func(s *camera.Spec) { s.Modes = nil }, "mode"),
 		mode("no codec", func(m *camera.VideoMode) { m.Codec = "" }, "codec"),
 		mode("a codec of sound", func(m *camera.VideoMode) { m.Codec = camera.PCMU }, "codec", "PCMU"),
+		mode("no profile of H.264", func(m *camera.VideoMode) { m.Profile = "" }, "profile", "Baseline, Main, Extended or High"),
+		mode("a profile in other letters", func(m *camera.VideoMode) { m.Profile = "main" }, "profile", `"main"`),
+		mode("a profile that ONVIF has not", func(m *camera.VideoMode) { m.Profile = "High 10" }, "profile", `"High 10"`),
+		mode("a profile of H.264 for H.265", func(m *camera.VideoMode) { m.Codec = camera.H265 }, "profile", "H265"),
+		bad("a mode with a profile of H.264 for JPEG", func(s *camera.Spec) { s.Modes[2].Profile = "Main" }, "profile", "JPEG"),
 		mode("no width", func(m *camera.VideoMode) { m.Width = 0 }, "size"),
 		mode("a negative height", func(m *camera.VideoMode) { m.Height = -1 }, "size"),
 		mode("no rate", func(m *camera.VideoMode) { m.FPS = 0 }, "rate"),
@@ -380,7 +385,9 @@ func TestNew_Refused(t *testing.T) {
 		profiles("a mode the clip does not have", camera.ErrBadSetting,
 			[]camera.ProfileSpec{{"main", hevc}}, "main", "H265 640x360"),
 		profiles("a mode at another rate", camera.ErrBadSetting, []camera.ProfileSpec{{"main",
-			camera.VideoMode{Codec: camera.H264, Width: 1280, Height: 720, FPS: 30, GOP: 25}}}, "main"),
+			camera.VideoMode{Codec: camera.H264, Profile: "Main", Width: 1280, Height: 720, FPS: 30, GOP: 25}}}, "main"),
+		profiles("a mode of another profile of H.264", camera.ErrBadSetting, []camera.ProfileSpec{{"main",
+			camera.VideoMode{Codec: camera.H264, Profile: "High", Width: 1280, Height: 720, FPS: 25, GOP: 25}}}, "main", "High"),
 		profiles("a profile given twice", camera.ErrProfileExists,
 			[]camera.ProfileSpec{{"main", large}, {"main", small}}, "main"),
 		profiles("the name of the JPEG profile taken", camera.ErrProfileExists,
