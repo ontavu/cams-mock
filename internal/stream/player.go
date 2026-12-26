@@ -44,7 +44,9 @@ const (
 
 // clock gives the time of the server, as a duration since 1970. The monotonic
 // clock carries it from the start on, so that setting the clock of the host
-// neither stops the streams nor sends their timestamps back.
+// neither stops the streams nor sends their timestamps back. While the host sleeps
+// that one stops, on Linux: the time of the server is then behind, and no burst
+// follows.
 type clock struct{ start time.Time }
 
 func (c clock) at(t time.Time) time.Duration {

@@ -19,6 +19,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -550,6 +551,28 @@ func ticks(d time.Duration) uint32 {
 	return uint32(int64(d/time.Second)*90000 + int64(d%time.Second)*90000/int64(time.Second))
 }
 
+// watchBefore has a viewer see the end of a loop, a second after the server starts,
+// or later when the machine is too slow for that. It gives the first packet, and
+// when the loop ends.
+func watchBefore(t *testing.T, source stream.Source, profile string, transport func(*gortsplib.Client)) (
+	v *viewer, first *rtp.Packet, loop time.Duration) {
+	t.Helper()
+	for wait := time.Second; wait <= 8*time.Second; wait *= 2 {
+		loop = sinceEpoch(time.Now()) + wait
+		s := serve(t, setting{Options: stream.Options{
+			Offset: func(string) time.Duration { return -loop },
+		}}, source)
+		v = watch(t, s.url(source, profile), transport)
+		first = v.next(0)
+		if int32(ticks(loop)-first.Timestamp) >= 0 {
+			return v, first, loop
+		}
+		v.Close()
+	}
+	t.Fatal("the first packet comes after the end of the loop, however late that is")
+	return nil, nil, 0
+}
+
 func TestPlayAcrossTheLoop(t *testing.T) {
 	clip := builtin(t, "test")
 	for _, test := range []struct {
@@ -559,16 +582,7 @@ func TestPlayAcrossTheLoop(t *testing.T) {
 		for name, transport := range map[string]func(*gortsplib.Client){"UDP": byUDP, "TCP": byTCP} {
 			t.Run(test.profile+" by "+name, func(t *testing.T) {
 				t.Parallel()
-				source := newSource(t, clip, "")
-				loop := sinceEpoch(time.Now()) + time.Second // when it ends
-				s := serve(t, setting{Options: stream.Options{
-					Offset: func(string) time.Duration { return -loop },
-				}}, source)
-				v := watch(t, s.url(source, test.profile), transport)
-				first := v.next(0)
-				if before := int32(ticks(loop) - first.Timestamp); before < 0 {
-					t.Skipf("the machine is too slow: the first packet comes %d ticks after the end of the loop", -before)
-				}
+				v, first, loop := watchBefore(t, newSource(t, clip, ""), test.profile, transport)
 				start := clip.Video[slices.Index(profiles, test.profile)].Payload(0)
 				looped := false
 				for last := first; int32(last.Timestamp-ticks(loop)) < 90000/2; {
@@ -635,7 +649,12 @@ func TestSound(t *testing.T) {
 		payloadType uint8
 		clock       int
 		step        uint32
-	}{{media.PCMU, 0, 8000, 160}, {media.PCMA, 8, 8000, 160}, {media.AAC, 97, 16000, 1024}} {
+		sdp         string
+	}{
+		{media.PCMU, 0, 8000, 160, "a=rtpmap:0 PCMU/8000\r\n"},
+		{media.PCMA, 8, 8000, 160, "a=rtpmap:8 PCMA/8000\r\n"},
+		{media.AAC, 97, 16000, 1024, "a=rtpmap:97 mpeg4-generic/16000/1\r\n"},
+	} {
 		t.Run(string(test.codec), func(t *testing.T) {
 			t.Parallel()
 			source := newSource(t, builtin(t, "bars"), test.codec)
@@ -651,6 +670,11 @@ func TestSound(t *testing.T) {
 			f := v.desc.Medias[1].Formats[0]
 			if f.PayloadType() != test.payloadType || f.ClockRate() != test.clock {
 				t.Errorf("%s of type %d, want %d at %d Hz", f.RTPMap(), f.PayloadType(), test.payloadType, test.clock)
+			}
+			// The client above knows the types of RFC 3551 without the words of the SDP.
+			sdp := dial(t, s).do(base.StatusOK, base.Describe, s.url(source, sd), nil).Body
+			if !strings.Contains(string(sdp), test.sdp) {
+				t.Errorf("the SDP has no %q:\n%s", test.sdp, sdp)
 			}
 			for last, n := v.next(1), 0; n < 5; n++ {
 				p := v.next(1)
@@ -698,15 +722,7 @@ func TestSoundOfTheClip(t *testing.T) {
 	clip.Audio = retimed(library(t).Tone(media.PCMU), 5, 20*ms)
 	source := newSource(t, &clip, media.PCMU)
 	source.Tone = clip.Audio
-	loop := sinceEpoch(time.Now()) + time.Second // when it begins
-	s := serve(t, setting{Options: stream.Options{
-		NoAuth: true,
-		Offset: func(string) time.Duration { return -loop },
-	}}, source)
-	v := watch(t, s.url(source, sd), byTCP)
-	if first := v.next(0); int32(first.Timestamp-ticks(loop)) > 0 {
-		t.Skip("the machine is too slow: the loop has begun")
-	}
+	v, _, loop := watchBefore(t, source, sd, byTCP)
 	for int32(v.next(0).Timestamp-ticks(loop)) < 90000/2 {
 	}
 	if n := len(v.packets[1]); n != 5 {
@@ -731,7 +747,7 @@ func TestThroughHTTP(t *testing.T) {
 
 func TestLogin(t *testing.T) {
 	t.Parallel()
-	source := newSource(t, builtin(t, "test"), "")
+	source := newSource(t, builtin(t, "test"), media.PCMU)
 	guest := camera.User{Name: "guest", Password: "gu3st-pa55", Level: camera.LevelUser}
 	if err := source.Camera.CreateUsers([]camera.User{guest}); err != nil {
 		t.Fatal(err)
@@ -761,6 +777,12 @@ func TestLogin(t *testing.T) {
 		r.authenticate(address, user.Name, user.Password)
 		r.do(base.StatusOK, base.Describe, address, nil)
 		r.setup(base.StatusOK, address, 0)
+		// Each SETUP needs the credential.
+		login := r.login
+		r.login = nil
+		r.setup(base.StatusUnauthorized, address, 1)
+		r.login = login
+		r.setup(base.StatusOK, address, 1)
 		r.do(base.StatusOK, base.Play, address, nil)
 		r.frame(0)
 	}
@@ -867,6 +889,7 @@ func TestSessionsOfACamera(t *testing.T) {
 	late := dial(t, s)
 	late.setup(base.StatusNotEnoughBandwidth, address, 0)
 	late.setup(base.StatusNotEnoughBandwidth, s.url(source, hd), 0)
+	late.setup(base.StatusNotFound, s.url(source, "nothing"), 0)
 	late.do(base.StatusOK, base.Describe, address, nil)
 	sessions[3].setup(base.StatusOK, address, 1) // the limits are for new sessions
 
@@ -928,18 +951,19 @@ func TestSessionsOfTheProcess(t *testing.T) {
 		sources = append(sources, newSource(t, builtin(t, "bars"), ""))
 	}
 	s := serve(t, open, sources...)
-	var first *raw
-	for i := range stream.MaxSessions {
-		r := dial(t, s)
+	// All are there before one of them asks for anything.
+	var all []*raw
+	for range stream.MaxSessions {
+		all = append(all, dial(t, s))
+	}
+	eventually(t, "every connection counted", func() bool { return s.Newcomers() == stream.MaxSessions })
+	for i, r := range all {
 		r.setup(base.StatusOK, s.url(sources[i/stream.MaxSessionsPerCamera], mjpeg), 0)
-		if first == nil {
-			first = r
-		}
 	}
 	idle := sources[len(sources)-1]
 	late := dial(t, s)
 	late.setup(base.StatusNotEnoughBandwidth, s.url(idle, mjpeg), 0)
-	closeIt(t, first.Conn)
+	closeIt(t, all[0].Conn)
 	eventually(t, "a place for another", func() bool {
 		res, err := late.try(base.Setup, s.url(idle, mjpeg)+"/trackID=0", interleaved(0))
 		if err != nil {
@@ -978,38 +1002,312 @@ func TestCutViewerByUDP(t *testing.T) {
 	})
 }
 
+// refusals gives the lines of the log on connections refused, and their number.
+func refusals() (lines int, refused uint64) {
+	for _, line := range stream.Log.Of("") {
+		if strings.Contains(line.Message, "connections refused") {
+			lines++
+			refused += line.Count
+		}
+	}
+	return lines, refused
+}
+
+// Not parallel, nor those below: they read lines of the log that are of no camera.
 func TestConnections(t *testing.T) {
-	t.Parallel()
 	source := newSource(t, builtin(t, "bars"), "")
 	s := serve(t, open, source)
-	refusals := func() (n int) {
-		for _, line := range stream.Log.Of("") {
-			if strings.Contains(line.Message, "connection") {
-				n++
-			}
-		}
-		return n
-	}
-	before := refusals()
+	address := s.url(source, sd)
+	before, already := refusals()
 	var all []*raw
 	for range stream.MaxConnections {
-		all = append(all, dial(t, s))
+		r := dial(t, s)
+		r.do(base.StatusOK, base.Describe, address, nil)
+		all = append(all, r)
 	}
-	eventually(t, "every connection counted", func() bool { return s.Connections() == stream.MaxConnections })
+	if n := s.Connections(); n != stream.MaxConnections {
+		t.Errorf("%d connections counted, want %d", n, stream.MaxConnections)
+	}
+	if n := s.Newcomers(); n != 0 {
+		t.Errorf("%d connections of those who were let in count as newcomers", n)
+	}
 	for range 10 {
 		dial(t, s).closed()
 	}
-	// The client sees the end of a connection before the server is told of it.
-	eventually(t, "the refused connections given back", func() bool {
-		return s.Connections() == stream.MaxConnections && refusals() > before
-	})
-	if n := refusals() - before; n != 1 {
-		t.Errorf("%d lines in the log for 10 connections refused, want 1", n)
+	if lines, _ := refusals(); lines-before != 1 {
+		t.Errorf("%d lines in the log for 10 connections refused, want 1", lines-before)
 	}
-	all[0].do(base.StatusOK, base.Describe, s.url(source, sd), nil)
+	for _, r := range all {
+		r.do(base.StatusOK, base.Describe, address, nil)
+	}
+	s.NextLine()
 	closeIt(t, all[0].Conn)
 	eventually(t, "a place for another", func() bool { return s.Connections() < stream.MaxConnections })
-	dial(t, s).do(base.StatusOK, base.Describe, s.url(source, sd), nil)
+	dial(t, s).do(base.StatusOK, base.Describe, address, nil)
+	eventually(t, "the others in the log", func() bool { _, refused := refusals(); return refused-already == 10 })
+}
+
+// Who has no password holds no place that a viewer needs. Of those who have not
+// logged in, the one that has waited longest makes room.
+func TestNewcomers(t *testing.T) {
+	source := newSource(t, builtin(t, "bars"), "")
+	s := serve(t, setting{}, source)
+	address := s.url(source, sd)
+	before, _ := refusals()
+	known := dial(t, s)
+	known.authenticate(address, admin.Name, password)
+	known.do(base.StatusOK, base.Describe, address, nil)
+
+	var waiting []*raw
+	for i := range stream.MaxNewcomers {
+		r := dial(t, s)
+		switch i % 3 { // the first says nothing
+		case 1:
+			r.do(base.StatusOK, base.Options, address, nil)
+		case 2:
+			r.do(base.StatusUnauthorized, base.Describe, address, nil)
+		}
+		waiting = append(waiting, r)
+		eventually(t, "a newcomer counted", func() bool { return s.Newcomers() == i+1 })
+	}
+	late := watch(t, s.url(source, sd), byTCP)
+	late.next(0)
+	waiting[0].closed()
+	eventually(t, "its place given back", func() bool { return s.Connections() == stream.MaxNewcomers+1 })
+	for _, r := range waiting[1:] {
+		r.do(base.StatusOK, base.Options, address, nil)
+	}
+
+	for range 2 * stream.MaxNewcomers {
+		dial(t, s)
+	}
+	for _, r := range waiting[1:] {
+		r.closed()
+	}
+	known.do(base.StatusOK, base.Describe, address, nil)
+	for range len(late.packets[0]) + 1 {
+		late.next(0)
+	}
+	if n := s.Newcomers(); n > stream.MaxNewcomers {
+		t.Errorf("%d newcomers, want %d at most", n, stream.MaxNewcomers)
+	}
+	if lines, _ := refusals(); lines-before != 1 {
+		t.Errorf("%d lines in the log for those that made room, want 1 in ten seconds", lines-before)
+	}
+}
+
+// roomIn has MaxNewcomers more connections come, which close all the newcomers
+// before them. Nothing of these is left, sooner than the library ends them by itself.
+func roomIn(t *testing.T, s *server, goroutines int) {
+	t.Helper()
+	const soon = 3 * time.Second
+	start := time.Now()
+	var others []*raw
+	for range stream.MaxNewcomers {
+		r := dial(t, s)
+		r.do(base.StatusOK, base.Options, "rtsp://"+s.host, nil)
+		others = append(others, r)
+	}
+	for _, r := range others {
+		closeIt(t, r.Conn)
+	}
+	eventually(t, "nothing left", func() bool {
+		return s.Connections() == 0 && s.Newcomers() == 0 && runtime.NumGoroutine() <= goroutines
+	})
+	if d := time.Since(start); d > soon {
+		t.Errorf("they make room after %v", d)
+	}
+}
+
+// The oldest newcomer may be one half of a tunnel. The library has it wait five
+// seconds for the other, and does not read it meanwhile.
+func TestNewcomerThatIsHalfATunnel(t *testing.T) {
+	source := newSource(t, builtin(t, "bars"), "")
+	s := serve(t, setting{}, source)
+	idle := runtime.NumGoroutine()
+	for name, half := range map[string]string{"GET": tunnelGet, "POST": tunnelPost} {
+		r := dial(t, s)
+		send(t, r.Conn, half)
+		if _, err := io.ReadFull(r.Conn, make([]byte, len("HTTP/1.1 200"))); err != nil {
+			t.Fatal(name, err)
+		}
+		roomIn(t, s, idle)
+		r.closed()
+	}
+	get, _ := openTunnel(t, s, func(text string) []string { return []string{text} },
+		base64.StdEncoding.EncodeToString([]byte("OPTIONS * RTSP/1.0\r\nCSeq: 1\r\n\r\n")))
+	if _, err := get.conn.ReadResponse(); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the two halves gone", func() bool { return s.Newcomers() == 1 })
+	roomIn(t, s, idle)
+	get.closed()
+}
+
+// busy is a listener that counts the writes to its connections.
+type busy struct {
+	net.Listener
+	begun, ended atomic.Int64
+}
+
+type busyConn struct {
+	*net.TCPConn
+	of *busy
+}
+
+func (b *busy) Accept() (net.Conn, error) {
+	c, err := b.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	tcp := c.(*net.TCPConn)
+	return busyConn{tcp, b}, tcp.SetWriteBuffer(4 << 10)
+}
+
+func (c busyConn) Write(b []byte) (int, error) {
+	c.of.begun.Add(1)
+	defer c.of.ended.Add(1)
+	return c.TCPConn.Write(b)
+}
+
+// A client who reads none of its answers has the library wait ten seconds to write
+// one.
+func TestNewcomersWhoReadNothing(t *testing.T) {
+	b := &busy{}
+	s := serve(t, setting{prepare: func(s *stream.Server) {
+		s.SetListen(func(network, address string) (net.Listener, error) {
+			var err error
+			b.Listener, err = net.Listen(network, address)
+			return b, err
+		})
+	}}, newSource(t, builtin(t, "bars"), ""))
+	idle := runtime.NumGoroutine()
+	// The buffer is set before the connection is made, for the system to hold little.
+	dialer := net.Dialer{Control: func(_, _ string, c syscall.RawConn) error {
+		var failed error
+		err := c.Control(func(fd uintptr) {
+			failed = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF, 4<<10)
+		})
+		return errors.Join(err, failed)
+	}}
+	for range stream.MaxNewcomers {
+		c, err := dialer.Dial("tcp4", s.host)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer closeIt(t, c)
+		send(t, c, strings.Repeat("OPTIONS * RTSP/1.0\r\nCSeq: 1\r\n\r\n", 2000))
+	}
+	eventually(t, "every answer waiting", func() bool {
+		ended := b.ended.Load()
+		time.Sleep(20 * ms)
+		return b.begun.Load()-ended == stream.MaxNewcomers && b.ended.Load() == ended
+	})
+	roomIn(t, s, idle)
+}
+
+// Some are closed while they log in, or while the two halves of their tunnel are
+// joined: for -race, and for what is left behind. One who has logged in plays on.
+// Not parallel: the others would be slowed.
+func TestNewcomersAllAtOnce(t *testing.T) {
+	source := newSource(t, builtin(t, "bars"), "")
+	s := serve(t, setting{}, source)
+	idle := runtime.NumGoroutine()
+	address := s.url(source, sd)
+	known := watch(t, address, byTCP)
+	ctx, cancel := context.WithCancel(t.Context())
+	var flood sync.WaitGroup
+	for range 4 {
+		flood.Go(func() {
+			var all []net.Conn
+			for ctx.Err() == nil {
+				c, err := net.Dial("tcp4", s.host)
+				if err != nil {
+					t.Error(err)
+					break
+				}
+				if err := c.(*net.TCPConn).SetLinger(0); err != nil { // to leave its port free
+					t.Error(err)
+				}
+				if all = append(all, c); len(all) > stream.MaxNewcomers {
+					closeIt(t, all[0])
+					all = all[1:]
+				}
+			}
+			for _, c := range all {
+				closeIt(t, c)
+			}
+		})
+	}
+	var in, out atomic.Int32
+	t.Run("viewers", func(t *testing.T) {
+		for name, transport := range map[string]func(*gortsplib.Client){"TCP": byTCP, "UDP": byUDP, "HTTP": byHTTP} {
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				for i := range 15 {
+					v, err := tryWatch(t, address, transport)
+					if err != nil {
+						out.Add(1)
+						continue
+					}
+					in.Add(1)
+					if i%5 == 0 {
+						v.next(0)
+					}
+					v.Close()
+				}
+			})
+		}
+	})
+	cancel()
+	flood.Wait()
+	t.Logf("%d viewers were let in, %d were not", in.Load(), out.Load())
+	for range len(known.packets[0]) + 1 {
+		known.next(0)
+	}
+	known.Close()
+	roomIn(t, s, idle) // for half a tunnel may be left
+	if _, sessions := s.Sessions(source.Camera.Name()); sessions != 0 {
+		t.Errorf("%d sessions left", sessions)
+	}
+}
+
+// heapBeforeLogin bounds the memory of all those who have no password. The library
+// makes a body of up to 128 KB for each, which is 16 MB for 128 of them. The rest
+// was measured at less than 1 MB.
+const heapBeforeLogin = 18 << 20
+
+func TestMemoryBeforeLogin(t *testing.T) {
+	source := newSource(t, builtin(t, "bars"), "")
+	s := serve(t, setting{}, source)
+	heap := func() int {
+		runtime.GC()
+		var m runtime.MemStats
+		runtime.ReadMemStats(&m)
+		return int(m.HeapAlloc)
+	}
+	before := heap()
+	for range stream.MaxConnections {
+		c, err := net.Dial("tcp4", s.host) // without the buffer of a raw
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer closeIt(t, c)
+		send(t, c, "DESCRIBE rtsp://lab/lab/sd RTSP/1.0\r\nCSeq: 1\r\nContent-Length: 131072\r\n\r\nx")
+	}
+	// Until it grows no more, once the bodies of the last ones are there.
+	held := 0
+	eventually(t, "the bodies in the heap", func() bool {
+		last := held
+		time.Sleep(20 * ms)
+		held = heap() - before
+		return held > stream.MaxNewcomers*(128<<10) && held-last < 128<<10
+	})
+	t.Logf("%d connections hold %d KB of heap", stream.MaxConnections, held>>10)
+	if held > heapBeforeLogin {
+		t.Errorf("%d connections without a login hold %d KB of heap, want %d at most",
+			stream.MaxConnections, held>>10, heapBeforeLogin>>10)
+	}
 }
 
 // Linux would let the buffer of a connection grow to 4 MB for a viewer who
@@ -1165,6 +1463,16 @@ func losses(source stream.Source) (lines int, lost uint64) {
 	return lines, lost
 }
 
+// sessionEnded waits until the log tells the end of the session of a client.
+func sessionEnded(t testing.TB, source stream.Source, client *raw) {
+	t.Helper()
+	eventually(t, "the end of the session in the log", func() bool {
+		return slices.ContainsFunc(stream.Log.Of(source.Camera.Name()), func(l stream.Line) bool {
+			return l.Address == client.LocalAddr().String() && strings.Contains(l.Message, "ended")
+		})
+	})
+}
+
 func smallBuffers(s *stream.Server) { s.SetWriteBuffer(4 << 10) }
 
 func TestSlowViewer(t *testing.T) {
@@ -1197,13 +1505,98 @@ func TestSlowViewer(t *testing.T) {
 		t.Errorf("%d lines in the log, want 1 in ten seconds", lines)
 	}
 	closeIt(t, slow.Conn)
-	eventually(t, "the end of the session in the log", func() bool {
-		return slices.ContainsFunc(stream.Log.Of(source.Camera.Name()), func(l stream.Line) bool {
-			return l.Address == slow.LocalAddr().String() && strings.Contains(l.Message, "ended")
-		})
-	})
+	sessionEnded(t, source, slow)
 	if lines, lost := losses(source); lines != 2 || lost < 100 {
 		t.Errorf("%d packets lost in %d lines of the log, want more in 2", lost, lines)
+	}
+}
+
+// The losses of a viewer are not told each time another one leaves.
+func TestLossesOfAnother(t *testing.T) {
+	t.Parallel()
+	source := newSource(t, fast(t), "")
+	with := open
+	with.prepare = smallBuffers
+	s := serve(t, with, source)
+	address := s.url(source, mjpeg)
+	stuck(t, s, address)
+	eventually(t, "the loss in the log", func() bool { lines, _ := losses(source); return lines > 0 })
+	for range 5 {
+		eventually(t, "a loss since", func() bool { return s.Losses(source.Camera.Name()) > 0 })
+		r := dial(t, s)
+		r.setup(base.StatusOK, address, 0)
+		r.do(base.StatusOK, base.Teardown, address, nil)
+		sessionEnded(t, source, r)
+	}
+	if lines, _ := losses(source); lines != 1 {
+		t.Errorf("%d lines in the log, want 1 in ten seconds", lines)
+	}
+}
+
+// gate is a listener whose connections write nothing while a test holds the lock.
+type gate struct {
+	net.Listener
+	sync.Mutex
+	packets int // of RTP, written on all the connections
+}
+
+type gated struct {
+	net.Conn
+	*gate
+}
+
+func (g *gate) Accept() (net.Conn, error) {
+	c, err := g.Listener.Accept()
+	return gated{c, g}, err
+}
+
+func (c gated) Write(b []byte) (int, error) {
+	c.Lock()
+	defer c.Unlock()
+	if b[0] == base.InterleavedFrameMagicByte && b[1] == 0 {
+		c.packets++
+	}
+	return c.Conn.Write(b)
+}
+
+// A viewer who does not read is owed QueueSize packets, and the one that is being
+// written.
+func TestQueue(t *testing.T) {
+	t.Parallel()
+	g := &gate{}
+	with := open
+	with.prepare = func(s *stream.Server) {
+		s.SetListen(func(network, address string) (net.Listener, error) {
+			var err error
+			g.Listener, err = net.Listen(network, address)
+			return g, err
+		})
+	}
+	source := newSource(t, fast(t), "")
+	s := serve(t, with, source)
+	r := dial(t, s)
+	r.setup(base.StatusOK, s.url(source, mjpeg), 0)
+	r.do(base.StatusOK, base.Play, s.url(source, mjpeg), nil)
+	next := func() uint16 {
+		var p rtp.Packet
+		if err := p.Unmarshal(r.frame(0)); err != nil {
+			t.Fatal(err)
+		}
+		return p.SequenceNumber
+	}
+	last := next()
+	g.Lock()
+	written := g.packets
+	eventually(t, "a loss", func() bool { return s.Losses(source.Camera.Name()) > 0 })
+	g.Unlock()
+	read := 1
+	for number := next(); number == last+1; number = next() {
+		last = number
+		read++
+	}
+	// The queue may have been full before the first of them was taken out of it.
+	if queued := read - written; queued != stream.QueueSize+1 && queued != stream.QueueSize {
+		t.Errorf("%d packets before the first that is lost, want %d and one", queued, stream.QueueSize)
 	}
 }
 

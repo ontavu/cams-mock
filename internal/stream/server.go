@@ -28,6 +28,7 @@ import (
 	"hash/fnv"
 	"math"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -50,9 +51,13 @@ const (
 	MaxSessionsPerCamera = 16
 	MaxSessions          = 128
 
-	// MaxConnections bounds what costs goroutines and buffers before any login. A
-	// viewer through HTTP takes two.
+	// MaxConnections bounds the connections of TCP. A viewer through HTTP takes two.
 	MaxConnections = 3 * MaxSessions
+
+	// MaxNewcomers bounds those that have not logged in, since each costs goroutines
+	// and buffers. One more closes the one that has waited longest: whoever has the
+	// password logs in within milliseconds.
+	MaxNewcomers = MaxSessions
 
 	// QueueSize is the most packets that wait for one viewer. What overflows is
 	// dropped, and counted.
@@ -96,8 +101,9 @@ type Server struct {
 	rtsp        *gortsplib.Server
 	clock       clock
 	cameras     map[string]*source // by name; the map is never written to after New
-	connections atomic.Int64
-	refused     tally // connections
+	listenTCP   func(network, address string) (net.Listener, error)
+	connections atomic.Int64 // of TCP, that are open
+	refused     tally        // connections
 	writeBuffer int
 	started     atomic.Bool
 
@@ -105,8 +111,9 @@ type Server struct {
 	failure context.Context
 	fail    context.CancelCauseFunc
 
-	mu       sync.Mutex
-	sessions int // that hold a place, of all the cameras
+	mu        sync.Mutex
+	sessions  int                     // that hold a place, of all the cameras
+	newcomers []*gortsplib.ServerConn // that have not logged in, in the order they came
 }
 
 // source is a camera of the server.
@@ -138,6 +145,7 @@ type viewer struct {
 	source           *source
 	stream           *stream
 	profile, address string
+	loses            atomic.Bool // it has lost packets
 }
 
 // New checks the settings and makes a server. It has the cameras tell it of
@@ -150,6 +158,7 @@ func New(opts Options, sources []Source) (*Server, error) {
 		opts:        opts,
 		clock:       clock{time.Now()},
 		cameras:     make(map[string]*source, len(sources)),
+		listenTCP:   net.Listen,
 		refused:     tally{message: "RTSP connections refused: there are too many"},
 		writeBuffer: maxWriteBuffer,
 	}
@@ -178,6 +187,7 @@ func New(opts Options, sources []Source) (*Server, error) {
 		RTSPAddress:    address(opts.RTSPPort),
 		UDPRTPAddress:  address(opts.RTPPort),
 		UDPRTCPAddress: address(opts.RTPPort + 1),
+		Listen:         s.listen,
 		WriteQueueSize: QueueSize,
 		// ONVIF Core section 5.12.1 asks for RFC 2617, which has MD5 alone.
 		AuthMethods: []auth.Method{auth.MethodDigestMD5},
@@ -233,19 +243,22 @@ func (s *Server) Start() error {
 // Wait waits, once Start has succeeded, until the server ends: by an error, or
 // by Close, and it then gives nil.
 func (s *Server) Wait() error {
-	ended := make(chan error, 1)
-	go func() { ended <- s.rtsp.Wait() }() // until Close, below or by the caller
+	var err error
+	ended := make(chan struct{})
+	go func() { defer close(ended); err = s.rtsp.Wait() }() // until Close, below or by the caller
 	select {
 	case <-s.failure.Done():
 		s.rtsp.Close()
-		<-ended
-		return context.Cause(s.failure)
-	case err := <-ended:
-		if err == nil || errors.Is(err, liberrors.ErrServerTerminated{}) {
-			return nil
-		}
-		return fmt.Errorf("RTSP server: %w", err)
+	case <-ended:
 	}
+	<-ended
+	if cause := context.Cause(s.failure); cause != nil {
+		return cause
+	}
+	if err == nil || errors.Is(err, liberrors.ErrServerTerminated{}) {
+		return nil
+	}
+	return fmt.Errorf("RTSP server: %w", err)
 }
 
 // Close ends the sessions and the players, and waits for them. It may be called
@@ -429,6 +442,37 @@ func (s *Server) leave(v *viewer) *player {
 	return p
 }
 
+// arrive notes a connection that has not logged in. When it is one too many, the
+// one that has waited longest is told to end, and given back. That is done with the
+// lock held, so that it is never one that has logged in meanwhile.
+func (s *Server) arrive(c *gortsplib.ServerConn) (oldest *gortsplib.ServerConn) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.newcomers = append(s.newcomers, c)
+	if len(s.newcomers) > MaxNewcomers {
+		oldest = s.newcomers[0]
+		s.newcomers = slices.Delete(s.newcomers, 0, 1)
+		oldest.Close() // which waits for nothing
+	}
+	return oldest
+}
+
+// settle takes a connection out of the newcomers, if it is one: it has logged in,
+// for good, or is closed.
+func (s *Server) settle(c *gortsplib.ServerConn) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if i := slices.Index(s.newcomers, c); i >= 0 {
+		s.newcomers = slices.Delete(s.newcomers, i, i+1)
+	}
+}
+
+// refuse counts a connection that is closed for want of room.
+func (s *Server) refuse() {
+	s.refused.add()
+	s.refused.report(s.clock.at(time.Now()))
+}
+
 // handler is what the library calls. It has no pause and no publishing, which
 // the library then answers with 501.
 //
@@ -436,34 +480,24 @@ func (s *Server) leave(v *viewer) *player {
 // the session, and the library holds no lock then, but where it is said.
 type handler struct{ s *Server }
 
-// OnConnOpen bounds the connections, and what each of them holds.
+// OnConnOpen is called for each connection, and for the one that joins the two of
+// a viewer through HTTP: none has logged in.
 func (h handler) OnConnOpen(ctx *gortsplib.ServerHandlerOnConnOpenCtx) {
-	if h.s.connections.Add(sockets(ctx.Conn)) > MaxConnections {
-		h.s.refused.add()
-		ctx.Conn.Close() // and OnConnClose follows
+	oldest := h.s.arrive(ctx.Conn)
+	if oldest == nil {
 		return
 	}
-	if c, ok := ctx.Conn.NetConn().(*net.TCPConn); ok {
-		if err := c.SetWriteBuffer(h.s.writeBuffer); err != nil {
-			// The client is gone already, or the system has no such setting: the
-			// viewer is served all the same.
-			utils.Logger.Debug().Err(err).Msg("RTSP connection without a bound on its write buffer")
-		}
+	// Its socket too: for a client who reads none of its answers, the library would
+	// else go on for ten seconds, trying to write one.
+	if err := oldest.NetConn().Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+		utils.Logger.Debug().Err(err).Msg("RTSP connection refused, and not closed well")
 	}
+	h.s.refuse()
 }
 
 func (h handler) OnConnClose(ctx *gortsplib.ServerHandlerOnConnCloseCtx) {
-	h.s.connections.Add(-sockets(ctx.Conn))
+	h.s.settle(ctx.Conn)
 	h.s.refused.report(h.s.clock.at(time.Now()))
-}
-
-// sockets is the number of connections of TCP behind one of the library, which
-// joins the two of a viewer through HTTP into one.
-func sockets(c *gortsplib.ServerConn) int64 {
-	if c.Transport().Tunnel == gortsplib.TunnelHTTP {
-		return 2
-	}
-	return 1
 }
 
 func (h handler) OnDescribe(ctx *gortsplib.ServerHandlerOnDescribeCtx) (
@@ -520,7 +554,11 @@ func (h handler) OnSessionClose(ctx *gortsplib.ServerHandlerOnSessionCloseCtx) {
 	if p := h.s.leave(v); p != nil {
 		p.stop()
 	}
-	v.source.losses.flush()
+	if v.loses.Load() {
+		v.source.losses.flush()
+	} else {
+		v.source.losses.report(h.s.clock.at(time.Now()))
+	}
 	utils.Logger.Debug().Str("camera", v.source.Camera.Name()).Str("profile", v.profile).Str("address", v.address).
 		Msg("RTSP session ended")
 }
@@ -530,6 +568,7 @@ func (h handler) OnSessionClose(ctx *gortsplib.ServerHandlerOnSessionCloseCtx) {
 // takes none.
 func (h handler) OnStreamWriteError(ctx *gortsplib.ServerHandlerOnStreamWriteErrorCtx) {
 	if v, ok := ctx.Session.UserData().(*viewer); ok {
+		v.loses.Store(true)
 		v.source.losses.add()
 	}
 }
@@ -563,6 +602,7 @@ func (h handler) admit(conn *gortsplib.ServerConn, req *base.Request, path strin
 	if !h.s.opts.NoAuth && !authentic(src.Camera, conn, req) {
 		return nil, "", answer(base.StatusUnauthorized), liberrors.ErrServerAuth{}
 	}
+	h.s.settle(conn)
 	return src, profile, nil, nil
 }
 

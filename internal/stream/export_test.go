@@ -76,7 +76,13 @@ func (s *Server) SetIdleTimeout(d time.Duration) { s.rtsp.IdleTimeout = d }
 func (s *Server) SetWriteBuffer(size int) { s.writeBuffer = size }
 
 // SetListen gives the function that listens for connections, before Start.
-func (s *Server) SetListen(f func(network, address string) (net.Listener, error)) { s.rtsp.Listen = f }
+func (s *Server) SetListen(f func(network, address string) (net.Listener, error)) { s.listenTCP = f }
+
+// Listener is what the library accepts from, over a listener of a test.
+func (s *Server) Listener(ln net.Listener) net.Listener { return newListener(s, ln) }
+
+// MaxTunnelRequest is the most bytes of a request that opens a tunnel.
+const MaxTunnelRequest = maxTunnelRequest
 
 // Locked calls f while nobody else can take the lock of the server.
 func (s *Server) Locked(f func()) {
@@ -109,6 +115,16 @@ func (s *Server) Sessions(camera string) (its, all int) {
 
 // Connections is the number of the connections that are counted.
 func (s *Server) Connections() int { return int(s.connections.Load()) }
+
+// Newcomers is the number of the connections that have not logged in.
+func (s *Server) Newcomers() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.newcomers)
+}
+
+// NextLine has the connections refused told again, as when logPeriod has passed.
+func (s *Server) NextLine() { s.refused.next.Store(0) }
 
 // Playing tells whether a stream has a player.
 func (s *Server) Playing(camera, profile string) bool {
