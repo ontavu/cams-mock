@@ -49,8 +49,9 @@ const (
 // tooMany is what a client is told whose large body has no place.
 const tooMany = "too many large requests at once"
 
-// Request is what an operation is asked. A string of it may be a small part of a long
-// text, which is kept with it: what is to last is cloned.
+// Request is what an operation is asked. To, and a text of Body, may have 250 KB each, or
+// be a small part of a text that long, which is kept with it: what is to last is bounded
+// first, then cloned.
 type Request struct {
 	// Body is the operation's own element. It is still in its document, where the
 	// prefixes that its text may hold are bound.
@@ -75,10 +76,11 @@ type Operation struct {
 	// Waits is for an operation that may wait for long, as PullMessages. Few requests of
 	// a process are handled at once, see Limits, and one that waits would keep the others
 	// out: its Handle is called without a place among them. In return it lets go of the
-	// request before it waits: by then it has read all that it needs, and cloned the
-	// strings that it keeps, and nothing that it uses later, a closure included, leads to
-	// the Request, to its Body or to an element of it. Go then frees the megabytes that
-	// they may take, for nothing else here keeps them.
+	// request before it waits: by then it has read all that it needs, bounded then cloned
+	// the strings that it keeps, and nothing that it uses later, a closure included, leads
+	// to the Request, to its Body or to an element of it. Go then frees the megabytes that
+	// they may take, for nothing else here keeps them. Its reply is made without a place
+	// too, so nothing here bounds how many are made at once.
 	Waits bool
 
 	// ReplyAction is the wsa:Action of the reply, for the operations that have one,
@@ -96,6 +98,10 @@ type Then struct {
 	// also when that failed: a client that left has asked for it all the same. It is not
 	// called when a fault is sent instead: Reply cannot be written as XML, or Handle gives
 	// an error beside it. A nil is a mistake of the program: a failure, and nothing done.
+	//
+	// The reply is then given to the system, and not read by the client: a Do that breaks
+	// connections may lose it. And the request is not over: a Do that waits for the requests
+	// of the server to end, as http.Server.Shutdown does, waits for itself.
 	//
 	// It does not use the context of Handle, which ends when the client leaves, as many do
 	// once they have their reply. It may last: the request has no place of Limits any more.
@@ -204,6 +210,9 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if problem != tooMany { // which is counted
 			utils.Logger.Debug().Int("status", status).Str("reason", problem).Msg("request refused")
 		}
+		// Otherwise net/http reads the rest of the body before it answers, for as long as the
+		// client takes to send it, and the time to write goes by.
+		w.Header().Set("Connection", "close")
 		x.refuse(status, problem)
 		return
 	}
@@ -250,8 +259,6 @@ func (h *handler) receive(x *exchange) (data []byte, status int, problem string)
 	case errors.Is(err, errNoPlace):
 		h.limits.refused.add(time.Now())
 		x.w.Header().Set("Retry-After", "1")
-		// Otherwise net/http reads the rest of the body before it answers.
-		x.w.Header().Set("Connection", "close")
 		return nil, http.StatusServiceUnavailable, tooMany
 	case errors.As(err, &tooLarge):
 		return nil, http.StatusRequestEntityTooLarge, fmt.Sprintf("want at most %d bytes", maxBody)
@@ -274,20 +281,28 @@ var errNoPlace = errors.New(tooMany)
 
 // read gives the body, which has to have a place for more than freeBody.
 func (x *exchange) read() ([]byte, error) {
+	length := x.r.ContentLength // -1 when it is not said
+	if length > maxBody {
+		return nil, &http.MaxBytesError{Limit: maxBody}
+	}
+	if length > freeBody && !x.body.take() {
+		return nil, errNoPlace
+	}
+	x.limitWriting() // of the 100 Continue that net/http sends at the first read
 	var data bytes.Buffer
+	// All of it at once when the client says how much: to grow leaves the memory of twice
+	// as much to be freed.
+	data.Grow(bytes.MinRead + int(max(length, 0)))
 	body := http.MaxBytesReader(x.w, x.r.Body, maxBody)
-	if x.r.ContentLength <= freeBody { // -1 when it is not known
+	if length <= freeBody {
 		// One more, to know whether there is more.
 		if _, err := data.ReadFrom(io.LimitReader(body, freeBody+1)); err != nil || data.Len() <= freeBody {
 			return data.Bytes(), err
 		}
+		if !x.body.take() {
+			return nil, errNoPlace
+		}
 	}
-	if !x.body.take() {
-		return nil, errNoPlace
-	}
-	// All of it at once when the client says how much: to grow leaves the memory of twice
-	// as much to be freed.
-	data.Grow(bytes.MinRead + int(min(x.r.ContentLength, maxBody)))
 	_, err := data.ReadFrom(body)
 	return data.Bytes(), err
 }
@@ -336,9 +351,23 @@ func (x *exchange) giveBack() {
 	x.tree.giveBack()
 }
 
+// limitWriting gives the client writeTimeout, from now, to take what is written: without
+// it, one that never reads holds the goroutine and the connection for ever. What net/http
+// writes once the handler is over is within it too; then it takes the deadline away, for the
+// next request. One that has passed, while a body came or an operation waited, is replaced
+// by the next, as net.Conn allows.
+func (x *exchange) limitWriting() {
+	err := http.NewResponseController(x.w).SetWriteDeadline(time.Now().Add(writeTimeout))
+	if err != nil && !errors.Is(err, http.ErrNotSupported) { // which a recorder gives
+		// The connection is broken, as the writing will find.
+		utils.Logger.Debug().Str("operation", x.operation).Err(err).Msg("no deadline to write")
+	}
+}
+
 // refuse answers by HTTP alone.
 func (x *exchange) refuse(status int, text string) {
 	x.giveBack() // the client may be slow to read
+	x.limitWriting()
 	http.Error(x.w, text, status)
 }
 
@@ -349,6 +378,7 @@ func (x *exchange) send(status int, content any) error {
 		return err
 	}
 	x.giveBack() // the client may be slow to read
+	x.limitWriting()
 	x.w.Header().Set("Content-Type", contentType)
 	x.w.Header().Set("Content-Length", strconv.Itoa(len(document)))
 	x.w.WriteHeader(status)
@@ -367,7 +397,9 @@ func (x *exchange) after(do func()) {
 			x.panicked(v)
 		}
 	}()
-	// Without it, net/http sends the reply when the handler returns.
+	// Without it, net/http sends the reply when the handler returns. The deadline is that of
+	// send. It may pass while do is at work: the reply had its length, so nothing is left to
+	// write after this.
 	if err := http.NewResponseController(x.w).Flush(); err != nil {
 		// Too late to say so to a client that is gone, and some writers have no Flush.
 		utils.Logger.Debug().Str("operation", x.operation).Err(err).Msg("reply not flushed")

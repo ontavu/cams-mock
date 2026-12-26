@@ -33,13 +33,16 @@ const (
 	maxLargeBodies = 8 // over freeBody, in memory at once
 	maxTrees       = 8 // requests that are read into a tree, judged and handled at once
 
+	// writeTimeout is how long an answer may take to be written.
+	writeTimeout = 10 * time.Second
+
 	// refusalPeriod is the least time between two lines of the log on the bodies refused.
 	refusalPeriod = 10 * time.Second
 )
 
 // Limits bounds what the requests of all the cameras of a process hold at once, for one
 // of 256 KB can take some megabytes. NewLimits makes one for the process, whose NewHandler
-// is called for each camera.
+// is called for each camera; the zero value has no place at all, and is of no use.
 //
 // Two things have eight places each. A body over 16 KB needs one from there on, until a
 // tree is made of its bytes: without one free, it is refused at once, 503 with a
@@ -48,9 +51,15 @@ const (
 // long as its client does. So who sends slowly, sends much or is slow to read keeps
 // nobody else out.
 //
+// The time of the writing is bounded here too, for only here is it known when that begins:
+// a client that has not taken its answer ten seconds later is let go. A ResponseWriter that
+// is put around that of net/http needs an Unwrap for it, see http.ResponseController.
+//
 // The rest is for the http.Server to bound: how many connections there are, how long
-// a body may take to come, and the size of the headers, which net/http keeps until the
-// request is answered.
+// a body may take to come, the size of the headers, which net/http keeps until the
+// request is answered, and the time of what net/http writes by itself, as to a request that
+// is not HTTP. Its WriteTimeout does the last, and cuts no operation that waits: the
+// deadline of an answer from here takes its place.
 type Limits struct {
 	bodies, trees chan struct{} // a value for each place that is taken
 	refused       tally
@@ -61,8 +70,12 @@ func NewLimits() *Limits {
 	return &Limits{bodies: make(chan struct{}, maxLargeBodies), trees: make(chan struct{}, maxTrees)}
 }
 
-// NewHandler is as the function of that name, within these limits.
+// NewHandler is as the function of that name, within these limits. It also panics when
+// NewLimits has not made them.
 func (l *Limits) NewHandler(d Device, noAuth bool, services ...Service) http.Handler {
+	if l.bodies == nil {
+		panic("soap: these Limits were not made by NewLimits")
+	}
 	return newHandler(l, d, noAuth, time.Now, rand.Text, services...)
 }
 
@@ -84,7 +97,13 @@ func (p *place) take() bool {
 
 // wait takes a place as soon as one is free, in the order in which they are asked for: so
 // Go serves those who wait on a channel. It is false when ctx ends before.
+//
+// One that is free is taken whatever ctx is: that of a client who has closed its side, and
+// reads the reply, is over, and select takes any of the cases that are ready.
 func (p *place) wait(ctx context.Context) bool {
+	if p.take() {
+		return true
+	}
 	select {
 	case p.of <- struct{}{}:
 		p.held = true

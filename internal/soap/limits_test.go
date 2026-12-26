@@ -19,6 +19,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"encoding/xml"
 	"fmt"
 	"io"
 	"net"
@@ -269,8 +270,10 @@ func TestLimits_Bodies(t *testing.T) {
 			h      http.Handler
 			body   string
 			change func(*http.Request)
-			read   int // before it is refused; -1 for a request that is not
+			read   int // before it is refused for want of a place; -1 for a request that is not
 		}{
+			{"nothing", l, "", nil, -1},
+			{"nothing, its length not said", l, "", unsaid, -1},
 			{"small", l, request("Get", 0), slowly, -1},
 			{"as large as can be without", l, request("Get", smallBody), nil, -1},
 			{"the same, its length not said", l, request("Get", smallBody), unsaid, -1},
@@ -278,6 +281,7 @@ func TestLimits_Bodies(t *testing.T) {
 			{"the same, its length not said", l, large, unsaid, smallBody + 1},
 			{"the largest", l, request("Get", maxBody), nil, 0},
 			{"the same, its length not said", l, request("Get", maxBody), unsaid, smallBody + 1},
+			{"too long, its length not said", l, request("Get", maxBody+1), unsaid, smallBody + 1},
 			{"of another camera", sameProcess, large, nil, 0},
 			{"of another process", another, large, nil, -1},
 		} {
@@ -289,7 +293,11 @@ func TestLimits_Bodies(t *testing.T) {
 				body = &counted{Reader: r.Body}
 				r.Body = io.NopCloser(body)
 			})
-			if tc.read < 0 {
+			switch {
+			case tc.body == "":
+				challenged(t, w)
+				continue
+			case tc.read < 0:
 				ok(t, w, in(ns.Device, "Done"))
 				continue
 			}
@@ -298,12 +306,32 @@ func TestLimits_Bodies(t *testing.T) {
 				t.Errorf("%s: %d bytes are read, want %d", tc.name, body.read, tc.read)
 			}
 		}
+		// It asks for no place, and is not read, when it says that it is too long.
+		body := &counted{Reader: strings.NewReader(request("Get", maxBody+1))}
+		plain(t, ask(t, l, "", func(r *http.Request) { r.Body, r.ContentLength = io.NopCloser(body), maxBody+1 }), http.StatusRequestEntityTooLarge)
+		if body.read != 0 {
+			t.Errorf("%d bytes are read of a body that is too long", body.read)
+		}
 		for _, w := range senders() {
 			ok(t, w, in(ns.Device, "Done"))
 		}
 		ok(t, ask(t, l, large), in(ns.Device, "Done"))
 		l.intact(t)
 	})
+}
+
+// The buffer of a body is made at its size when that is said: one that grows leaves as much
+// again, and more, to be freed.
+func TestLimits_Buffer(t *testing.T) {
+	h := open("Get", uncalled(t))
+	for _, n := range []int{smallBody, maxBody} {
+		body := strings.Repeat("<", n) // refused before a tree is made of it
+		said, grown := allocated(func() { post(h, body) }), allocated(func() { post(h, body, unsaid) })
+		if said+uint64(n) > grown {
+			t.Errorf("a body of %d bytes takes %d when its length is said, and %d when not", n, said, grown)
+		}
+	}
+	logged.take()
 }
 
 // The place of a body is given back once there is a tree of it: until then it bounds
@@ -405,7 +433,7 @@ func TestLimits_NothingHeld(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		l := newLab()
 		h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { l.ServeHTTP(late{w}, r) })
-		all := together(t, places, func() *httptest.ResponseRecorder { return ask(t, h, request("Get", maxBody+1)) })
+		all := together(t, places, func() *httptest.ResponseRecorder { return ask(t, h, request("Get", maxBody+1), unsaid) })
 		ok(t, ask(t, l, request("Get", smallBody+1)), in(ns.Device, "Done"))
 		for _, w := range all() {
 			plain(t, w, http.StatusRequestEntityTooLarge)
@@ -416,30 +444,44 @@ func TestLimits_NothingHeld(t *testing.T) {
 }
 
 // An operation that waits does it without a place, and its request is not kept
-// meanwhile.
+// meanwhile, wherever most of its bytes are.
 func TestLimits_Waits(t *testing.T) {
-	const calls = 320
+	// full is a request as long as may be, by the white space in it.
+	full := func(request func(space string) string) string {
+		return request(strings.Repeat(" ", maxBody-len(request(""))))
+	}
+	shapes := []string{
+		largest(t, "Pull"),
+		full(func(space string) string { return envelope("<a:To>b"+space+"</a:To>", "<d:Pull/>") }),
+		full(func(space string) string { return envelope("", "<d:Pull><b>"+space+"</b></d:Pull>") }),
+		full(func(space string) string { return envelope("", "<d:Pull b='"+space+"'/>") }),
+		full(func(space string) string {
+			return envelope("<w:Security>"+space+"</w:Security>", "<d:Pull>"+strings.Repeat("<b/>", 4000)+"</d:Pull>")
+		}),
+	}
 	synctest.Test(t, func(t *testing.T) {
-		l, body := newLab(), largest(t, "Pull")
+		l := newLab()
+		// Without the stacks, some 10 KB for each call: Go counts among them those that it keeps
+		// for each processor.
 		inUse := func() uint64 {
 			var m runtime.MemStats
 			runtime.GC()
 			runtime.ReadMemStats(&m)
-			return m.HeapAlloc + m.StackInuse
+			return m.HeapAlloc
 		}
 		before := inUse()
 		var waiting []func() []*httptest.ResponseRecorder
-		for range calls / places { // each lets go of the place of its body before the next
+		for _, body := range shapes { // each lets go of the place of its body before the next
 			waiting = append(waiting, together(t, places, func() *httptest.ResponseRecorder { return ask(t, l, body) }))
 		}
-		if after := inUse(); after > before+8<<20 {
-			t.Errorf("%d calls that wait hold %d bytes", calls, after-before)
+		if after := inUse(); after > before+1<<20 {
+			t.Errorf("%d calls that wait hold %d bytes", len(shapes)*places, after-before)
 		}
 		atOnce(t, l)
-		for _, replies := range waiting {
+		for i, replies := range waiting {
 			for _, w := range replies() {
 				ok(t, w, in(ns.Device, "Done"))
-				if _, relatesTo := addressing(t, w); relatesTo != "m" {
+				if _, relatesTo := addressing(t, w); i == 0 && relatesTo != "m" {
 					t.Fatalf("RelatesTo is %q", relatesTo)
 				}
 			}
@@ -498,6 +540,8 @@ func TestLimits_WaysOut(t *testing.T) {
 		"nothing in the envelope":             {body: long(envelope("", "")), status: 400},
 		"no message":                          {status: 401},
 		"too long":                            {body: request("Get", maxBody+1), status: 413},
+		"too long, its length not said": {body: request("Get", maxBody+1), status: 413,
+			change: func(testing.TB) func(*http.Request) { return unsaid }},
 		"a body that comes slowly": {body: request("Get", large), status: 200,
 			change: func(testing.TB) func(*http.Request) { return slowly }},
 		"a body cut short": {body: request("Get", 2*large), status: 400,
@@ -645,12 +689,15 @@ func (p pipes) Accept() (net.Conn, error) {
 func (p pipes) Close() error { close(p); return nil }
 func (pipes) Addr() net.Addr { return &net.TCPAddr{} }
 
-// connect serves h, and gives a function that connects to it. A client gives up after
-// an hour.
-func connect(t testing.TB, h http.Handler) (dial func() net.Conn) {
+// connect serves h, by a server with changes made to it, and gives a function that
+// connects to it. A client gives up after an hour.
+func connect(t testing.TB, h http.Handler, change ...func(*http.Server)) (dial func() net.Conn) {
 	t.Helper()
 	listener, over := make(pipes), make(chan error)
 	server := &http.Server{Handler: h}
+	for _, f := range change {
+		f(server)
+	}
 	go func() { over <- server.Serve(listener) }()
 	t.Cleanup(func() {
 		if err := server.Close(); err != nil {
@@ -676,10 +723,17 @@ func connect(t testing.TB, h http.Handler) (dial func() net.Conn) {
 	}
 }
 
+// head starts a request over a connection.
+const head = "POST / HTTP/1.1\r\nHost: a\r\nContent-Type: text/xml\r\n"
+
+// sent is a request as a connection has it.
+func sent(body string) string {
+	return head + fmt.Sprintf("Content-Length: %d\r\n\r\n", len(body)) + body
+}
+
 // Over a connection: the refusal does not wait for the rest of the body, and what
 // comes of it later is not taken for another request.
 func TestLimits_Refused(t *testing.T) {
-	const head = "POST / HTTP/1.1\r\nHost: a\r\nContent-Type: text/xml\r\n"
 	large := request("Get", 100_000)
 	for name, tc := range map[string]struct{ first, rest string }{
 		"nothing of it sent": {head + "Content-Length: 100000\r\n\r\n", large},
@@ -737,7 +791,7 @@ func TestLimits_Gone(t *testing.T) {
 		for range places {
 			client := dial()
 			body := request("Get", smallBody+1)
-			if _, err := fmt.Fprintf(client, "POST / HTTP/1.1\r\nHost: a\r\nContent-Type: text/xml\r\nContent-Length: %d\r\n\r\n%s", len(body), body); err != nil {
+			if _, err := io.WriteString(client, sent(body)); err != nil {
 				t.Fatal(err)
 			}
 			clients = append(clients, client)
@@ -758,5 +812,255 @@ func TestLimits_Gone(t *testing.T) {
 		handled()
 		l.intact(t)
 	})
+	logged.take()
+}
+
+// noticed is a body whose end comes once net/http has seen that the client closed its side.
+type noticed struct {
+	io.ReadCloser
+	r *http.Request
+}
+
+func (n noticed) Read(p []byte) (int, error) {
+	read, err := n.ReadCloser.Read(p)
+	if err == io.EOF {
+		<-n.r.Context().Done()
+	}
+	return read, err
+}
+
+// A client may close its side once its request is sent, and read the reply: net/http then
+// ends the context of the request. It has a place all the same when one is free.
+func TestLimits_HalfClosed(t *testing.T) {
+	h := soap.NewHandler(&device{}, false, soap.Service{Namespace: ns.Device, Operations: map[string]soap.Operation{"Get": operation(soap.PreAuth)}})
+	over, end := context.WithCancel(t.Context())
+	end()
+	statuses := map[int]int{}
+	for range 1000 {
+		statuses[post(h, request("Get", 0), func(r *http.Request) { *r = *r.WithContext(over) }).Code]++
+	}
+	if statuses[http.StatusOK] != 1000 {
+		t.Errorf("a context that is over beforehand: the answers are %v", statuses)
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Body = noticed{r.Body, r}
+		h.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+	clear(statuses)
+	for range 100 {
+		client, err := net.Dial("tcp", server.Listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(client, sent(request("Get", 0))); err != nil {
+			t.Fatal(err)
+		}
+		if err := client.(*net.TCPConn).CloseWrite(); err != nil {
+			t.Fatal(err)
+		}
+		reply, err := http.ReadResponse(bufio.NewReader(client), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		statuses[recorded(t, reply).Code]++
+		if err := client.Close(); err != nil {
+			t.Error(err)
+		}
+	}
+	if statuses[http.StatusOK] != 100 {
+		t.Errorf("a side that is closed: the answers are %v", statuses)
+	}
+	logged.take()
+}
+
+// A client that reads nothing of its answer is let go ten seconds after it is made, whatever
+// it is and however long that took; and what was to be done after it is done then.
+func TestWriting_NeverRead(t *testing.T) {
+	long := struct {
+		XMLName xml.Name `xml:"tds:Done"`
+		Text    string   `xml:",chardata"`
+	}{Text: strings.Repeat("a", 100_000)} // more than net/http keeps until the handler is over
+	for name, tc := range map[string]struct {
+		request string
+		reply   any
+		then    bool
+		after   time.Duration // the operation waits for so long
+	}{
+		"a reply":                       {request: sent(request("Get", 0)), reply: done{}},
+		"a long reply":                  {request: sent(request("Get", 0)), reply: long},
+		"what is done after":            {request: sent(request("Get", 0)), reply: done{}, then: true},
+		"what is done after a long one": {request: sent(request("Get", 0)), reply: long, then: true},
+		"a long reply, and a long wait before it": {request: sent(request("Get", 0)), reply: long, then: true, after: 5 * time.Minute},
+		"a failure":      {request: sent(request("Get", 0))},
+		"a fault":        {request: sent(request("Other", 0))},
+		"a challenge":    {request: sent(request("Kept", 0))},
+		"another method": {request: "GET / HTTP/1.1\r\nHost: a\r\n\r\n"},
+		"too long":       {request: head + "Content-Length: 300000\r\n\r\n"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				did, over := make(chan time.Duration, 1), make(chan time.Duration, 1)
+				h := soap.NewHandler(&device{}, false, soap.Service{Namespace: ns.Device, Operations: map[string]soap.Operation{
+					"Kept": operation(soap.WriteSystem),
+					"Get": {Access: soap.PreAuth, Waits: true, Handle: func(context.Context, *soap.Request) (any, error) {
+						time.Sleep(tc.after)
+						if tc.then {
+							return soap.Then{Reply: tc.reply, Do: func() { did <- time.Since(start) }}, nil
+						}
+						return tc.reply, nil
+					}},
+				}})
+				client := connect(t, h, func(s *http.Server) {
+					s.ConnState = func(_ net.Conn, state http.ConnState) {
+						if state == http.StateClosed {
+							over <- time.Since(start)
+						}
+					}
+				})()
+				if _, err := io.WriteString(client, tc.request); err != nil {
+					t.Fatal(err)
+				}
+				time.Sleep(tc.after + time.Minute)
+				want := tc.after + 10*time.Second
+				select {
+				case after := <-over:
+					// net/http stays for half a second more when it has not read all of the request.
+					if after < want || after > want+time.Second/2 {
+						t.Errorf("the connection is closed after %v, want %v", after, want)
+					}
+				default:
+					t.Error("the connection is there after a minute")
+				}
+				select {
+				case after := <-did:
+					if !tc.then || after != want {
+						t.Errorf("what comes after the reply is done after %v, want %v", after, want)
+					}
+				default:
+					if tc.then {
+						t.Error("what comes after the reply is not done")
+					}
+				}
+			})
+		})
+	}
+	logged.take()
+}
+
+// net/http writes "100 Continue" at the first read of a body, for which its request has a
+// place already. A client that does not read it gives the place back when the server's
+// ReadTimeout is over.
+func TestWriting_ContinueNeverRead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := newLab()
+		dial := connect(t, l, func(s *http.Server) { s.ReadTimeout = 15 * time.Second })
+		for range places {
+			if _, err := io.WriteString(dial(), head+"Expect: 100-continue\r\nContent-Length: 100000\r\n\r\n"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		synctest.Wait()
+		busy(t, ask(t, l, request("Get", smallBody+1)))
+		time.Sleep(15 * time.Second)
+		l.intact(t)
+	})
+	logged.take()
+}
+
+// The ten seconds are those of one answer: a connection goes on after them, and neither a
+// body, nor an operation, nor what is done after a reply has to be over within them. A
+// WriteTimeout of the server, which starts with the request, cuts none of these either.
+func TestWriting_Kept(t *testing.T) {
+	for _, writeTimeout := range []time.Duration{0, 10 * time.Second} {
+		t.Run(fmt.Sprintf("WriteTimeout %v", writeTimeout), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				client := connect(t, newLab(), func(s *http.Server) { s.WriteTimeout = writeTimeout })()
+				from := bufio.NewReader(client)
+				var wg sync.WaitGroup
+				defer wg.Wait()
+				// send writes the parts of a request, with six seconds after each.
+				send := func(parts ...string) {
+					wg.Go(func() {
+						for _, part := range parts {
+							if _, err := io.WriteString(client, part); err != nil {
+								t.Error(err)
+							}
+							time.Sleep(6 * time.Second)
+						}
+					})
+				}
+				answer := func(what string) *httptest.ResponseRecorder {
+					reply, err := http.ReadResponse(from, nil)
+					if err != nil {
+						t.Fatalf("%s: %v", what, err)
+					}
+					return recorded(t, reply)
+				}
+				get := request("Get", 1000)
+
+				send(sent(get))
+				ok(t, answer("the first request"), in(ns.Device, "Done"))
+				time.Sleep(time.Minute)
+				send(head + fmt.Sprintf("Expect: 100-continue\r\nContent-Length: %d\r\n\r\n", len(get)))
+				if w := answer("a minute later"); w.Code != http.StatusContinue {
+					t.Fatalf("status is %d, want 100", w.Code)
+				}
+				send(get)
+				ok(t, answer("its body"), in(ns.Device, "Done"))
+				send(sent(request("ThenSleep", 0)))
+				ok(t, answer("a minute of work after the reply"), in(ns.Device, "Done"))
+				send(sent(get))
+				ok(t, answer("a request sent meanwhile"), in(ns.Device, "Done"))
+				send(sent(request("Pull", 0)))
+				ok(t, answer("an operation of five minutes"), in(ns.Device, "Done"))
+				whole := sent(get)
+				send(whole[:500], whole[500:600], whole[600:700], whole[700:])
+				ok(t, answer("a slow body"), in(ns.Device, "Done"))
+			})
+		})
+	}
+}
+
+// What is refused before its body is read is answered at once. If net/http first read the
+// rest, the time that the client has to read the answer would go by.
+func TestWriting_NotRead(t *testing.T) {
+	for name, tc := range map[string]struct {
+		head   string
+		down   bool
+		status int
+	}{
+		"another method":        {strings.Replace(head, "POST", "PUT", 1), false, http.StatusMethodNotAllowed},
+		"another type":          {strings.Replace(head, "text/xml", "text/html", 1), false, http.StatusUnsupportedMediaType},
+		"a camera that is down": {head, true, http.StatusServiceUnavailable},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				l := newLab()
+				l.camera.down.Store(tc.down)
+				start, client := time.Now(), connect(t, l)()
+				var wg sync.WaitGroup
+				defer wg.Wait()
+				wg.Go(func() {
+					for _, part := range []string{tc.head + "Content-Length: 1000\r\n\r\n", request("Get", 990), strings.Repeat(" ", 10)} {
+						if _, err := io.WriteString(client, part); err != nil && err != io.ErrClosedPipe {
+							t.Error(err)
+						}
+						time.Sleep(15 * time.Second)
+					}
+				})
+				reply, err := http.ReadResponse(bufio.NewReader(client), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				plain(t, recorded(t, reply), tc.status)
+				if waited := time.Since(start); waited != 0 {
+					t.Errorf("the client is told after %v", waited)
+				}
+			})
+		})
+	}
 	logged.take()
 }

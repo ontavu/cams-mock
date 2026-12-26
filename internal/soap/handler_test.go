@@ -93,6 +93,16 @@ func TestNewHandler_Mistakes(t *testing.T) {
 	}
 }
 
+// The zero Limits have no place: a request would wait for one for ever.
+func TestLimits_NotMade(t *testing.T) {
+	defer func() {
+		if got := recover(); !strings.Contains(fmt.Sprint(got), "NewLimits") {
+			t.Errorf("the panic is %v", got)
+		}
+	}()
+	new(soap.Limits).NewHandler(&device{}, true)
+}
+
 type cutShort struct{}
 
 func (cutShort) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
@@ -481,7 +491,7 @@ func TestThen(t *testing.T) {
 type told struct {
 	*httptest.ResponseRecorder
 	events []string
-	broken bool // the reply cannot be sent
+	broken bool // nothing can be written
 }
 
 func (w *told) Write(p []byte) (int, error) {
@@ -508,13 +518,18 @@ func TestThen_Order(t *testing.T) {
 		reply     any
 		err       error
 		noDo      bool
+		pointer   bool // to a Then
+		left      bool // the context of the request is over
 		broken    bool
 		unflushed bool
 		events    []string
 		says      string // in the log, for a failure of ours
 	}{
 		"a reply":                      {reply: done{}, events: []string{"write", "flush", "do"}},
-		"a client that is gone":        {reply: done{}, broken: true, events: []string{"write", "flush", "do"}},
+		"a reply that is not written":  {reply: done{}, broken: true, events: []string{"write", "flush", "do"}},
+		"a client that has left":       {reply: done{}, left: true, events: []string{"write", "flush", "do"}},
+		"the same, nothing written":    {reply: done{}, left: true, broken: true, events: []string{"write", "flush", "do"}},
+		"a pointer to a Then":          {reply: done{}, pointer: true, events: []string{"write"}, says: "func()"},
 		"nothing to flush with":        {reply: done{}, unflushed: true, events: []string{"write", "do"}},
 		"a reply that cannot be made":  {reply: struct{ F func() }{}, events: []string{"write"}, says: "func()"},
 		"no reply":                     {events: []string{"write"}, says: "no element"},
@@ -528,14 +543,23 @@ func TestThen_Order(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			logged.take()
 			client := &told{ResponseRecorder: httptest.NewRecorder(), broken: tc.broken}
+			ctx, leave := context.WithCancel(t.Context())
+			defer leave()
 			h := open("Get", func(context.Context, *soap.Request) (any, error) {
 				then := soap.Then{Reply: tc.reply, Do: func() { client.events = append(client.events, "do") }}
 				if tc.noDo {
 					then.Do = nil
 				}
+				if tc.left {
+					leave()
+				}
+				if tc.pointer {
+					return &then, tc.err
+				}
 				return then, tc.err
 			})
 			post(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				r = r.WithContext(ctx)
 				if tc.unflushed {
 					h.ServeHTTP(unflushed{client}, r)
 					return
