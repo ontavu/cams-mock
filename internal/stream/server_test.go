@@ -1,0 +1,1737 @@
+// Copyright (c) 2022-2024 The authors (see the AUTHORS file)
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as
+// published by the Free Software Foundation, either version 3 of the
+// License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+package stream_test
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"os"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/bluenviron/gortsplib/v5"
+	"github.com/bluenviron/gortsplib/v5/pkg/auth"
+	"github.com/bluenviron/gortsplib/v5/pkg/base"
+	"github.com/bluenviron/gortsplib/v5/pkg/conn"
+	"github.com/bluenviron/gortsplib/v5/pkg/description"
+	"github.com/bluenviron/gortsplib/v5/pkg/format"
+	"github.com/bluenviron/gortsplib/v5/pkg/format/rtph264"
+	"github.com/bluenviron/gortsplib/v5/pkg/headers"
+	"github.com/bluenviron/mediacommon/v2/pkg/codecs/h264"
+	"github.com/ontavu/cams-go-utils/utils"
+	"github.com/ontavu/cams-mock/internal/camera"
+	"github.com/ontavu/cams-mock/internal/media"
+	"github.com/ontavu/cams-mock/internal/stream"
+	"github.com/ontavu/cams-mock/internal/uuid"
+	"github.com/pion/rtp"
+)
+
+const (
+	password = "s3cr3t-pa55word"
+	ms       = time.Millisecond
+
+	// patience is how long a test waits for what has to come.
+	patience = 10 * time.Second
+)
+
+var admin = camera.User{Name: "admin", Password: password, Level: camera.LevelAdministrator}
+
+// printed is what the standard logger gets, from the library.
+var printed stream.Lines
+
+func TestMain(m *testing.M) {
+	utils.Logger = utils.Logger.Output(&stream.Log)
+	log.SetOutput(&printed)
+	os.Exit(m.Run())
+}
+
+var builtins = sync.OnceValues(func() (*media.Library, error) { return media.NewLibrary(nil) })
+
+func library(t testing.TB) *media.Library {
+	t.Helper()
+	l, err := builtins()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return l
+}
+
+func builtin(t testing.TB, name string) *media.Clip {
+	t.Helper()
+	clip, ok := library(t).Clip(name)
+	if !ok {
+		t.Fatalf("no clip %s", name)
+	}
+	return clip
+}
+
+// The profiles of the cameras here, by the variants of a built-in clip.
+const (
+	hd    = "hd"    // H.264, 720p
+	sd    = "sd"    // H.264, 360p
+	hevc  = "hevc"  // H.265, 360p
+	mjpeg = "mjpeg" // 360p
+)
+
+var profiles = []string{hd, sd, hevc, mjpeg}
+
+// cameras counts those made, for each to have a name of its own in the log.
+var cameras atomic.Int64
+
+// newSource makes a camera that plays a clip, with a tone unless its codec is
+// empty.
+func newSource(t testing.TB, clip *media.Clip, tone media.Codec) stream.Source {
+	t.Helper()
+	source := stream.Source{Clip: clip}
+	spec := camera.Spec{
+		Name:     fmt.Sprintf("lab-%d", cameras.Add(1)),
+		Host:     "127.0.0.1",
+		UUID:     uuid.UUID("0f0e0d0c-0b0a-4908-8706-3f12abcdef01"),
+		HTTPPort: 8081,
+		RTSPPort: 8554,
+		Users:    []camera.User{admin},
+		Version:  "v1.2.3",
+	}
+	for i, track := range clip.Video {
+		mode := modeOf(track)
+		spec.Modes = append(spec.Modes, mode)
+		spec.Profiles = append(spec.Profiles, camera.ProfileSpec{Name: profiles[i], Mode: mode})
+	}
+	if tone != "" {
+		source.Tone = library(t).Tone(tone)
+		spec.Audio = audioOf(source.Tone)
+	}
+	var err error
+	if source.Camera, err = camera.New(spec); err != nil {
+		t.Fatal(err)
+	}
+	return source
+}
+
+func modeOf(track *media.Track) camera.VideoMode {
+	mode := camera.VideoMode{Codec: camera.Codec(track.Codec), Width: track.Width, Height: track.Height,
+		FPS: track.FPS, GOP: 25}
+	if mode.Codec == camera.H264 {
+		mode.Profile = "Main" // whatever it is, for the camera wants one
+	}
+	return mode
+}
+
+func audioOf(tone *media.Track) camera.AudioMode {
+	return camera.AudioMode{Codec: camera.Codec(tone.Codec), SampleRate: tone.SampleRate, Channels: 1, Bitrate: 64}
+}
+
+// retimed is a clip of the first frames of a track, one for each interval.
+func retimed(track *media.Track, n int, interval time.Duration) *media.Track {
+	other := *track
+	other.Frames = slices.Clone(track.Frames[:n])
+	for i := range other.Frames {
+		other.Frames[i].At = time.Duration(i) * interval
+	}
+	other.Length = time.Duration(n) * interval
+	other.FPS = float64(time.Second) / float64(interval)
+	return &other
+}
+
+// server is a server that listens on loopback, until the test ends.
+type server struct {
+	*stream.Server
+	host string
+}
+
+// setting is how a server is made.
+type setting struct {
+	stream.Options
+	prepare func(*stream.Server) // may be nil
+	fails   bool                 // it ends by itself, and the test calls Wait
+}
+
+var open = setting{Options: stream.Options{NoAuth: true}}
+
+func serve(t testing.TB, with setting, sources ...stream.Source) *server {
+	t.Helper()
+	with.Host = "127.0.0.1"
+	var err error
+	// A port found free may be taken by another test before it is listened on.
+	for range 20 {
+		with.RTSPPort, with.RTPPort = freePorts(t)
+		var s *stream.Server
+		if s, err = stream.New(with.Options, sources); err != nil {
+			t.Fatal(err)
+		}
+		if with.prepare != nil {
+			with.prepare(s)
+		}
+		if err = s.Start(); errors.Is(err, syscall.EADDRINUSE) {
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			s.Close()
+			if err := s.Wait(); err != nil && !with.fails {
+				t.Errorf("Wait after Close: %v", err)
+			}
+		})
+		return &server{s, net.JoinHostPort(with.Host, strconv.Itoa(with.RTSPPort))}
+	}
+	t.Fatal(err)
+	return nil
+}
+
+// freePorts finds a free port of TCP, and an even one of UDP followed by a free
+// one.
+func freePorts(t testing.TB) (rtsp, rtp int) {
+	t.Helper()
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeIt(t, ln)
+	for range 100 {
+		first := listenUDP(t, 0)
+		defer closeIt(t, first)
+		port := first.LocalAddr().(*net.UDPAddr).Port
+		if port%2 != 0 {
+			continue
+		}
+		if second, err := net.ListenPacket("udp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(port+1))); err == nil {
+			defer closeIt(t, second)
+			return ln.Addr().(*net.TCPAddr).Port, port
+		}
+	}
+	t.Fatal("no two ports of UDP that follow each other")
+	return 0, 0
+}
+
+func listenUDP(t testing.TB, port int) net.PacketConn {
+	t.Helper()
+	pc, err := net.ListenPacket("udp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pc
+}
+
+func closeIt(t testing.TB, c io.Closer) {
+	t.Helper()
+	if err := c.Close(); err != nil {
+		t.Error(err)
+	}
+}
+
+// url is the address of a stream, with the credential of its user.
+func (s *server) url(source stream.Source, profile string) string {
+	return fmt.Sprintf("rtsp://%s:%s@%s/%s/%s", admin.Name, password, s.host, source.Camera.Name(), profile)
+}
+
+func parseURL(t testing.TB, address string) *base.URL {
+	t.Helper()
+	u, err := base.ParseURL(address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return u
+}
+
+// eventually waits until a condition is true.
+func eventually(t testing.TB, what string, condition func() bool) {
+	t.Helper()
+	for end := time.Now().Add(patience); !condition(); time.Sleep(ms) {
+		if time.Now().After(end) {
+			t.Fatalf("not after %v: %s", patience, what)
+		}
+	}
+}
+
+// viewer is a client that plays a stream.
+type viewer struct {
+	*gortsplib.Client
+	t       testing.TB
+	desc    *description.Session
+	packets []chan *rtp.Packet // of each media
+	h264    *rtph264.Decoder   // of the pictures, since the first call of picture
+}
+
+func byTCP(c *gortsplib.Client) { c.Protocol = new(gortsplib.ProtocolTCP) }
+func byUDP(c *gortsplib.Client) { c.Protocol = new(gortsplib.ProtocolUDP) }
+
+func byHTTP(c *gortsplib.Client) { c.Tunnel = gortsplib.TunnelHTTP }
+
+// tryWatch connects a viewer, which leaves at the end of the test.
+func tryWatch(t testing.TB, address string, change ...func(*gortsplib.Client)) (*viewer, error) {
+	t.Helper()
+	u := parseURL(t, address)
+	c := &gortsplib.Client{
+		Scheme:            u.Scheme,
+		Host:              u.Host,
+		OnPacketsLost:     func(n uint64) { t.Errorf("the viewer of %s lost %d packets", u.Path, n) },
+		OnDecodeError:     func(err error) { t.Errorf("the viewer of %s: %v", u.Path, err) },
+		OnTransportSwitch: func(err error) { t.Errorf("the viewer of %s: %v", u.Path, err) },
+	}
+	for _, f := range change {
+		f(c)
+	}
+	if err := c.Start(); err != nil {
+		return nil, err
+	}
+	t.Cleanup(c.Close)
+	desc, _, err := c.Describe(u)
+	if err != nil {
+		return nil, fmt.Errorf("DESCRIBE: %w", err)
+	}
+	if err := c.SetupAll(desc.BaseURL, desc.Medias); err != nil {
+		return nil, fmt.Errorf("SETUP: %w", err)
+	}
+	v := &viewer{Client: c, t: t, desc: desc}
+	for _, m := range desc.Medias {
+		packets := make(chan *rtp.Packet, 1<<14)
+		v.packets = append(v.packets, packets)
+		c.OnPacketRTP(m, m.Formats[0], func(p *rtp.Packet) { packets <- p })
+	}
+	if _, err := c.Play(nil); err != nil {
+		return nil, fmt.Errorf("PLAY: %w", err)
+	}
+	return v, nil
+}
+
+func watch(t testing.TB, address string, change ...func(*gortsplib.Client)) *viewer {
+	t.Helper()
+	v, err := tryWatch(t, address, change...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+
+// next is the next packet of a media.
+func (v *viewer) next(media int) *rtp.Packet {
+	v.t.Helper()
+	select {
+	case p := <-v.packets[media]:
+		return p
+	case <-time.After(patience):
+		v.t.Fatalf("no packet of media %d in %v", media, patience)
+		return nil
+	}
+}
+
+// ended waits until the server ends the session.
+func (v *viewer) ended() {
+	v.t.Helper()
+	ended := make(chan error, 1)
+	go func() { ended <- v.Wait() }()
+	select {
+	case <-ended:
+	case <-time.After(patience):
+		v.t.Fatalf("the session goes on after %v", patience)
+	}
+}
+
+// picture is the next whole picture of H.264, without the parameter sets.
+func (v *viewer) picture() (units, params [][]byte, timestamp uint32) {
+	v.t.Helper()
+	if v.h264 == nil {
+		var err error
+		if v.h264, err = v.desc.Medias[0].Formats[0].(*format.H264).CreateDecoder(); err != nil {
+			v.t.Fatal(err)
+		}
+		// The session may begin in the middle of a picture.
+		for !v.next(0).Marker {
+		}
+	}
+	for {
+		p := v.next(0)
+		units, err := v.h264.Decode(p)
+		if err != nil {
+			continue
+		}
+		first := slices.IndexFunc(units, func(u []byte) bool {
+			kind := h264.NALUType(u[0] & 0x1f)
+			return kind != h264.NALUTypeSPS && kind != h264.NALUTypePPS
+		})
+		return units[first:], units[:first], p.Timestamp
+	}
+}
+
+// place finds a picture that is once in the track, and gives its number and its
+// timestamp.
+func (v *viewer) place(track *media.Track) (frame int, timestamp uint32) {
+	v.t.Helper()
+	for {
+		units, _, timestamp := v.picture()
+		var found []int
+		for i := range track.Frames {
+			if slices.EqualFunc(units, unitsOf(v.t, track.Payload(i)), bytes.Equal) {
+				found = append(found, i)
+			}
+		}
+		if len(found) == 0 {
+			v.t.Fatal("a picture that is not in the clip")
+		}
+		if len(found) == 1 {
+			return found[0], timestamp
+		}
+	}
+}
+
+func unitsOf(t testing.TB, payload []byte) [][]byte {
+	t.Helper()
+	var units h264.AVCC
+	if err := units.Unmarshal(payload); err != nil {
+		t.Fatal(err)
+	}
+	return units
+}
+
+// raw is a connection that says what a test wants, one request after the other.
+type raw struct {
+	net.Conn
+	t       testing.TB
+	conn    *conn.Conn
+	seq     int
+	session string
+	login   *auth.Sender             // nil without a credential
+	frames  []*base.InterleavedFrame // read while waiting for a response
+}
+
+func dial(t testing.TB, s *server) *raw {
+	t.Helper()
+	c, err := net.Dial("tcp4", s.host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := c.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			t.Error(err)
+		}
+	})
+	if err := c.SetDeadline(time.Now().Add(patience)); err != nil {
+		t.Fatal(err)
+	}
+	return &raw{Conn: c, t: t, conn: conn.NewConn(bufio.NewReader(c), c)}
+}
+
+func (r *raw) try(method base.Method, address string, header base.Header) (*base.Response, error) {
+	r.t.Helper()
+	r.seq++
+	req := &base.Request{Method: method, URL: parseURL(r.t, address), Header: base.Header{
+		"CSeq": {strconv.Itoa(r.seq)},
+	}}
+	if r.session != "" {
+		req.Header["Session"] = base.HeaderValue{r.session}
+	}
+	for k, v := range header {
+		req.Header[k] = v
+	}
+	if r.login != nil {
+		r.login.AddAuthorization(req)
+	}
+	if err := r.conn.WriteRequest(req); err != nil {
+		return nil, err
+	}
+	for {
+		what, err := r.conn.Read()
+		if err != nil {
+			return nil, err
+		}
+		switch what := what.(type) {
+		case *base.Response:
+			var session headers.Session
+			if v, ok := what.Header["Session"]; ok {
+				if err := session.Unmarshal(v); err != nil {
+					r.t.Fatal(err)
+				}
+				r.session = session.Session
+			}
+			return what, nil
+		case *base.InterleavedFrame:
+			r.keep(what)
+		}
+	}
+}
+
+func (r *raw) keep(f *base.InterleavedFrame) {
+	r.frames = append(r.frames, &base.InterleavedFrame{Channel: f.Channel, Payload: slices.Clone(f.Payload)})
+}
+
+// frame is the next frame of a channel.
+func (r *raw) frame(channel int) []byte {
+	r.t.Helper()
+	for {
+		for i, f := range r.frames {
+			if f.Channel == channel {
+				r.frames = slices.Delete(r.frames, i, i+1)
+				return f.Payload
+			}
+		}
+		f, err := r.conn.ReadInterleavedFrame()
+		if err != nil {
+			r.t.Fatal(err)
+		}
+		r.keep(f)
+	}
+}
+
+// do makes a request that has to be answered with a status.
+func (r *raw) do(want base.StatusCode, method base.Method, address string, header base.Header) *base.Response {
+	r.t.Helper()
+	res, err := r.try(method, address, header)
+	if err != nil {
+		r.t.Fatalf("%s: %v", method, err)
+	}
+	if res.StatusCode != want {
+		r.t.Fatalf("%s: status %d, want %d", method, res.StatusCode, want)
+	}
+	return res
+}
+
+func interleaved(track int) base.Header {
+	return base.Header{"Transport": {fmt.Sprintf("RTP/AVP/TCP;unicast;interleaved=%d-%d", 2*track, 2*track+1)}}
+}
+
+// setup asks for a track of a stream, by TCP.
+func (r *raw) setup(want base.StatusCode, address string, track int) *base.Response {
+	r.t.Helper()
+	return r.do(want, base.Setup, fmt.Sprintf("%s/trackID=%d", address, track), interleaved(track))
+}
+
+// authenticate has the requests that follow carry a credential.
+func (r *raw) authenticate(address, name, password string) {
+	r.t.Helper()
+	res := r.do(base.StatusUnauthorized, base.Describe, address, nil)
+	r.login = &auth.Sender{WWWAuth: res.Header["WWW-Authenticate"], User: name, Pass: password}
+	if err := r.login.Initialize(); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+// closed fails the test unless the server closes the connection.
+func (r *raw) closed() {
+	r.t.Helper()
+	if _, err := io.Copy(io.Discard, r.Conn); err != nil && !errors.Is(err, syscall.ECONNRESET) {
+		r.t.Errorf("the connection stays open: %v", err)
+	}
+}
+
+// sinceEpoch is a time as the server counts it.
+func sinceEpoch(t time.Time) time.Duration { return time.Duration(t.UnixNano()) }
+
+// ticks is a time in units of the clock of the pictures, 90 kHz.
+func ticks(d time.Duration) uint32 {
+	return uint32(int64(d/time.Second)*90000 + int64(d%time.Second)*90000/int64(time.Second))
+}
+
+func TestPlayAcrossTheLoop(t *testing.T) {
+	clip := builtin(t, "test")
+	for _, test := range []struct {
+		profile string
+		step    uint32
+	}{{sd, 3600}, {hevc, 3600}, {mjpeg, 9000}} {
+		for name, transport := range map[string]func(*gortsplib.Client){"UDP": byUDP, "TCP": byTCP} {
+			t.Run(test.profile+" by "+name, func(t *testing.T) {
+				t.Parallel()
+				source := newSource(t, clip, "")
+				loop := sinceEpoch(time.Now()) + time.Second // when it ends
+				s := serve(t, setting{Options: stream.Options{
+					Offset: func(string) time.Duration { return -loop },
+				}}, source)
+				v := watch(t, s.url(source, test.profile), transport)
+				first := v.next(0)
+				if before := int32(ticks(loop) - first.Timestamp); before < 0 {
+					t.Skipf("the machine is too slow: the first packet comes %d ticks after the end of the loop", -before)
+				}
+				start := clip.Video[slices.Index(profiles, test.profile)].Payload(0)
+				looped := false
+				for last := first; int32(last.Timestamp-ticks(loop)) < 90000/2; {
+					p := v.next(0)
+					// The end of the first picture, in the last of its packets.
+					if d := int32(p.Timestamp - ticks(loop)); p.Marker && d >= -1 && d <= 1 {
+						looped = bytes.Contains(start, p.Payload[len(p.Payload)-16:])
+					}
+					if p.SequenceNumber != last.SequenceNumber+1 {
+						t.Fatalf("sequence number %d after %d", p.SequenceNumber, last.SequenceNumber)
+					}
+					if d := p.Timestamp - last.Timestamp; d != 0 && (d < test.step-1 || d > test.step+1) {
+						t.Fatalf("a step of %d ticks, want %d", int32(d), test.step)
+					}
+					last = p
+				}
+				if !looped {
+					t.Error("the clip does not begin again when it is due to")
+				}
+			})
+		}
+	}
+}
+
+// A viewer can begin at any key frame, with the SDP or without it.
+func TestParameterSetsReachTheViewer(t *testing.T) {
+	t.Parallel()
+	clip := builtin(t, "test")
+	source := newSource(t, clip, "")
+	s := serve(t, open, source)
+	for i, profile := range []string{hd, sd} {
+		v := watch(t, s.url(source, profile), byTCP)
+		f, ok := v.desc.Medias[0].Formats[0].(*format.H264)
+		if !ok || f.PayloadTyp != 96 || f.PacketizationMode != 1 {
+			t.Fatalf("%s: format %v", profile, v.desc.Medias[0].Formats[0])
+		}
+		want := clip.Video[i].Params
+		if !bytes.Equal(f.SPS, want[0]) || !bytes.Equal(f.PPS, want[1]) {
+			t.Errorf("%s: the SDP has other parameter sets than the clip", profile)
+		}
+		for {
+			units, params, _ := v.picture()
+			if key := h264.IsRandomAccess(units); key != (len(params) > 0) {
+				t.Fatalf("%s: %d parameter sets, key frame: %v", profile, len(params), key)
+			} else if !key {
+				continue
+			}
+			if !slices.EqualFunc(params, want, bytes.Equal) {
+				t.Errorf("%s: a key frame has other parameter sets than the clip", profile)
+			}
+			break
+		}
+	}
+	v := watch(t, s.url(source, hevc), byTCP)
+	f, want := v.desc.Medias[0].Formats[0].(*format.H265), clip.Video[2].Params
+	if f.PayloadTyp != 96 || !slices.EqualFunc([][]byte{f.VPS, f.SPS, f.PPS}, want, bytes.Equal) {
+		t.Errorf("H.265: payload type %d, or other parameter sets than the clip", f.PayloadTyp)
+	}
+}
+
+func TestSound(t *testing.T) {
+	for _, test := range []struct {
+		codec       media.Codec
+		payloadType uint8
+		clock       int
+		step        uint32
+	}{{media.PCMU, 0, 8000, 160}, {media.PCMA, 8, 8000, 160}, {media.AAC, 97, 16000, 1024}} {
+		t.Run(string(test.codec), func(t *testing.T) {
+			t.Parallel()
+			source := newSource(t, builtin(t, "bars"), test.codec)
+			now := sinceEpoch(time.Now()) // the start of the loop, for its end to be far
+			s := serve(t, setting{Options: stream.Options{
+				NoAuth: true,
+				Offset: func(string) time.Duration { return -now },
+			}}, source)
+			v := watch(t, s.url(source, sd), byTCP)
+			if len(v.desc.Medias) != 2 || v.desc.Medias[1].Type != description.MediaTypeAudio {
+				t.Fatalf("medias %v, want a video and an audio", v.desc.Medias)
+			}
+			f := v.desc.Medias[1].Formats[0]
+			if f.PayloadType() != test.payloadType || f.ClockRate() != test.clock {
+				t.Errorf("%s of type %d, want %d at %d Hz", f.RTPMap(), f.PayloadType(), test.payloadType, test.clock)
+			}
+			for last, n := v.next(1), 0; n < 5; n++ {
+				p := v.next(1)
+				if d := p.Timestamp - last.Timestamp; d != test.step {
+					t.Errorf("a step of %d ticks, want %d", d, test.step)
+				}
+				if !holds(source.Tone, p.Payload) {
+					t.Error("a packet of another sound")
+				}
+				last = p
+			}
+			v.next(0)
+
+			if err := source.Camera.Detach(hd, camera.SlotAudioEncoder); err != nil {
+				t.Fatal(err)
+			}
+			if v := watch(t, s.url(source, hd), byTCP); len(v.desc.Medias) != 1 {
+				t.Errorf("medias %v without an audio encoder, want the video", v.desc.Medias)
+			}
+		})
+	}
+	t.Run("none", func(t *testing.T) {
+		t.Parallel()
+		source := newSource(t, builtin(t, "bars"), "")
+		if v := watch(t, serve(t, open, source).url(source, sd), byTCP); len(v.desc.Medias) != 1 {
+			t.Errorf("medias %v, want the video", v.desc.Medias)
+		}
+	})
+}
+
+// holds tells whether a packet ends with a frame of a track.
+func holds(track *media.Track, packet []byte) bool {
+	for i := range track.Frames {
+		if bytes.HasSuffix(packet, track.Payload(i)) {
+			return true
+		}
+	}
+	return false
+}
+
+// A clip of the user's has a sound shorter than its picture: silence follows it.
+func TestSoundOfTheClip(t *testing.T) {
+	t.Parallel()
+	clip := *builtin(t, "bars")
+	clip.Audio = retimed(library(t).Tone(media.PCMU), 5, 20*ms)
+	source := newSource(t, &clip, media.PCMU)
+	source.Tone = clip.Audio
+	loop := sinceEpoch(time.Now()) + time.Second // when it begins
+	s := serve(t, setting{Options: stream.Options{
+		NoAuth: true,
+		Offset: func(string) time.Duration { return -loop },
+	}}, source)
+	v := watch(t, s.url(source, sd), byTCP)
+	if first := v.next(0); int32(first.Timestamp-ticks(loop)) > 0 {
+		t.Skip("the machine is too slow: the loop has begun")
+	}
+	for int32(v.next(0).Timestamp-ticks(loop)) < 90000/2 {
+	}
+	if n := len(v.packets[1]); n != 5 {
+		t.Errorf("%d packets of sound in half a second, want 5", n)
+	}
+}
+
+func TestThroughHTTP(t *testing.T) {
+	t.Parallel()
+	source := newSource(t, builtin(t, "test"), media.PCMU)
+	s := serve(t, setting{}, source)
+	v := watch(t, s.url(source, sd), byHTTP)
+	for range 10 {
+		v.next(0)
+		v.next(1)
+	}
+	// It holds two connections of TCP.
+	eventually(t, "two connections counted", func() bool { return s.Connections() == 2 })
+	v.Close()
+	eventually(t, "no connection counted", func() bool { return s.Connections() == 0 })
+}
+
+func TestLogin(t *testing.T) {
+	t.Parallel()
+	source := newSource(t, builtin(t, "test"), "")
+	guest := camera.User{Name: "guest", Password: "gu3st-pa55", Level: camera.LevelUser}
+	if err := source.Camera.CreateUsers([]camera.User{guest}); err != nil {
+		t.Fatal(err)
+	}
+	s := serve(t, setting{}, source)
+	address := s.url(source, sd)
+
+	// Without a credential, the connection stays open for one: with digest and
+	// MD5 alone, ONVIF Core section 5.12.1.
+	r := dial(t, s)
+	r.setup(base.StatusUnauthorized, address, 0)
+	challenges := r.do(base.StatusUnauthorized, base.Describe, address, nil).Header["WWW-Authenticate"]
+	if len(challenges) != 1 {
+		t.Fatalf("challenges %v, want one", challenges)
+	}
+	var challenge headers.Authenticate
+	if err := challenge.Unmarshal(challenges); err != nil {
+		t.Fatal(err)
+	}
+	if challenge.Method != headers.AuthMethodDigest || challenge.Nonce == "" ||
+		challenge.Algorithm == nil || *challenge.Algorithm != headers.AuthAlgorithmMD5 {
+		t.Errorf("challenge %v, want a digest of MD5 with a nonce", challenges)
+	}
+
+	for _, user := range []camera.User{admin, guest} {
+		r := dial(t, s)
+		r.authenticate(address, user.Name, user.Password)
+		r.do(base.StatusOK, base.Describe, address, nil)
+		r.setup(base.StatusOK, address, 0)
+		r.do(base.StatusOK, base.Play, address, nil)
+		r.frame(0)
+	}
+	for _, user := range []camera.User{
+		{Name: admin.Name, Password: "wrong"},
+		{Name: admin.Name},
+		{Name: admin.Name, Password: guest.Password},
+		{Name: "stranger", Password: password},
+		{Name: "nobody"}, // the name that stands in for an unknown one
+	} {
+		r := dial(t, s)
+		r.authenticate(address, user.Name, user.Password)
+		r.do(base.StatusUnauthorized, base.Describe, address, nil)
+		r.closed()
+		r = dial(t, s)
+		r.authenticate(address, user.Name, user.Password)
+		r.setup(base.StatusUnauthorized, address, 0)
+		r.closed()
+	}
+	basic := headers.Authorization{Method: headers.AuthMethodBasic, Username: admin.Name, BasicPass: password}
+	dial(t, s).do(base.StatusUnauthorized, base.Describe, address, base.Header{"Authorization": basic.Marshal()})
+
+	free := serve(t, open, source)
+	watch(t, "rtsp://"+free.host+"/"+source.Camera.Name()+"/"+sd, byTCP).next(0)
+}
+
+// In the order of the checks: what is asked for that nobody offers, the camera,
+// whether it is up, the credential, the profile.
+func TestRefusals(t *testing.T) {
+	t.Parallel()
+	up, down := newSource(t, builtin(t, "test"), ""), newSource(t, builtin(t, "test"), "")
+	down.Camera.Reboot() // for ever, since nobody runs it
+	if _, err := up.Camera.CreateProfile("empty", "empty"); err != nil {
+		t.Fatal(err)
+	}
+	s := serve(t, setting{}, up, down)
+	name := up.Camera.Name()
+	backChannel := base.Header{"Require": {"www.onvif.org/ver20/backchannel"}}
+	for _, test := range []struct {
+		path   string
+		login  bool
+		header base.Header
+		want   base.StatusCode
+	}{
+		{"/nobody/sd", false, backChannel, base.StatusOptionNotSupported},
+		{"/" + name + "/sd", true, backChannel, base.StatusOptionNotSupported},
+		{"/nobody/sd", false, nil, base.StatusNotFound},
+		{"/", false, nil, base.StatusNotFound},
+		{"/" + name, false, nil, base.StatusNotFound},
+		{"//" + name + "/sd", false, nil, base.StatusNotFound},
+		{"//" + name, false, nil, base.StatusNotFound},
+		{"/" + name + "/sd/more", false, nil, base.StatusNotFound},
+		{"/" + down.Camera.Name() + "/sd", false, nil, base.StatusServiceUnavailable},
+		{"/" + down.Camera.Name() + "/sd", true, nil, base.StatusServiceUnavailable},
+		{"/" + name + "/nothing", false, nil, base.StatusUnauthorized},
+		{"/" + name + "/nothing", true, nil, base.StatusNotFound},
+		{"/" + name + "/empty", true, nil, base.StatusNotFound},
+		{"/" + name + "/sd", true, nil, base.StatusOK},
+		{"/" + name + "/sd?profile=nothing", true, nil, base.StatusOK},
+	} {
+		for _, method := range []base.Method{base.Describe, base.Setup} {
+			r := dial(t, s)
+			if test.login {
+				r.authenticate(s.url(up, sd), admin.Name, password)
+			}
+			header := base.Header{}
+			for k, v := range test.header {
+				header[k] = v
+			}
+			address := "rtsp://" + s.host + test.path
+			if method == base.Setup {
+				address += "/trackID=0"
+				header["Transport"] = interleaved(0)["Transport"]
+			}
+			res := r.do(test.want, method, address, header)
+			if got := res.Header["Unsupported"]; !slices.Equal(got, test.header["Require"]) {
+				t.Errorf("%s %s: Unsupported is %v", method, test.path, got)
+			}
+			// The connection stays open.
+			r.login = nil
+			r.do(base.StatusNotFound, base.Describe, "rtsp://"+s.host+"/nobody/sd", nil)
+		}
+	}
+	// It may go down once a request is let in.
+	if status := s.Open(down.Camera.Name(), sd); status != base.StatusServiceUnavailable {
+		t.Errorf("the stream of a camera that is down: status %d, want 503", status)
+	}
+	if its, all := s.Sessions(down.Camera.Name()); its != 0 || all > 4 {
+		t.Errorf("%d sessions of the camera that is down, %d of all, want 4 at most", its, all)
+	}
+}
+
+func TestSessionsOfACamera(t *testing.T) {
+	t.Parallel()
+	source := newSource(t, builtin(t, "bars"), media.PCMU)
+	s := serve(t, open, source)
+	address := s.url(source, sd)
+	var sessions []*raw
+	for range stream.MaxSessionsPerCamera {
+		r := dial(t, s)
+		r.setup(base.StatusOK, address, 0)
+		sessions = append(sessions, r)
+	}
+	late := dial(t, s)
+	late.setup(base.StatusNotEnoughBandwidth, address, 0)
+	late.setup(base.StatusNotEnoughBandwidth, s.url(source, hd), 0)
+	late.do(base.StatusOK, base.Describe, address, nil)
+	sessions[3].setup(base.StatusOK, address, 1) // the limits are for new sessions
+
+	leave := []func(){
+		func() { sessions[0].do(base.StatusOK, base.Teardown, address, nil) },
+		func() { closeIt(t, sessions[1].Conn) }, // no TEARDOWN: as if it was cut
+		func() {
+			sessions[2].do(base.StatusOK, base.Play, address, nil)
+			closeIt(t, sessions[2].Conn)
+		},
+	}
+	for i, f := range leave {
+		f()
+		eventually(t, "a place for another", func() bool {
+			res, err := late.try(base.Setup, address+"/trackID=0", interleaved(0))
+			if err != nil {
+				t.Fatal(err)
+			}
+			return res.StatusCode == base.StatusOK
+		})
+		late = dial(t, s)
+		late.setup(base.StatusNotEnoughBandwidth, address, 0)
+		if its, all := s.Sessions(source.Camera.Name()); its != stream.MaxSessionsPerCamera || all != its {
+			t.Errorf("after %d left: %d sessions of the camera, %d of all", i+1, its, all)
+		}
+	}
+}
+
+// RFC 2326 section 3.4: a session may be that of two connections. When the
+// library refuses what was granted, for there is no such track, it closes one of
+// them alone.
+func TestSessionOfTwoConnections(t *testing.T) {
+	t.Parallel()
+	source, other := newSource(t, builtin(t, "bars"), ""), newSource(t, builtin(t, "bars"), "")
+	s := serve(t, open, source, other)
+	one, two := dial(t, s), dial(t, s)
+	one.setup(base.StatusNotFound, s.url(source, "nothing"), 0)
+	two.session = one.session
+	two.setup(base.StatusNotFound, s.url(source, "nothing"), 0)
+	one.setup(base.StatusBadRequest, s.url(source, sd), 9)
+	one.closed()
+
+	two.setup(base.StatusNotFound, s.url(source, "nothing"), 0)
+	two.setup(base.StatusOK, s.url(other, sd), 0)
+	if its, all := s.Sessions(source.Camera.Name()); its != 0 || all != 1 {
+		t.Errorf("%d sessions of the camera that nobody watches, %d of all, want 0 and 1", its, all)
+	}
+	if its, _ := s.Sessions(other.Camera.Name()); its != 1 {
+		t.Errorf("%d sessions of the other camera, want 1", its)
+	}
+	two.do(base.StatusOK, base.Teardown, s.url(other, sd), nil)
+	eventually(t, "the place given back", func() bool { _, all := s.Sessions(other.Camera.Name()); return all == 0 })
+}
+
+func TestSessionsOfTheProcess(t *testing.T) {
+	t.Parallel()
+	var sources []stream.Source
+	for range stream.MaxSessions/stream.MaxSessionsPerCamera + 1 {
+		sources = append(sources, newSource(t, builtin(t, "bars"), ""))
+	}
+	s := serve(t, open, sources...)
+	var first *raw
+	for i := range stream.MaxSessions {
+		r := dial(t, s)
+		r.setup(base.StatusOK, s.url(sources[i/stream.MaxSessionsPerCamera], mjpeg), 0)
+		if first == nil {
+			first = r
+		}
+	}
+	idle := sources[len(sources)-1]
+	late := dial(t, s)
+	late.setup(base.StatusNotEnoughBandwidth, s.url(idle, mjpeg), 0)
+	closeIt(t, first.Conn)
+	eventually(t, "a place for another", func() bool {
+		res, err := late.try(base.Setup, s.url(idle, mjpeg)+"/trackID=0", interleaved(0))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.StatusCode == base.StatusOK
+	})
+}
+
+// RFC 2326 section 1.1: the session is not that of a connection. By UDP, a
+// viewer whose connection is cut keeps its place until it times out.
+func TestCutViewerByUDP(t *testing.T) {
+	t.Parallel()
+	source := newSource(t, builtin(t, "bars"), "")
+	with := open
+	with.prepare = func(s *stream.Server) { s.SetIdleTimeout(time.Second) }
+	s := serve(t, with, source)
+	name := source.Camera.Name()
+
+	pc := listenUDP(t, 0)
+	defer closeIt(t, pc)
+	port := pc.LocalAddr().(*net.UDPAddr).Port
+	r := dial(t, s)
+	r.do(base.StatusOK, base.Setup, s.url(source, sd)+"/trackID=0", base.Header{
+		"Transport": {fmt.Sprintf("RTP/AVP;unicast;client_port=%d-%d", port, port+1)},
+	})
+	r.do(base.StatusOK, base.Play, s.url(source, sd), nil)
+	closeIt(t, r.Conn)
+	eventually(t, "the connection closed", func() bool { return s.Connections() == 0 })
+	if its, _ := s.Sessions(name); its != 1 || !s.Playing(name, sd) {
+		t.Errorf("%d sessions once the connection is cut, playing: %v", its, s.Playing(name, sd))
+	}
+	eventually(t, "the place given back", func() bool {
+		its, _ := s.Sessions(name)
+		return its == 0 && !s.Playing(name, sd)
+	})
+}
+
+func TestConnections(t *testing.T) {
+	t.Parallel()
+	source := newSource(t, builtin(t, "bars"), "")
+	s := serve(t, open, source)
+	refusals := func() (n int) {
+		for _, line := range stream.Log.Of("") {
+			if strings.Contains(line.Message, "connection") {
+				n++
+			}
+		}
+		return n
+	}
+	before := refusals()
+	var all []*raw
+	for range stream.MaxConnections {
+		all = append(all, dial(t, s))
+	}
+	eventually(t, "every connection counted", func() bool { return s.Connections() == stream.MaxConnections })
+	for range 10 {
+		dial(t, s).closed()
+	}
+	// The client sees the end of a connection before the server is told of it.
+	eventually(t, "the refused connections given back", func() bool {
+		return s.Connections() == stream.MaxConnections && refusals() > before
+	})
+	if n := refusals() - before; n != 1 {
+		t.Errorf("%d lines in the log for 10 connections refused, want 1", n)
+	}
+	all[0].do(base.StatusOK, base.Describe, s.url(source, sd), nil)
+	closeIt(t, all[0].Conn)
+	eventually(t, "a place for another", func() bool { return s.Connections() < stream.MaxConnections })
+	dial(t, s).do(base.StatusOK, base.Describe, s.url(source, sd), nil)
+}
+
+// Linux would let the buffer of a connection grow to 4 MB for a viewer who
+// stops reading.
+func TestWriteBufferIsBounded(t *testing.T) {
+	t.Parallel()
+	accepted := make(chan net.Conn, 1)
+	with := open
+	with.prepare = func(s *stream.Server) {
+		s.SetListen(func(network, address string) (net.Listener, error) {
+			ln, err := net.Listen(network, address)
+			return spy{ln, accepted}, err
+		})
+	}
+	source := newSource(t, builtin(t, "bars"), "")
+	s := serve(t, with, source)
+	r := dial(t, s)
+	r.do(base.StatusOK, base.Describe, s.url(source, sd), nil)
+	reference := r.Conn.(*net.TCPConn)
+	if err := reference.SetWriteBuffer(256 << 10); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := writeBuffer(t, (<-accepted).(*net.TCPConn)), writeBuffer(t, reference); got != want {
+		t.Errorf("a write buffer of %d bytes, want %d", got, want)
+	}
+}
+
+// spy is a listener that shows the connections it accepts.
+type spy struct {
+	net.Listener
+	accepted chan net.Conn
+}
+
+func (l spy) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err == nil {
+		l.accepted <- c
+	}
+	return c, err
+}
+
+func writeBuffer(t testing.TB, c *net.TCPConn) (size int) {
+	t.Helper()
+	fd, err := c.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var failed error
+	if err := fd.Control(func(fd uintptr) {
+		size, failed = syscall.GetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_SNDBUF)
+	}); err != nil || failed != nil {
+		t.Fatal(err, failed)
+	}
+	return size
+}
+
+func TestPositions(t *testing.T) {
+	t.Parallel()
+	clip := builtin(t, "test")
+	one, other := newSource(t, clip, ""), newSource(t, clip, "")
+	track := clip.Video[1]
+	// How far a viewer is from another, in ticks: zero when they saw the same
+	// clip from the same start.
+	const loop = 10 * 90000
+	apart := func(a, b *viewer) uint32 {
+		i, when := a.place(track)
+		j, then := b.place(track)
+		media := int64(ticks(track.Frames[j].At)) - int64(ticks(track.Frames[i].At))
+		return uint32(((int64(int32(then-when))-media)%loop + loop) % loop)
+	}
+	const near = 90 // a millisecond
+	s := serve(t, setting{}, one, other)
+	a, b := watch(t, s.url(one, sd), byTCP), watch(t, s.url(other, sd), byTCP)
+	if d := apart(a, b); d < near || d > loop-near {
+		t.Errorf("two cameras are at the same position, %d ticks apart", d)
+	}
+	restarted := serve(t, setting{}, one)
+	if d := apart(a, watch(t, restarted.url(one, sd), byTCP)); d > near && d < loop-near {
+		t.Errorf("a camera is %d ticks away after a restart", d)
+	}
+}
+
+func TestSynchronize(t *testing.T) {
+	t.Parallel()
+	source := newSource(t, builtin(t, "test"), media.AAC)
+	now := sinceEpoch(time.Now()) // the start of the loops, for their ends to be far
+	s := serve(t, setting{Options: stream.Options{
+		NoAuth: true,
+		Offset: func(string) time.Duration { return -now },
+	}}, source)
+	name := source.Camera.Name()
+	dial(t, s).do(base.StatusOK, base.Describe, s.url(source, sd), nil)
+	s.Synchronize(name, sd) // nobody watches
+	s.Synchronize(name, "nothing")
+	s.Synchronize("nobody", sd)
+	v := watch(t, s.url(source, sd), byTCP)
+	key := func(limit int) {
+		t.Helper()
+		for range limit {
+			if units, _, _ := v.picture(); h264.IsRandomAccess(units) {
+				return
+			}
+		}
+		t.Fatalf("no key frame in %d pictures", limit)
+	}
+	key(30)
+	// The next one is over 20 pictures away. A jump of 24, as from here, would
+	// last 15 frames of the tone, and hide that it jumps too.
+	v.picture()
+	v.picture()
+	s.Synchronize(name, sd)
+	key(4)
+	key(30)
+	// A tone is not the sound of the picture, and goes on.
+	for last := v.next(1); len(v.packets[1]) > 0; {
+		p := v.next(1)
+		if d := p.Timestamp - last.Timestamp; d != 1024 {
+			t.Errorf("a step of %d ticks in the tone, want 1024", int32(d))
+		}
+		last = p
+	}
+}
+
+// fast is a clip of 1500 packets a second, in which a loss comes soon. Its last
+// two variants differ by their rate.
+func fast(t testing.TB) *media.Clip {
+	t.Helper()
+	clip := *builtin(t, "test2")
+	jpeg := clip.Video[3]
+	clip.Video = []*media.Track{clip.Video[0], clip.Video[1], retimed(jpeg, 100, 8*ms), retimed(jpeg, 100, 7*ms)}
+	return &clip
+}
+
+// stuck is a viewer who asks for a stream, and reads nothing of it.
+func stuck(t testing.TB, s *server, address string) *raw {
+	t.Helper()
+	r := dial(t, s)
+	if err := r.Conn.(*net.TCPConn).SetReadBuffer(4 << 10); err != nil {
+		t.Fatal(err)
+	}
+	r.setup(base.StatusOK, address, 0)
+	r.do(base.StatusOK, base.Play, address, nil)
+	return r
+}
+
+func losses(source stream.Source) (lines int, lost uint64) {
+	for _, line := range stream.Log.Of(source.Camera.Name()) {
+		if line.Level == "warn" {
+			lines++
+			lost += line.Count
+		}
+	}
+	return lines, lost
+}
+
+func smallBuffers(s *stream.Server) { s.SetWriteBuffer(4 << 10) }
+
+func TestSlowViewer(t *testing.T) {
+	t.Parallel()
+	source := newSource(t, fast(t), "")
+	with := open
+	with.prepare = smallBuffers
+	s := serve(t, with, source)
+	address := s.url(source, mjpeg)
+	good := watch(t, address, byTCP)
+	slow := stuck(t, s, address)
+	eventually(t, "the loss in the log", func() bool { lines, _ := losses(source); return lines > 0 })
+
+	// The other loses nothing, and the player needs no lock of ours: a change of
+	// the camera would else wait for it, and it for the change.
+	last := good.next(0)
+	see := func(n int) {
+		for range n {
+			p := good.next(0)
+			if p.SequenceNumber != last.SequenceNumber+1 {
+				t.Fatalf("sequence number %d after %d", p.SequenceNumber, last.SequenceNumber)
+			}
+			last = p
+		}
+	}
+	see(len(good.packets[0]))
+	s.Locked(func() { see(500) })
+
+	if lines, _ := losses(source); lines != 1 {
+		t.Errorf("%d lines in the log, want 1 in ten seconds", lines)
+	}
+	closeIt(t, slow.Conn)
+	eventually(t, "the end of the session in the log", func() bool {
+		return slices.ContainsFunc(stream.Log.Of(source.Camera.Name()), func(l stream.Line) bool {
+			return l.Address == slow.LocalAddr().String() && strings.Contains(l.Message, "ended")
+		})
+	})
+	if lines, lost := losses(source); lines != 2 || lost < 100 {
+		t.Errorf("%d packets lost in %d lines of the log, want more in 2", lost, lines)
+	}
+}
+
+// A change of the camera closes what is written to at that moment, with viewers
+// who lose packets.
+func TestChangeWhileLosing(t *testing.T) {
+	t.Parallel()
+	source := newSource(t, fast(t), "")
+	with := open
+	with.prepare = smallBuffers
+	s := serve(t, with, source)
+	encoder := source.Camera.VideoEncoders()[3]
+	modes := source.Camera.VideoModes()[2:]
+	for i := range 6 {
+		stuck(t, s, s.url(source, mjpeg))
+		eventually(t, "a loss", func() bool { return s.Losses(source.Camera.Name()) > 0 })
+		done := make(chan error, 1)
+		go func() {
+			encoder.Mode = modes[i%2]
+			encoder.FrameRate = encoder.Mode.MaxFrameRate()
+			done <- source.Camera.SetVideoEncoder(encoder)
+		}()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(patience):
+			t.Fatal("the change and the player wait for each other")
+		}
+		eventually(t, "the session ended, though its viewer reads nothing", func() bool {
+			its, _ := s.Sessions(source.Camera.Name())
+			return its == 0
+		})
+	}
+}
+
+func TestChangeEndsTheSessions(t *testing.T) {
+	t.Parallel()
+	clip := builtin(t, "test")
+	source, other := newSource(t, clip, ""), newSource(t, clip, "")
+	s := serve(t, setting{}, source, other)
+	name := source.Camera.Name()
+	tcp, udp := watch(t, s.url(source, sd), byTCP), watch(t, s.url(source, sd), byUDP)
+	untouched, neighbour := watch(t, s.url(source, mjpeg), byTCP), watch(t, s.url(other, sd), byTCP)
+	tcp.next(0)
+	udp.next(0)
+
+	encoder := source.Camera.VideoEncoders()[1]
+	encoder.Bitrate = 1024
+	if err := source.Camera.SetVideoEncoder(encoder); err != nil { // this changes nothing of the stream
+		t.Fatal(err)
+	}
+	if !s.Playing(name, sd) {
+		t.Error("a new bitrate ends the stream")
+	}
+	encoder.Mode = source.Camera.VideoModes()[0]
+	if err := source.Camera.SetVideoEncoder(encoder); err != nil {
+		t.Fatal(err)
+	}
+	if s.Playing(name, sd) {
+		t.Error("the player goes on after the change")
+	}
+	if !s.Playing(name, mjpeg) {
+		t.Error("the change of a profile ends the stream of another")
+	}
+	tcp.ended()
+	udp.ended()
+	v := watch(t, s.url(source, sd), byTCP)
+	if sps := v.desc.Medias[0].Formats[0].(*format.H264).SPS; !bytes.Equal(sps, clip.Video[0].Params[0]) {
+		t.Error("the stream is still that of the mode before")
+	}
+	v.next(0)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	ran := make(chan struct{})
+	go func() { defer close(ran); source.Camera.Run(ctx) }()
+	defer func() { cancel(); <-ran }()
+	source.Camera.Reboot()
+	v.ended()
+	untouched.ended()
+	if _, err := tryWatch(t, s.url(source, sd), byTCP); err == nil || !strings.Contains(err.Error(), "503") {
+		t.Errorf("a camera that reboots answers %v, want 503", err)
+	}
+	neighbour.next(0)
+	if !s.Playing(other.Camera.Name(), sd) {
+		t.Error("the reboot of a camera ends the stream of another")
+	}
+	eventually(t, "the sessions ended", func() bool { its, all := s.Sessions(name); return its == 0 && all == 1 })
+}
+
+// The library stops the process when the second SETUP of a session is answered
+// with another stream than the first.
+func TestChangeBetweenTwoSetups(t *testing.T) {
+	t.Parallel()
+	source := newSource(t, builtin(t, "test"), media.PCMU)
+	s := serve(t, open, source)
+	address := s.url(source, sd)
+	r := dial(t, s)
+	r.setup(base.StatusOK, address, 0)
+	// What a request finds between the moment a change takes the stream out of
+	// the table and the one it closes it.
+	s.Forget(source.Camera.Name(), sd)
+	r.setup(base.StatusOK, address, 1)
+
+	for i := range 20 {
+		r := dial(t, s)
+		r.setup(base.StatusOK, address, 0)
+		changed := make(chan error, 1)
+		go func() {
+			encoder := source.Camera.VideoEncoders()[1]
+			encoder.Mode = source.Camera.VideoModes()[i%2]
+			changed <- source.Camera.SetVideoEncoder(encoder)
+		}()
+		// It is granted, or refused, or the connection is closed already: all are
+		// right, as long as the process goes on.
+		if _, err := r.try(base.Setup, address+"/trackID=1", interleaved(1)); err != nil {
+			t.Logf("the second SETUP: %v", err)
+		}
+		if err := <-changed; err != nil {
+			t.Fatal(err)
+		}
+		r.closed()
+	}
+	dial(t, s).do(base.StatusOK, base.Describe, address, nil)
+}
+
+// What clients and changes do at the same time, for -race and for a place or a
+// player left behind.
+func TestAllAtOnce(t *testing.T) {
+	t.Parallel()
+	source := newSource(t, builtin(t, "test"), media.PCMU)
+	s := serve(t, open, source)
+	name, address := source.Camera.Name(), s.url(source, sd)
+	describe := func(t *testing.T) { dial(t, s).do(base.StatusOK, base.Describe, address, nil) }
+	// The requests may find the session ended by a change. What takes no request is
+	// done between them, to last as long as the rest.
+	play := func(t *testing.T) {
+		r := dial(t, s)
+		for _, request := range []struct {
+			method base.Method
+			path   string
+			header base.Header
+		}{
+			{base.Setup, "/trackID=0", interleaved(0)},
+			{base.Setup, "/trackID=1", interleaved(1)},
+			{base.Play, "", nil},
+			{base.Teardown, "", nil},
+		} {
+			if res, err := r.try(request.method, address+request.path, request.header); err != nil ||
+				res.StatusCode != base.StatusOK {
+				return
+			}
+			s.Synchronize(name, sd)
+		}
+	}
+	modes := source.Camera.VideoModes()
+	t.Run("all", func(t *testing.T) {
+		for i, do := range []func(t *testing.T, i int){
+			func(t *testing.T, _ int) { play(t) },
+			func(t *testing.T, _ int) { play(t) },
+			func(t *testing.T, _ int) { play(t) },
+			func(t *testing.T, _ int) { describe(t) },
+			func(t *testing.T, i int) {
+				describe(t)
+				encoder := source.Camera.VideoEncoders()[1]
+				encoder.Mode = modes[i%2]
+				if err := source.Camera.SetVideoEncoder(encoder); err != nil {
+					t.Error(err)
+				}
+			},
+		} {
+			t.Run(strconv.Itoa(i), func(t *testing.T) {
+				t.Parallel()
+				for i := range 50 {
+					do(t, i)
+				}
+			})
+		}
+	})
+	eventually(t, "every place given back", func() bool { its, all := s.Sessions(name); return its == 0 && all == 0 })
+	if s.Playing(name, sd) {
+		t.Error("a player is left")
+	}
+	watch(t, address, byTCP).next(1)
+}
+
+// RFC 2326 section 10.5: PLAY may come again while playing.
+func TestPlayTwice(t *testing.T) {
+	t.Parallel()
+	source := newSource(t, builtin(t, "test"), "")
+	s := serve(t, open, source)
+	name, address := source.Camera.Name(), s.url(source, sd)
+	r, other := dial(t, s), dial(t, s)
+	for _, r := range []*raw{r, other} {
+		r.setup(base.StatusOK, address, 0)
+		for range 2 {
+			r.do(base.StatusOK, base.Play, address, nil)
+			r.frame(0)
+		}
+	}
+	dial(t, s).setup(base.StatusOK, address, 0) // and never plays
+	r.do(base.StatusOK, base.Teardown, address, nil)
+	eventually(t, "two sessions left", func() bool { its, _ := s.Sessions(name); return its == 2 })
+	if !s.Playing(name, sd) {
+		t.Error("the player ends with the first viewer who leaves")
+	}
+	other.frame(0)
+	other.do(base.StatusOK, base.Teardown, address, nil)
+	eventually(t, "no player left", func() bool { return !s.Playing(name, sd) })
+}
+
+// RFC 2326 section 12.33: RTP-Info tells the number of the first packet, and the
+// timestamp of now, to a viewer who comes after the last one left too.
+func TestRTPInfo(t *testing.T) {
+	t.Parallel()
+	source := newSource(t, builtin(t, "test"), "")
+	s := serve(t, open, source)
+	address := s.url(source, mjpeg)
+	last := uint16(0)
+	for i := range 3 {
+		r := dial(t, s)
+		r.setup(base.StatusOK, address, 0)
+		res := r.do(base.StatusOK, base.Play, address, nil)
+		var first rtp.Packet
+		if err := first.Unmarshal(r.frame(0)); err != nil {
+			t.Fatal(err)
+		}
+		if i > 0 {
+			var info headers.RTPInfo
+			if err := info.Unmarshal(res.Header["RTP-Info"]); err != nil {
+				t.Fatal(err)
+			}
+			number, timestamp := *info[0].SequenceNumber, *info[0].Timestamp
+			// The packets of a frame may be written while the server answers.
+			if d := number - first.SequenceNumber; d > 20 {
+				t.Errorf("RTP-Info tells number %d, the first packet has %d", number, first.SequenceNumber)
+			}
+			if d := number - last; d > 40 {
+				t.Errorf("RTP-Info tells number %d, the viewer before saw %d", number, last)
+			}
+			if d := int32(ticks(sinceEpoch(time.Now())) - timestamp); d < 0 || d > 2*90000 {
+				t.Errorf("RTP-Info tells a timestamp %d ticks before now", d)
+			}
+		}
+		var p rtp.Packet
+		for range 5 {
+			if err := p.Unmarshal(r.frame(0)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		last = p.SequenceNumber
+		r.do(base.StatusOK, base.Teardown, address, nil)
+		eventually(t, "no player left", func() bool { return !s.Playing(source.Camera.Name(), mjpeg) })
+	}
+}
+
+// RFC 3550 section 6.4.1: a sender report ties the timestamps to the time of the
+// host.
+func TestSenderReport(t *testing.T) {
+	t.Parallel()
+	source := newSource(t, builtin(t, "test"), "")
+	s := serve(t, open, source)
+	r := dial(t, s)
+	r.setup(base.StatusOK, s.url(source, mjpeg), 0)
+	r.do(base.StatusOK, base.Play, s.url(source, mjpeg), nil)
+	report := r.frame(1)
+	if len(report) < 20 || report[1] != 200 {
+		t.Fatalf("% x is not a sender report", report)
+	}
+	const from1900 = 2208988800
+	seconds, rest := binary.BigEndian.Uint32(report[8:]), binary.BigEndian.Uint32(report[12:])
+	when := time.Unix(int64(seconds)-from1900, int64(uint64(rest)*uint64(time.Second)>>32))
+	if ago := time.Since(when); ago < 0 || ago > patience {
+		t.Errorf("the report is of %v ago", ago)
+	}
+	if off := int32(binary.BigEndian.Uint32(report[16:]) - ticks(sinceEpoch(when))); off < -90 || off > 90 {
+		t.Errorf("the report ties its time to a timestamp %d ticks off", off)
+	}
+}
+
+func TestMethods(t *testing.T) {
+	t.Parallel()
+	source := newSource(t, builtin(t, "test"), "")
+	s := serve(t, open, source)
+	address := s.url(source, sd)
+	r := dial(t, s)
+	want := "DESCRIBE, SETUP, PLAY, GET_PARAMETER, TEARDOWN"
+	if got := r.do(base.StatusOK, base.Options, address, nil).Header["Public"]; len(got) != 1 || got[0] != want {
+		t.Errorf("methods %v, want %s", got, want)
+	}
+	r.do(base.StatusNotImplemented, base.Announce, address, nil)
+	r.setup(base.StatusOK, address, 0)
+	r.do(base.StatusOK, base.Play, address, nil)
+	r.do(base.StatusNotImplemented, base.Pause, address, nil)
+	r.do(base.StatusNotImplemented, base.Record, address, nil)
+	r.do(base.StatusOK, base.GetParameter, address, nil)
+	r.frame(0)
+}
+
+// A viewer may send anything in place of its reports. The library prints a line
+// for each, unless it is told not to.
+func TestMalformedReports(t *testing.T) {
+	t.Parallel()
+	source := newSource(t, builtin(t, "test"), "")
+	s := serve(t, open, source)
+	address := s.url(source, sd)
+	r := dial(t, s)
+	r.setup(base.StatusOK, address, 0)
+	r.do(base.StatusOK, base.Play, address, nil)
+	for range 10 {
+		if err := r.conn.WriteInterleavedFrame(&base.InterleavedFrame{Channel: 1, Payload: []byte("nonsense")},
+			make([]byte, 64)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r.do(base.StatusOK, base.GetParameter, address, nil)
+	if text := printed.String(); text != "" {
+		t.Errorf("the library printed %q", text)
+	}
+}
+
+// Not parallel: it counts the goroutines of the process.
+func TestNoGoroutineIsLeft(t *testing.T) {
+	source := newSource(t, builtin(t, "test"), media.AAC)
+	settled := func(want int) func() bool { return func() bool { return runtime.NumGoroutine() <= want } }
+	before := runtime.NumGoroutine()
+	t.Run("server", func(t *testing.T) {
+		s := serve(t, setting{}, source)
+		idle := runtime.NumGoroutine()
+		for range 2 {
+			for _, transport := range []func(*gortsplib.Client){byTCP, byUDP, byHTTP} {
+				one, two := watch(t, s.url(source, sd), transport), watch(t, s.url(source, hd), transport)
+				one.next(0)
+				two.next(1)
+				one.Close()
+				two.Close()
+			}
+			eventually(t, "no goroutine of a viewer left", settled(idle))
+		}
+		ended := watch(t, s.url(source, sd), byTCP)
+		ended.next(0)
+		encoder := source.Camera.VideoEncoders()[1]
+		encoder.Mode = source.Camera.VideoModes()[0]
+		if err := source.Camera.SetVideoEncoder(encoder); err != nil {
+			t.Fatal(err)
+		}
+		ended.ended()
+		ended.Close()
+		eventually(t, "no goroutine left by a change", settled(idle))
+		watch(t, s.url(source, sd), byTCP).next(0) // the server is closed with a viewer
+	})
+	eventually(t, "no goroutine left", settled(before+1)) // that of the subtest may be on its way out
+}
+
+func TestNewRefuses(t *testing.T) {
+	clip := builtin(t, "test")
+	good, silent := newSource(t, clip, media.PCMU), newSource(t, clip, "")
+	small, narrow, low := *clip, *clip, *clip
+	small.Video = clip.Video[1:]
+	resized := func(width, height int) []*media.Track {
+		track := *clip.Video[0]
+		track.Width, track.Height = width, height
+		return append([]*media.Track{&track}, clip.Video[1:]...)
+	}
+	narrow.Video, low.Video = resized(960, 720), resized(1280, 960)
+	tone := library(t).Tone(media.PCMA)
+	for _, test := range []struct {
+		name    string
+		host    string
+		sources []stream.Source
+		says    string
+	}{
+		{"no host", "", []stream.Source{good}, "host"},
+		{"one name twice", "127.0.0.1", []stream.Source{good, silent, good}, "two cameras"},
+		{"a mode without a track", "127.0.0.1", []stream.Source{{Camera: silent.Camera, Clip: &small}}, "H264 1280x720"},
+		{"another width", "127.0.0.1", []stream.Source{{Camera: silent.Camera, Clip: &narrow}}, "H264 1280x720"},
+		{"another height", "127.0.0.1", []stream.Source{{Camera: silent.Camera, Clip: &low}}, "H264 1280x720"},
+		{"no tone", "127.0.0.1", []stream.Source{{Camera: good.Camera, Clip: clip}}, "PCMU"},
+		{"a tone for a silent camera", "127.0.0.1", []stream.Source{{silent.Camera, clip, tone}}, "PCMA"},
+		{"another tone", "127.0.0.1", []stream.Source{{good.Camera, clip, tone}}, "PCMA"},
+	} {
+		_, err := stream.New(stream.Options{Host: test.host, RTSPPort: 8554, RTPPort: 8000}, test.sources)
+		if !errors.Is(err, stream.ErrBadSetting) || !strings.Contains(err.Error(), test.says) {
+			t.Errorf("%s: error %v, want one that says %q", test.name, err, test.says)
+		}
+	}
+}
+
+// Two variants may differ by their rate alone.
+func TestRateOfTheMode(t *testing.T) {
+	t.Parallel()
+	clip := *builtin(t, "test")
+	clip.Video = []*media.Track{clip.Video[1], retimed(clip.Video[1], 250, 100*ms)}
+	source := newSource(t, &clip, "")
+	s := serve(t, open, source)
+	for profile, step := range map[string]uint32{hd: 3600, sd: 9000} {
+		v := watch(t, s.url(source, profile), byTCP)
+		var last, d uint32
+		for i := 0; d == 0 || i < 2; i++ {
+			p := v.next(0)
+			d, last = p.Timestamp-last, p.Timestamp
+		}
+		if d < step-1 || d > step+1 {
+			t.Errorf("%s: a step of %d ticks, want %d", profile, d, step)
+		}
+	}
+}
+
+func TestStartAndClose(t *testing.T) {
+	source := newSource(t, builtin(t, "test"), "")
+	for _, taken := range []string{"RTSP", "RTP", "RTCP"} {
+		// Another test may take one of the ports meanwhile.
+		eventually(t, "the error of a port that is taken: "+taken, func() bool {
+			opts := stream.Options{Host: "127.0.0.1"}
+			opts.RTSPPort, opts.RTPPort = freePorts(t)
+			ports := map[string]int{"RTSP": opts.RTSPPort, "RTP": opts.RTPPort, "RTCP": opts.RTPPort + 1}
+			if !hold(t, ports, taken, func() {
+				s, err := stream.New(opts, []stream.Source{source})
+				if err != nil {
+					t.Fatal(err)
+				}
+				s.Close() // before Start, it does nothing
+				err = s.Start()
+				if port := strconv.Itoa(ports[taken]); err == nil || !strings.Contains(err.Error(), port) {
+					t.Errorf("%s: error %v, want one that names port %s", taken, err, port)
+				}
+				s.Close()
+				if err := s.Wait(); err != nil {
+					t.Errorf("%s: Wait after a Start that failed: %v", taken, err)
+				}
+			}) {
+				return false
+			}
+			return hold(t, ports, "", func() {})
+		})
+	}
+	s := serve(t, setting{}, source)
+	waited := make(chan error, 1)
+	go func() { waited <- s.Wait() }()
+	v := watch(t, s.url(source, sd), byTCP)
+	v.next(0)
+	select {
+	case err := <-waited:
+		t.Fatalf("Wait gives %v while the server runs", err)
+	default:
+	}
+	s.Close()
+	s.Close()
+	if err := <-waited; err != nil {
+		t.Errorf("Wait after Close: %v", err)
+	}
+	v.ended()
+}
+
+// hold listens on one port, or on all of them for an empty name, while it calls
+// f. It tells whether it could.
+func hold(t testing.TB, ports map[string]int, name string, f func()) bool {
+	t.Helper()
+	for n, port := range ports {
+		if name != "" && n != name {
+			continue
+		}
+		address := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+		var held io.Closer
+		var err error
+		if n == "RTSP" {
+			held, err = net.Listen("tcp4", address)
+		} else {
+			held, err = net.ListenPacket("udp4", address)
+		}
+		if err != nil {
+			return false
+		}
+		defer closeIt(t, held)
+	}
+	f()
+	return true
+}
+
+// A player that cannot go on ends the server: half of the cameras is worse than
+// none.
+func TestFailure(t *testing.T) {
+	t.Parallel()
+	clip := *builtin(t, "test")
+	clip.Video = slices.Clone(clip.Video)
+	clip.Video[1] = retimed(clip.Video[1], 2, 40*ms)
+	clip.Video[1].Frames[1].Size = 3
+	source := newSource(t, &clip, "")
+	s := serve(t, setting{fails: true}, source)
+	v := watch(t, s.url(source, sd), byTCP)
+	waited := make(chan error, 1)
+	go func() { waited <- s.Wait() }()
+	select {
+	case err := <-waited:
+		if err == nil || !strings.Contains(err.Error(), source.Camera.Name()) || !strings.Contains(err.Error(), "frame 1") {
+			t.Errorf("error %v, want that of frame 1 of %s", err, source.Camera.Name())
+		}
+	case <-time.After(patience):
+		t.Fatal("the server goes on without a player")
+	}
+	if n := s.Connections(); n != 0 {
+		t.Errorf("%d connections once Wait has returned", n)
+	}
+	v.ended()
+}
+
+func TestLogOfASession(t *testing.T) {
+	t.Parallel()
+	source := newSource(t, builtin(t, "test"), "")
+	s := serve(t, setting{}, source)
+	v := watch(t, s.url(source, sd), byTCP)
+	v.next(0)
+	address := v.NetConn().LocalAddr().String()
+	v.Close()
+	var lines []stream.Line
+	eventually(t, "two lines in the log", func() bool {
+		lines = stream.Log.Of(source.Camera.Name())
+		return len(lines) >= 2
+	})
+	for i, word := range []string{"started", "ended"} {
+		if l := lines[i]; l.Level != "debug" || l.Profile != sd || l.Address != address || !strings.Contains(l.Message, word) {
+			t.Errorf("line %d is %+v, want that of a session %s", i, l, word)
+		}
+	}
+	for _, secret := range []string{password, "Digest", "nonce", "RTSP/1.0"} {
+		if strings.Contains(stream.Log.String(), secret) {
+			t.Errorf("the log has %q", secret)
+		}
+	}
+}

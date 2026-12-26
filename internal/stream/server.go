@@ -1,0 +1,619 @@
+// Copyright (c) 2022-2024 The authors (see the AUTHORS file)
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as
+// published by the Free Software Foundation, either version 3 of the
+// License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+// Package stream plays the clips over RTSP: one server for all the cameras, and
+// one player for each profile that somebody watches.
+//
+// The lock of a Server guards what its handlers share. That of a camera is taken
+// under it, never the other way round. A player takes neither, so that nothing
+// holds it back, and nobody waits for a player with the lock held.
+package stream
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"hash/fnv"
+	"math"
+	"net"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/bluenviron/gortsplib/v5"
+	"github.com/bluenviron/gortsplib/v5/pkg/auth"
+	"github.com/bluenviron/gortsplib/v5/pkg/base"
+	"github.com/bluenviron/gortsplib/v5/pkg/description"
+	"github.com/bluenviron/gortsplib/v5/pkg/headers"
+	"github.com/bluenviron/gortsplib/v5/pkg/liberrors"
+	"github.com/ontavu/cams-go-utils/utils"
+	"github.com/ontavu/cams-mock/internal/camera"
+	"github.com/ontavu/cams-mock/internal/media"
+)
+
+// The most viewers at a time.
+const (
+	MaxSessionsPerCamera = 16
+	MaxSessions          = 128
+
+	// MaxConnections bounds what costs goroutines and buffers before any login. A
+	// viewer through HTTP takes two.
+	MaxConnections = 3 * MaxSessions
+
+	// QueueSize is the most packets that wait for one viewer. What overflows is
+	// dropped, and counted.
+	QueueSize = 64
+)
+
+const (
+	// maxWriteBuffer bounds what the system holds for a connection, beyond the
+	// queue: Linux lets it grow to 4 MB for a viewer who stops reading.
+	maxWriteBuffer = 256 << 10
+
+	// logPeriod is the least time between two lines of the log on the same losses.
+	logPeriod = 10 * time.Second
+)
+
+// ErrBadSetting is what New refuses its settings with.
+const ErrBadSetting = utils.ConstError("bad setting")
+
+// Source is a camera and what it plays.
+type Source struct {
+	Camera *camera.Camera
+	Clip   *media.Clip  // with a track for each video mode of the camera
+	Tone   *media.Track // Clip.Audio, or a built-in tone; nil without audio
+}
+
+// Options are the settings of a Server.
+type Options struct {
+	Host              string // where to listen
+	RTSPPort, RTPPort int    // RTCP is on the port after RTP, which is even
+	NoAuth            bool
+
+	// Offset puts a camera at a position of its loops, that is the time since
+	// 1970 plus this. When nil it comes from the name, so that two cameras on one
+	// clip differ, and that a restart changes nothing.
+	Offset func(camera string) time.Duration
+}
+
+// Server is the RTSP server of all the cameras.
+type Server struct {
+	opts        Options
+	rtsp        *gortsplib.Server
+	clock       clock
+	cameras     map[string]*source // by name; the map is never written to after New
+	connections atomic.Int64
+	refused     tally // connections
+	writeBuffer int
+	started     atomic.Bool
+
+	// failure ends, with its cause, when a player cannot go on.
+	failure context.Context
+	fail    context.CancelCauseFunc
+
+	mu       sync.Mutex
+	sessions int // that hold a place, of all the cameras
+}
+
+// source is a camera of the server.
+type source struct {
+	Source
+	losses tally // packets, of its viewers
+
+	// Under the lock of the server:
+	streams  map[string]*stream // by the token of the profile
+	sessions int                // that hold a place
+}
+
+// stream is what the viewers of a profile share. It is made for the first of
+// them, and kept until the profile or the camera changes, so that its packets
+// are numbered on from one player to the next.
+type stream struct {
+	rtsp   *gortsplib.ServerStream
+	tracks []*track // of the player, one player at a time
+
+	// Under the lock of the server:
+	viewers map[*viewer]bool // true for those who play
+	player  *player          // nil when nobody does
+	last    *player          // the last one started
+}
+
+// viewer is a session that holds a place.
+type viewer struct {
+	session          *gortsplib.ServerSession
+	source           *source
+	stream           *stream
+	profile, address string
+}
+
+// New checks the settings and makes a server. It has the cameras tell it of
+// their changes, so it is called before anything changes them.
+func New(opts Options, sources []Source) (*Server, error) {
+	if opts.Host == "" {
+		return nil, fmt.Errorf("%w: no host to listen on", ErrBadSetting)
+	}
+	s := &Server{
+		opts:        opts,
+		clock:       clock{time.Now()},
+		cameras:     make(map[string]*source, len(sources)),
+		refused:     tally{message: "RTSP connections refused: there are too many"},
+		writeBuffer: maxWriteBuffer,
+	}
+	s.failure, s.fail = context.WithCancelCause(context.Background())
+	for _, given := range sources {
+		name := given.Camera.Name()
+		if s.cameras[name] != nil {
+			return nil, fmt.Errorf("camera %s: %w: two cameras have this name", name, ErrBadSetting)
+		}
+		if err := given.check(); err != nil {
+			return nil, fmt.Errorf("camera %s: %w", name, err)
+		}
+		s.cameras[name] = &source{
+			Source:  given,
+			losses:  tally{camera: name, message: "RTP packets dropped: a viewer does not keep up"},
+			streams: map[string]*stream{},
+		}
+	}
+	// Now that nothing can be refused.
+	for _, src := range s.cameras {
+		src.Camera.OnChange(func(change camera.Change) { s.changed(src, change) })
+	}
+	address := func(port int) string { return net.JoinHostPort(opts.Host, strconv.Itoa(port)) }
+	s.rtsp = &gortsplib.Server{
+		Handler:        handler{s},
+		RTSPAddress:    address(opts.RTSPPort),
+		UDPRTPAddress:  address(opts.RTPPort),
+		UDPRTCPAddress: address(opts.RTPPort + 1),
+		WriteQueueSize: QueueSize,
+		// ONVIF Core section 5.12.1 asks for RFC 2617, which has MD5 alone.
+		AuthMethods: []auth.Method{auth.MethodDigestMD5},
+	}
+	return s, nil
+}
+
+// check refuses a camera that says what its clip or its tone does not do.
+func (src Source) check() error {
+	for _, mode := range src.Camera.VideoModes() {
+		if variant(src.Clip, mode) == nil {
+			return fmt.Errorf("%w: the clip %s has no %v", ErrBadSetting, src.Clip.Name, mode)
+		}
+	}
+	var says camera.Codec
+	for _, encoder := range src.Camera.AudioEncoders() { // one at most
+		says = encoder.Mode.Codec
+	}
+	var plays media.Codec
+	if src.Tone != nil {
+		plays = src.Tone.Codec
+	}
+	if string(says) != string(plays) {
+		return fmt.Errorf("%w: its audio is %q, and it is given the sound %q", ErrBadSetting, says, plays)
+	}
+	return nil
+}
+
+// variant is the track of a clip that a mode is about, nil for none. Two of them
+// may differ by their rate alone.
+func variant(clip *media.Clip, mode camera.VideoMode) *media.Track {
+	var nearest *media.Track
+	for _, t := range clip.Video {
+		if string(t.Codec) != string(mode.Codec) || t.Width != mode.Width || t.Height != mode.Height {
+			continue
+		}
+		if nearest == nil || math.Abs(t.FPS-mode.FPS) < math.Abs(nearest.FPS-mode.FPS) {
+			nearest = t
+		}
+	}
+	return nearest
+}
+
+// Start listens, on all the ports or on none.
+func (s *Server) Start() error {
+	if err := s.rtsp.Start(); err != nil {
+		return fmt.Errorf("RTSP server: %w", err)
+	}
+	s.started.Store(true)
+	return nil
+}
+
+// Wait waits, once Start has succeeded, until the server ends: by an error, or
+// by Close, and it then gives nil.
+func (s *Server) Wait() error {
+	ended := make(chan error, 1)
+	go func() { ended <- s.rtsp.Wait() }() // until Close, below or by the caller
+	select {
+	case <-s.failure.Done():
+		s.rtsp.Close()
+		<-ended
+		return context.Cause(s.failure)
+	case err := <-ended:
+		if err == nil || errors.Is(err, liberrors.ErrServerTerminated{}) {
+			return nil
+		}
+		return fmt.Errorf("RTSP server: %w", err)
+	}
+}
+
+// Close ends the sessions and the players, and waits for them. It may be called
+// again, and does nothing before Start or after a Start that failed.
+func (s *Server) Close() {
+	if s.started.Load() { // the library panics otherwise
+		s.rtsp.Close()
+	}
+}
+
+// Synchronize makes the next picture of a stream a key frame. It never blocks,
+// and does nothing for a stream that nobody watches.
+func (s *Server) Synchronize(camera, profile string) {
+	src := s.cameras[camera]
+	if src == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if st := src.streams[profile]; st != nil && st.player != nil {
+		st.player.synchronize()
+	}
+}
+
+// changed ends the sessions that a change of their camera has left without a
+// stream, and the last of them ends the player. A stream that is out of the
+// table gets no other viewer.
+//
+// The stream of the library is left alone: it holds nothing to give back, and its
+// Close reads what a second SETUP may be writing, a race in gortsplib v5.8.0.
+func (s *Server) changed(src *source, change camera.Change) {
+	if change.Kind != camera.WentDown && change.Kind != camera.ProfileChanged {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for profile, st := range src.streams {
+		if change.Kind == camera.WentDown || profile == change.Profile {
+			delete(src.streams, profile)
+			for v := range st.viewers {
+				v.session.Close() // which waits for nothing
+			}
+		}
+	}
+}
+
+// open gives the stream of a profile, and makes it when there is none. It is
+// called with the lock held: whether the camera is down, what the profile is and
+// the place in the table are seen at one moment, else a change between them
+// would leave a stream that nothing closes.
+func (s *Server) open(src *source, profile string) (*stream, base.StatusCode) {
+	if src.Camera.Down() {
+		return nil, base.StatusServiceUnavailable
+	}
+	video, sound := src.feed(profile)
+	if video == nil {
+		return nil, base.StatusNotFound
+	}
+	if st := src.streams[profile]; st != nil {
+		return st, base.StatusOK
+	}
+	st, err := s.newStream(src, video, sound)
+	if err != nil {
+		s.fail(fmt.Errorf("camera %s: profile %s: %w", src.Camera.Name(), profile, err))
+		return nil, base.StatusInternalServerError
+	}
+	src.streams[profile] = st
+	return st, base.StatusOK
+}
+
+// feed tells what a profile plays: no video when there is no such profile, or
+// when it has no video encoder.
+func (src *source) feed(profile string) (video *media.Track, sound bool) {
+	p, err := src.Camera.Profile(profile)
+	if err != nil { // there is no such profile
+		return nil, false
+	}
+	for _, encoder := range src.Camera.VideoEncoders() {
+		if encoder.Token == p.VideoEncoder {
+			return variant(src.Clip, encoder.Mode), p.AudioEncoder != ""
+		}
+	}
+	return nil, false
+}
+
+func (s *Server) newStream(src *source, video *media.Track, sound bool) (*stream, error) {
+	offset := func(length time.Duration) time.Duration {
+		if s.opts.Offset != nil {
+			return s.opts.Offset(src.Camera.Name())
+		}
+		hash := fnv.New64a()
+		hash.Write([]byte(src.Camera.Name())) // it never fails
+		return time.Duration(hash.Sum64() % uint64(length))
+	}
+	picture, err := newTrack(video, nil, offset)
+	if err != nil {
+		return nil, err
+	}
+	st := &stream{tracks: []*track{picture}, viewers: map[*viewer]bool{}}
+	if sound {
+		var follows *media.Track // the sound of a clip follows its picture, a tone does not
+		if src.Tone == src.Clip.Audio {
+			follows = video
+		}
+		tone, err := newTrack(src.Tone, follows, offset)
+		if err != nil {
+			return nil, err
+		}
+		st.tracks = append(st.tracks, tone)
+	}
+	desc := &description.Session{}
+	for _, t := range st.tracks {
+		desc.Medias = append(desc.Medias, t.media)
+	}
+	st.rtsp = &gortsplib.ServerStream{Server: s.rtsp, Desc: desc}
+	if err := st.rtsp.Initialize(); err != nil {
+		return nil, fmt.Errorf("stream: %w", err)
+	}
+	return st, nil
+}
+
+// enter gives a session without a stream a place on one, when there is one left.
+func (s *Server) enter(session *gortsplib.ServerSession, src *source, profile, address string) (*stream, base.StatusCode) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// The library may refuse what was granted, for there is no such track, and the
+	// session go on with another connection.
+	if v, ok := session.UserData().(*viewer); ok {
+		s.release(v)
+		session.SetUserData(nil)
+	}
+	st, status := s.open(src, profile)
+	if status != base.StatusOK {
+		return nil, status
+	}
+	if src.sessions >= MaxSessionsPerCamera || s.sessions >= MaxSessions {
+		return nil, base.StatusNotEnoughBandwidth // RFC 2326 section 11.3.7
+	}
+	src.sessions++
+	s.sessions++
+	v := &viewer{session: session, source: src, stream: st, profile: profile, address: address}
+	st.viewers[v] = false
+	session.SetUserData(v)
+	return st, base.StatusOK
+}
+
+// release takes the place of a viewer back, with the lock held.
+func (s *Server) release(v *viewer) {
+	v.source.sessions--
+	s.sessions--
+	delete(v.stream.viewers, v)
+}
+
+// play has a viewer watch its stream, with a player from the first one on.
+func (s *Server) play(v *viewer) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := v.stream
+	st.viewers[v] = true
+	if st.player == nil {
+		st.player = startPlayer(st.last, s.clock, st.rtsp, st.tracks, &v.source.losses, func(err error) {
+			s.fail(fmt.Errorf("camera %s: profile %s: %w", v.source.Camera.Name(), v.profile, err))
+		})
+		st.last = st.player
+	}
+}
+
+// leave takes the place of a viewer back, and gives the player to stop when
+// nobody else watches.
+func (s *Server) leave(v *viewer) *player {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.release(v)
+	for _, plays := range v.stream.viewers {
+		if plays {
+			return nil
+		}
+	}
+	p := v.stream.player
+	v.stream.player = nil
+	return p
+}
+
+// handler is what the library calls. It has no pause and no publishing, which
+// the library then answers with 501.
+//
+// Those on a connection come from its goroutine, those on a session from that of
+// the session, and the library holds no lock then, but where it is said.
+type handler struct{ s *Server }
+
+// OnConnOpen bounds the connections, and what each of them holds.
+func (h handler) OnConnOpen(ctx *gortsplib.ServerHandlerOnConnOpenCtx) {
+	if h.s.connections.Add(sockets(ctx.Conn)) > MaxConnections {
+		h.s.refused.add()
+		ctx.Conn.Close() // and OnConnClose follows
+		return
+	}
+	if c, ok := ctx.Conn.NetConn().(*net.TCPConn); ok {
+		if err := c.SetWriteBuffer(h.s.writeBuffer); err != nil {
+			// The client is gone already, or the system has no such setting: the
+			// viewer is served all the same.
+			utils.Logger.Debug().Err(err).Msg("RTSP connection without a bound on its write buffer")
+		}
+	}
+}
+
+func (h handler) OnConnClose(ctx *gortsplib.ServerHandlerOnConnCloseCtx) {
+	h.s.connections.Add(-sockets(ctx.Conn))
+	h.s.refused.report(h.s.clock.at(time.Now()))
+}
+
+// sockets is the number of connections of TCP behind one of the library, which
+// joins the two of a viewer through HTTP into one.
+func sockets(c *gortsplib.ServerConn) int64 {
+	if c.Transport().Tunnel == gortsplib.TunnelHTTP {
+		return 2
+	}
+	return 1
+}
+
+func (h handler) OnDescribe(ctx *gortsplib.ServerHandlerOnDescribeCtx) (
+	*base.Response, *gortsplib.ServerStream, error) {
+	src, profile, refusal, err := h.admit(ctx.Conn, ctx.Request, ctx.Path)
+	if refusal != nil {
+		return refusal, nil, err
+	}
+	h.s.mu.Lock()
+	st, status := h.s.open(src, profile)
+	h.s.mu.Unlock()
+	if status != base.StatusOK {
+		return answer(status), nil, nil
+	}
+	return answer(status), st.rtsp, nil
+}
+
+func (h handler) OnSetup(ctx *gortsplib.ServerHandlerOnSetupCtx) (*base.Response, *gortsplib.ServerStream, error) {
+	src, profile, refusal, err := h.admit(ctx.Conn, ctx.Request, ctx.Path)
+	if refusal != nil {
+		return refusal, nil, err
+	}
+	// A session keeps the stream of its first SETUP, whatever has become of it: the
+	// library panics when it is given another.
+	if st := ctx.Session.Stream(); st != nil {
+		return answer(base.StatusOK), st, nil
+	}
+	address := ctx.Conn.NetConn().RemoteAddr().String()
+	st, status := h.s.enter(ctx.Session, src, profile, address)
+	if status != base.StatusOK {
+		return answer(status), nil, nil
+	}
+	utils.Logger.Debug().Str("camera", src.Camera.Name()).Str("profile", profile).Str("address", address).
+		Msg("RTSP session started")
+	return answer(status), st.rtsp, nil
+}
+
+// OnPlay is called for each PLAY of a session.
+func (h handler) OnPlay(ctx *gortsplib.ServerHandlerOnPlayCtx) (*base.Response, error) {
+	v, ok := ctx.Session.UserData().(*viewer)
+	if !ok { // the library wants a SETUP before, so this never happens
+		return answer(base.StatusMethodNotValidInThisState), nil
+	}
+	h.s.play(v)
+	return answer(base.StatusOK), nil
+}
+
+// OnSessionClose is called for every session, those that got no place too.
+func (h handler) OnSessionClose(ctx *gortsplib.ServerHandlerOnSessionCloseCtx) {
+	v, ok := ctx.Session.UserData().(*viewer)
+	if !ok {
+		return
+	}
+	if p := h.s.leave(v); p != nil {
+		p.stop()
+	}
+	v.source.losses.flush()
+	utils.Logger.Debug().Str("camera", v.source.Camera.Name()).Str("profile", v.profile).Str("address", v.address).
+		Msg("RTSP session ended")
+}
+
+// OnStreamWriteError counts a packet that a viewer has no room for. It comes from
+// the player, with a lock of the library held that a session needs to end: it
+// takes none.
+func (h handler) OnStreamWriteError(ctx *gortsplib.ServerHandlerOnStreamWriteErrorCtx) {
+	if v, ok := ctx.Session.UserData().(*viewer); ok {
+		v.source.losses.add()
+	}
+}
+
+// OnDecodeError drops a report of a viewer that cannot be read: the reports
+// change nothing here. Without it, the library prints a line for each, and
+// anybody could fill the log.
+func (h handler) OnDecodeError(*gortsplib.ServerHandlerOnDecodeErrorCtx) {}
+
+func answer(status base.StatusCode) *base.Response { return &base.Response{StatusCode: status} }
+
+// admit tells which profile of which camera a request is about, or refuses it.
+// The connection stays open after a refusal, but for a wrong credential.
+func (h handler) admit(conn *gortsplib.ServerConn, req *base.Request, path string) (
+	src *source, profile string, refusal *base.Response, err error) {
+	// RFC 2326 section 12.32. ONVIF clients ask so for the back channel of the
+	// sound, and then try without.
+	if options, ok := req.Header["Require"]; ok {
+		refusal = answer(base.StatusOptionNotSupported)
+		refusal.Header = base.Header{"Unsupported": options}
+		return nil, "", refusal, nil
+	}
+	parts := strings.Split(path, "/") // of /camera/profile
+	if len(parts) != 3 || h.s.cameras[parts[1]] == nil {
+		return nil, "", answer(base.StatusNotFound), nil
+	}
+	src, profile = h.s.cameras[parts[1]], parts[2]
+	if src.Camera.Down() {
+		return nil, "", answer(base.StatusServiceUnavailable), nil
+	}
+	if !h.s.opts.NoAuth && !authentic(src.Camera, conn, req) {
+		return nil, "", answer(base.StatusUnauthorized), liberrors.ErrServerAuth{}
+	}
+	return src, profile, nil, nil
+}
+
+// authentic tells whether a request has the credential of a user of a camera,
+// of any level.
+func authentic(c *camera.Camera, conn *gortsplib.ServerConn, req *base.Request) bool {
+	var given headers.Authorization
+	if err := given.Unmarshal(req.Header["Authorization"]); err != nil {
+		given = headers.Authorization{} // none, or one that says nothing
+	}
+	user, known := c.User(given.Username)
+	if !known {
+		// The library makes the nonce of its challenge when it compares, so it is
+		// given something to compare with. The result means nothing then: whoever
+		// sends this name and no password would be let in.
+		user = camera.User{Name: "nobody"}
+	}
+	same := conn.VerifyCredentials(req, user.Name, user.Password)
+	return known && same
+}
+
+// tally counts losses, for a log that nobody can flood: the first is told at
+// once, then their number since, one line for each logPeriod.
+type tally struct {
+	camera  string // empty for those of no camera
+	message string
+
+	lost atomic.Uint64 // since the last line
+	next atomic.Int64  // no line before this time of the server
+}
+
+func (l *tally) add() { l.lost.Add(1) }
+
+// report logs the losses since the last line, unless it is too soon.
+func (l *tally) report(now time.Duration) {
+	next := l.next.Load()
+	if l.lost.Load() == 0 || int64(now) < next || !l.next.CompareAndSwap(next, int64(now+logPeriod)) {
+		return
+	}
+	l.flush()
+}
+
+// flush logs the losses since the last line, however soon.
+func (l *tally) flush() {
+	lost := l.lost.Swap(0)
+	if lost == 0 {
+		return
+	}
+	line := utils.Logger.Warn()
+	if l.camera != "" {
+		line = line.Str("camera", l.camera)
+	}
+	line.Uint64("count", lost).Msg(l.message)
+}
