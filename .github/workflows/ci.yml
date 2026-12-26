@@ -18,7 +18,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      # Not v4, as elsewhere in Cams: this repository names its objects by SHA-256,
+      # which checkout reads since v6.0.3.
+      - uses: actions/checkout@v7
       - uses: actions/setup-go@v5
         with:
           # The release cams-agent builds with.
