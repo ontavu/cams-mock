@@ -2,6 +2,8 @@ cloud.google.com/go v0.26.0/go.mod h1:aQUYkXzVsufM+DwF1aE+0xfcU+56JwCaLick0ClmMT
 github.com/BurntSushi/toml v0.3.1/go.mod h1:xHWCNGjB5oqiDr8zfno3MHue2Ht5sIBksp03qcyfWMU=
 github.com/abema/go-mp4 v1.8.0 h1:qu5nOpnzEX8J7W+it09ik9T9D5IH/ZCR/FnT2LkIWNY=
 github.com/abema/go-mp4 v1.8.0/go.mod h1:vPl9t5ZK7K0x68jh12/+ECWBCXoWuIDtNgPtU2f04ws=
+github.com/beevik/etree v1.8.1 h1:MchsAnqPGCGsfQezhwcouHPlAHlcAOqWpyCVZoyWfjU=
+github.com/beevik/etree v1.8.1/go.mod h1:bh4zJxiIr62SOf9pRzN7UUYaEDa9HEKafK25+sLc0Gc=
 github.com/benbjohnson/clock v1.1.0/go.mod h1:J11/hYXuz8f4ySSvYwY0FKfm+ezbsZBKZxNJlLklBHA=
 github.com/bluenviron/gortsplib/v5 v5.8.0 h1:4r6jgbu6x74Pc34Oi9jS04KOs/Y4YP3ZslEQ8z3JsFE=
 github.com/bluenviron/gortsplib/v5 v5.8.0/go.mod h1:l40skt2nD0XTB7TxjRLdzpdFTlAVRuCbHHqB2UJ8iLU=
@@ -54,6 +56,10 @@ github.com/mattn/go-isatty v0.0.20 h1:xfD0iDuEKnDkl03q4limB+vH+GxLEtL/jb4xVJSWWE
 github.com/mattn/go-isatty v0.0.20/go.mod h1:W+V8PltTTMOvKvAeJH7IuucS94S2C6jfK/D7dTCTo3Y=
 github.com/ontavu/cams-go-utils v0.6.1 h1:J82UMLowYq8oCY4a36BWgE5klKJiZRnzq/rpk1ANOUI=
 github.com/ontavu/cams-go-utils v0.6.1/go.mod h1:AdKr+l7T0BkL+cSEE6S9IJkpqKyfaMJjTJbZ9Xomo/I=
+github.com/ontavu/go-wsd/v2 v2.0.0 h1:1eor1OC1RzfpewiXAbWs0NesYuGlusim34GN7xaJGkQ=
+github.com/ontavu/go-wsd/v2 v2.0.0/go.mod h1:IS+oMUsbTUVgV84bnnqm6UjpxO9hagcCH2K5ocqZ0/A=
+github.com/ontavu/onvif/v2 v2.0.2 h1:8xuoMaApPTfsKXGbJ6Kf0pwG7w9YGKthu5xbOlvWMIE=
+github.com/ontavu/onvif/v2 v2.0.2/go.mod h1:wOzz8frkNNzaMmNjRqI/aDbLv6MmsksPnp1YHRHZt4s=
 github.com/opentracing/opentracing-go v1.1.0/go.mod h1:UkNAQd3GIcIGf0SeVgPpRdFStlNbqXla1AfSYxPUl2o=
 github.com/orcaman/writerseeker v0.0.0-20200621085525-1d3f536ff85e h1:s2RNOM/IGdY0Y6qfTeUKhDawdHDpK9RGBdx80qN4Ttw=
 github.com/orcaman/writerseeker v0.0.0-20200621085525-1d3f536ff85e/go.mod h1:nBdnFKj15wFbf94Rwfq4m30eAcyY9V/IyKAGQFtqkW0=

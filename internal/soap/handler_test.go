@@ -1,0 +1,407 @@
+// Copyright (c) 2022-2024 The authors (see the AUTHORS file)
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as
+// published by the Free Software Foundation, either version 3 of the
+// License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+package soap_test
+
+import (
+	"context"
+	"encoding/xml"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/ontavu/cams-mock/internal/ns"
+	"github.com/ontavu/cams-mock/internal/soap"
+)
+
+func contentType(value string) func(*http.Request) {
+	return func(r *http.Request) { r.Header.Set("Content-Type", value) }
+}
+
+func method(value string) func(*http.Request) { return func(r *http.Request) { r.Method = value } }
+
+// plain fails the test unless w is an answer of HTTP alone.
+func plain(t testing.TB, w *httptest.ResponseRecorder, status int) {
+	t.Helper()
+	if w.Code != status {
+		t.Fatalf("status is %d, want %d: %s", w.Code, status, w.Body)
+	}
+	if got := w.Header().Get("Content-Type"); !strings.HasPrefix(got, "text/plain") {
+		t.Errorf("Content-Type is %q", got)
+	}
+	if n := w.Body.Len(); n == 0 || n > 100 {
+		t.Errorf("the text has %d bytes", n)
+	}
+}
+
+// padded is a good request of n bytes.
+func padded(n int) string {
+	body := envelope("", "<d:Get/>")
+	return body + strings.Repeat(" ", n-len(body))
+}
+
+const maxBody = 262144 // 256 KB
+
+type cutShort struct{}
+
+func (cutShort) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
+
+// Each request has all that is wrong with those below it, and is judged by what
+// comes first.
+func TestOrder(t *testing.T) {
+	d := &device{accounts: map[string]account{"u": {"p", soap.LevelUser}}}
+	called := false
+	h := soap.NewHandler(d, false, soap.Service{Namespace: ns.Device, Operations: map[string]soap.Operation{
+		"Get": {Access: soap.WriteSystem, Handle: func(context.Context, *soap.Request) (any, error) {
+			called = true
+			return done{}, nil
+		}},
+	}})
+	tooLong, broken := strings.Repeat("<", maxBody+1), "<"
+	wrongToken := token("u", "wrong")
+
+	d.down = true
+	plain(t, post(h, tooLong, method(http.MethodGet), contentType("text/html")), http.StatusServiceUnavailable)
+	d.down = false
+
+	w := post(h, tooLong, method(http.MethodGet), contentType("text/html"))
+	plain(t, w, http.StatusMethodNotAllowed)
+	if got := w.Header().Get("Allow"); got != http.MethodPost {
+		t.Errorf("Allow is %q", got)
+	}
+	plain(t, post(h, tooLong, contentType("text/html")), http.StatusUnsupportedMediaType)
+	plain(t, post(h, tooLong), http.StatusRequestEntityTooLarge)
+	fault(t, post(h, broken), http.StatusBadRequest, "s:Sender", "ter:WellFormed")
+	fault(t, post(h, strings.Replace(envelope(wrongToken, "<x/>"), ns.SOAP, "urn:x", 1)),
+		http.StatusInternalServerError, "s:VersionMismatch")
+	fault(t, post(h, envelope(wrongToken, "<x/>")), http.StatusBadRequest, "s:Sender", "ter:UnknownAction")
+	fault(t, post(h, envelope(wrongToken, "<d:Other/>")), http.StatusInternalServerError, "s:Receiver", "ter:ActionNotSupported")
+	fault(t, post(h, envelope(wrongToken, "<d:Get/>")), http.StatusBadRequest, "s:Sender", "ter:NotAuthorized")
+	fault(t, post(h, envelope(token("u", "p"), "<d:Get/>")), http.StatusBadRequest, "s:Sender", "ter:NotAuthorized")
+	if called {
+		t.Error("the operation was called")
+	}
+}
+
+func TestMethod(t *testing.T) {
+	h := open("Get", operation(soap.PreAuth).Handle)
+	for _, m := range []string{"GET", "HEAD", "PUT", "DELETE", "OPTIONS", "post", "M-POST"} {
+		plain(t, post(h, envelope("", "<d:Get/>"), method(m)), http.StatusMethodNotAllowed)
+	}
+}
+
+func TestContentType(t *testing.T) {
+	h := open("Get", operation(soap.PreAuth).Handle)
+	for value, good := range map[string]bool{
+		"application/soap+xml": true,
+		"text/xml":             true,
+		"application/soap+xml; charset=utf-8; action=\"a/b\"": true,
+		"application/soap+xml;action=http://a/b":              true, // not quoted, as some clients have it
+		"Application/SOAP+XML ; charset=UTF-8":                true,
+		"text/xml;":                                           true,
+		"":                                                    false,
+		"application/xml":                                     false,
+		"text/html":                                           false,
+		"application/soap+xml2":                               false,
+		"multipart/related; type=\"application/soap+xml\"": false,
+		"text/html, text/xml":                              false,
+	} {
+		t.Run(value, func(t *testing.T) {
+			w := post(h, envelope("", "<d:Get/>"), contentType(value))
+			if good {
+				ok(t, w, in(ns.Device, "Done"))
+				return
+			}
+			plain(t, w, http.StatusUnsupportedMediaType)
+		})
+	}
+	w := post(h, envelope("", "<d:Get/>"), func(r *http.Request) { r.Header.Del("Content-Type") })
+	plain(t, w, http.StatusUnsupportedMediaType)
+}
+
+func TestSize(t *testing.T) {
+	h := open("Get", operation(soap.PreAuth).Handle)
+	ok(t, post(h, padded(maxBody)), in(ns.Device, "Done"))
+	plain(t, post(h, padded(maxBody+1)), http.StatusRequestEntityTooLarge)
+	// What was read is a whole request, but there was more to come.
+	plain(t, post(h, "", func(r *http.Request) {
+		r.Body = io.NopCloser(io.MultiReader(strings.NewReader(padded(1000)), cutShort{}))
+	}), http.StatusBadRequest)
+}
+
+// The same over a connection, with a body whose length is not said.
+func TestSize_Chunked(t *testing.T) {
+	server := httptest.NewServer(open("Get", operation(soap.PreAuth).Handle))
+	defer server.Close()
+	for n, want := range map[int]int{maxBody: http.StatusOK, maxBody + 1: http.StatusRequestEntityTooLarge} {
+		reply, err := server.Client().Post(server.URL, soap12, io.MultiReader(strings.NewReader(padded(n))))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := reply.Body.Close(); err != nil {
+			t.Error(err)
+		}
+		if reply.StatusCode != want {
+			t.Errorf("%d bytes give %d, want %d", n, reply.StatusCode, want)
+		}
+	}
+}
+
+func TestDispatch(t *testing.T) {
+	answer := func(name string) soap.Operation {
+		return soap.Operation{Access: soap.PreAuth, Handle: func(context.Context, *soap.Request) (any, error) {
+			return struct{ XMLName xml.Name }{xml.Name{Local: "tt:" + name}}, nil
+		}}
+	}
+	h := soap.NewHandler(&device{}, false,
+		soap.Service{Namespace: ns.Device, Operations: map[string]soap.Operation{"Get": answer("A"), "Set": answer("B")}},
+		soap.Service{Namespace: ns.Media, Operations: map[string]soap.Operation{"Get": answer("C")}},
+		soap.Service{Namespace: ns.WSNT, Operations: map[string]soap.Operation{"Renew": answer("D")}},
+		soap.Service{Namespace: "urn:other", Operations: map[string]soap.Operation{"Get": answer("E")}},
+	)
+	long := strings.Repeat("é", 100)
+	for _, tc := range []struct{ namespace, name, want string }{
+		{ns.Device, "Get", "A"},
+		{ns.Device, "Set", "B"},
+		{ns.Media, "Get", "C"},
+		{ns.WSNT, "Renew", "D"},
+		{"urn:other", "Get", "E"},
+		{ns.Media, "Set", "ter:ActionNotSupported"},
+		{ns.Device, "get", "ter:ActionNotSupported"},
+		{ns.WSNT, "Get", "ter:ActionNotSupported"},
+		{"http://www.onvif.org/ver20/ptz/wsdl", "Stop", "ter:ActionNotSupported"},
+		{"http://www.onvif.org/", "Get", "ter:ActionNotSupported"},
+		{ns.Device, long, "ter:ActionNotSupported"},
+		{"http://www.onvif.org", "Get", "ter:UnknownAction"},
+		{"https://www.onvif.org/ver10/device/wsdl", "Get", "ter:UnknownAction"},
+		{ns.WSNT + "/", "Get", "ter:UnknownAction"},
+		{ns.SOAP, "Get", "ter:UnknownAction"},
+		{"urn:other", "Set", "ter:UnknownAction"},
+		{"urn:other", long, "ter:UnknownAction"},
+		{"", "Get", "ter:UnknownAction"},
+	} {
+		t.Run(tc.name+" in "+tc.namespace, func(t *testing.T) {
+			body := fmt.Sprintf(`<%s xmlns=%q/>`, tc.name, tc.namespace)
+			w := post(h, envelope("", body), func(r *http.Request) { r.URL.Path = "/any/path" })
+			var reason, words string
+			switch tc.want {
+			case "ter:ActionNotSupported":
+				reason = fault(t, w, http.StatusInternalServerError, "s:Receiver", tc.want)
+				words = "Optional Action Not Implemented: "
+			case "ter:UnknownAction":
+				reason = fault(t, w, http.StatusBadRequest, "s:Sender", tc.want)
+				words = "Unknown Action: "
+			default:
+				ok(t, w, in(ns.Schema, tc.want))
+				return
+			}
+			name := string([]rune(tc.name)[:min(64, len([]rune(tc.name)))])
+			if reason != words+name {
+				t.Errorf("the reason is %q", reason)
+			}
+		})
+	}
+	// A prefix that is bound to nothing is of no namespace.
+	fault(t, post(h, envelope("", "<zz:Get/>")), http.StatusBadRequest, "s:Sender", "ter:UnknownAction")
+}
+
+// What an operation gives beside a reply, and what of it is sent and logged.
+func TestFaults(t *testing.T) {
+	type limits struct {
+		XMLName xml.Name `xml:"tev:PullMessagesFaultResponse"`
+		Max     string   `xml:"tev:MaxTimeout"`
+	}
+	type cause struct {
+		XMLName xml.Name `xml:"wsrf-r:ResourceUnknownFault"`
+	}
+	const secret = "/etc/secret"
+	for _, tc := range []struct {
+		name   string
+		reply  any
+		err    error
+		status int
+		codes  []string
+		reason string
+		level  string
+		says   string // in the log
+	}{
+		{name: "a fault of the client", err: soap.Invalid("ter:NoProfile", "no profile %q", "<x>"),
+			status: 400, codes: []string{"s:Sender", "ter:InvalidArgVal", "ter:NoProfile"}, reason: `no profile "<x>"`,
+			level: "debug", says: "ter:NoProfile"},
+		{name: "wrapped", err: fmt.Errorf("look in %s: %w", secret, soap.Invalid("ter:NoProfile", "no profile")),
+			status: 400, codes: []string{"s:Sender", "ter:InvalidArgVal", "ter:NoProfile"}, reason: "no profile",
+			level: "debug", says: secret},
+		{name: "a fault of a receiver", err: &soap.Fault{Receiver: true, Subcodes: []string{"wsrf-r:ResourceUnknownFault"}, Reason: "gone"},
+			status: 500, codes: []string{"s:Receiver", "wsrf-r:ResourceUnknownFault"}, reason: "gone", level: "debug", says: "gone"},
+		{name: "no subcode", err: &soap.Fault{Reason: "no"},
+			status: 400, codes: []string{"s:Sender"}, reason: "no", level: "debug", says: "no"},
+		{name: "an error of ours", err: errors.New("open " + secret),
+			status: 500, codes: []string{"s:Receiver", "ter:Action"}, reason: "Action Failed", level: "error", says: secret},
+		{name: "a fault that is nil", err: (*soap.Fault)(nil),
+			status: 500, codes: []string{"s:Receiver", "ter:Action"}, reason: "Action Failed", level: "error"},
+		{name: "a reply that cannot be written", reply: struct{ F func() }{},
+			status: 500, codes: []string{"s:Receiver", "ter:Action"}, reason: "Action Failed", level: "error", says: "func()"},
+		{name: "no reply", status: 500, codes: []string{"s:Receiver", "ter:Action"}, reason: "Action Failed", level: "error"},
+		{name: "a reply that is a nil", reply: (*done)(nil),
+			status: 500, codes: []string{"s:Receiver", "ter:Action"}, reason: "Action Failed", level: "error"},
+		{name: "a detail that cannot be written", err: &soap.Fault{Reason: "no", Detail: make(chan int)},
+			status: 500, codes: []string{"s:Receiver", "ter:Action"}, reason: "Action Failed", level: "error", says: "chan"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logged.take()
+			w := post(open("Get", func(context.Context, *soap.Request) (any, error) { return tc.reply, tc.err }),
+				envelope("<a:MessageID>m</a:MessageID>", "<d:Get/>"))
+			if reason := fault(t, w, tc.status, tc.codes...); reason != tc.reason {
+				t.Errorf("the reason is %q, want %q", reason, tc.reason)
+			}
+			if strings.Contains(w.Body.String(), secret) {
+				t.Errorf("the reply tells of our error: %s", w.Body)
+			}
+			if _, relatesTo := addressing(t, w); relatesTo != "m" {
+				t.Errorf("RelatesTo is %q", relatesTo)
+			}
+			if got := w.Header().Get("Content-Length"); got != fmt.Sprint(w.Body.Len()) {
+				t.Errorf("Content-Length is %q for %d bytes", got, w.Body.Len())
+			}
+			if find(t, w, in(ns.SOAP, "Body"), in(ns.SOAP, "Fault"), in(ns.SOAP, "Detail")) != nil {
+				t.Errorf("there is a detail: %s", w.Body)
+			}
+			got := entries(t, tc.level)
+			if len(got) != 1 || got[0]["operation"] != "Get" || !strings.Contains(fmt.Sprint(got[0]["error"]), tc.says) {
+				t.Errorf("logged %v, want one at %s that says %q", got, tc.level, tc.says)
+			}
+		})
+	}
+	t.Run("a detail", func(t *testing.T) {
+		w := post(open("Get", func(context.Context, *soap.Request) (any, error) {
+			return nil, &soap.Fault{Receiver: true, Reason: "no", Detail: []any{limits{Max: "PT5M"}, cause{}}}
+		}), envelope("", "<d:Get/>"))
+		fault(t, w, http.StatusInternalServerError, "s:Receiver")
+		detail := []xml.Name{in(ns.SOAP, "Body"), in(ns.SOAP, "Fault"), in(ns.SOAP, "Detail")}
+		at := find(t, w, append(detail, in(ns.Event, "PullMessagesFaultResponse"), in(ns.Event, "MaxTimeout"))...)
+		if at == nil || at.Text() != "PT5M" || find(t, w, append(detail, in(ns.WSRF, "ResourceUnknownFault"))...) == nil {
+			t.Errorf("the detail is not there whole: %s", w.Body)
+		}
+	})
+}
+
+type odd struct{ text string }
+
+// A panic is told of with its place, and without what it was given. The server
+// goes on.
+func TestPanic(t *testing.T) {
+	const secret = "s3cr3t"
+	var value any
+	server := httptest.NewServer(open("Get", func(_ context.Context, r *soap.Request) (any, error) {
+		if value == nil {
+			return done{}, nil
+		}
+		if value == "index" {
+			return r.Body.Child[len(r.Body.Child)], nil
+		}
+		panic(value)
+	}))
+	defer server.Close()
+	for _, tc := range []struct {
+		value any
+		says  string
+	}{
+		{secret, "string"},
+		{odd{secret}, "soap_test.odd"},
+		{"index", "index out of range [1] with length 1"},
+	} {
+		t.Run(tc.says, func(t *testing.T) {
+			logged.take()
+			value = tc.value
+			reply, err := server.Client().Post(server.URL, soap12, strings.NewReader(envelope("", "<d:Get>"+secret+"</d:Get>")))
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := recorded(t, reply)
+			fault(t, w, http.StatusInternalServerError, "s:Receiver", "ter:Action")
+			text := logged.take()
+			if strings.Contains(text, secret) || strings.Contains(w.Body.String(), secret) {
+				t.Errorf("a part of the request is told: %s\n%s", text, w.Body)
+			}
+			for _, want := range []string{`"level":"error"`, `"operation":"Get"`, tc.says, "TestPanic", "handler_test.go"} {
+				if !strings.Contains(text, want) {
+					t.Errorf("the log has no %s: %s", want, text)
+				}
+			}
+		})
+	}
+	value = nil
+	reply, err := server.Client().Post(server.URL, soap12, strings.NewReader(envelope("", "<d:Get/>")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ok(t, recorded(t, reply), in(ns.Device, "Done"))
+}
+
+// recorded reads a reply that came over a connection.
+func recorded(t testing.TB, reply *http.Response) *httptest.ResponseRecorder {
+	t.Helper()
+	w := httptest.NewRecorder()
+	for name, values := range reply.Header {
+		w.Header()[name] = values
+	}
+	w.WriteHeader(reply.StatusCode)
+	if _, err := io.Copy(w, reply.Body); err != nil {
+		t.Fatal(err)
+	}
+	if err := reply.Body.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return w
+}
+
+// An operation that waits, as PullMessages, is told when its client leaves, and
+// that is no failure of ours.
+func TestClientGone(t *testing.T) {
+	logged.take()
+	waiting, over := make(chan struct{}), make(chan struct{})
+	inner := open("Get", func(ctx context.Context, _ *soap.Request) (any, error) {
+		close(waiting)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(over)
+		inner.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+	ctx, leave := context.WithCancel(t.Context())
+	defer leave()
+	go func() {
+		<-waiting
+		leave()
+	}()
+	r, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL, strings.NewReader(envelope("", "<d:Get/>")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Header.Set("Content-Type", soap12)
+	if reply, err := server.Client().Do(r); !errors.Is(err, context.Canceled) {
+		t.Fatalf("the request gives %v, %v", reply, err)
+	}
+	<-over
+	if got := entries(t, "error"); len(got) != 0 {
+		t.Errorf("logged as errors: %v", got)
+	}
+}

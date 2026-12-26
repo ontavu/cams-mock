@@ -3,9 +3,11 @@ module github.com/ontavu/cams-mock
 go 1.26.7
 
 require (
+	github.com/beevik/etree v1.8.1
 	github.com/bluenviron/gortsplib/v5 v5.8.0
 	github.com/bluenviron/mediacommon/v2 v2.11.0
 	github.com/ontavu/cams-go-utils v0.6.1
+	github.com/ontavu/onvif/v2 v2.0.2
 	github.com/spf13/cobra v1.10.2
 )
 
@@ -17,6 +19,7 @@ require (
 	github.com/inconshreveable/mousetrap v1.1.0 // indirect
 	github.com/mattn/go-colorable v0.1.14 // indirect
 	github.com/mattn/go-isatty v0.0.20 // indirect
+	github.com/ontavu/go-wsd/v2 v2.0.0 // indirect
 	github.com/pion/randutil v0.1.0 // indirect
 	github.com/pion/rtp v1.10.6 // indirect
 	github.com/pion/sdp/v3 v3.0.20 // indirect
