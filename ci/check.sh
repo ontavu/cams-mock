@@ -44,9 +44,12 @@ go vet ./...
 # A file that starts as a copy of another may keep the comment of its package. go doc
 # then prints that for the wrong one, and go vet says nothing.
 log "package comments name their own package"
-misnamed="$(grep -rn --include='*.go' '^// Package ' . | while IFS=: read -r file line comment; do
+# grep exits 1 when it finds none, which is no failure, and 2 on a real one.
+misnamed="$({ grep -rn --include='*.go' '^// Package ' . || [ $? -eq 1 ]; } | while IFS=: read -r file line comment; do
     read -r _ _ name _ <<<"$comment"
-    grep -qxF -e "package $name" -e "package ${name}_test" "$file" || printf '\n%s:%s: %s' "$file" "$line" "$comment"
+    name="${name%%[![:alnum:]_]*}" # without the full stop of "Package x."
+    # The clause may have a comment, as in: package x // import "example.org/x"
+    grep -qxE "package ${name}(_test)?( /.*)?" "$file" || printf '\n%s:%s: %s' "$file" "$line" "$comment"
 done)"
 [ -z "$misnamed" ] || die "these comments name another package than that of their file:$misnamed"
 

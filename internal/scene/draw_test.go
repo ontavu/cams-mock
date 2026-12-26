@@ -47,6 +47,13 @@ const beats = `{"activities":[
 	{"kind":"animal","lasts":["100ms","5s"],"when":[{"every":"3.5s"}]}
 ]}`
 
+// uneven are activities of an hour and others of 100 ms, that start by chance and by a
+// beat. The long ones come often enough to be met among the others.
+var uneven = []string{
+	activity(`"1h"`, `{"per_hour":2}`), activity(`"1h"`, `{"every":"40m"}`),
+	activity(`"100ms"`, `{"per_hour":6}`), activity(`"100ms"`, `{"every":"10m"}`),
+}
+
 // instant reads a time of 2027 as clocks show it in a zone, with or without seconds.
 func instant(t testing.TB, zone *time.Location, text string) time.Time {
 	t.Helper()
@@ -598,15 +605,33 @@ func TestFarInstants(t *testing.T) {
 	}
 
 	// The last ones come, and end in their time.
-	last := p.Starting("a", end.Add(-time.Minute), end.Add(time.Hour))
-	if len(last) != 6 || !last[5].Start.Equal(end.Add(-10*time.Second)) || !last[5].End.Equal(last[5].Start.Add(lasts)) {
-		t.Fatalf("the last minute of 9999 has %+v", last)
-	}
-	if got := p.Active("a", end.Add(time.Second)); !slices.Equal(got, last[5:]) {
-		t.Errorf("a second later, %+v are under way, want %+v", got, last[5:])
-	}
-	if got := p.Next("a", end); !got.Equal(last[5].End) {
-		t.Errorf("Next(%v) = %v, want %v", end, got, last[5].End)
+	for _, tc := range []struct {
+		every  string
+		starts int           // in the last minute
+		last   time.Duration // from the last start to the end
+	}{
+		{"10s", 6, 10 * time.Second},
+		{"4.289s", 14, time.Millisecond}, // it divides the last millisecond, counted from 1970
+	} {
+		// The first activity has none then, and is too short to be looked for once 9999 is over.
+		p := parse(t, policy(activity(`"100ms"`, `{"days":["mon"],"every":"1h"}`),
+			activity(`"12s"`, `{"every":"`+tc.every+`"}`)), nil)
+		all := p.Starting("a", end.Add(-time.Minute), end.Add(time.Hour))
+		if len(all) != tc.starts {
+			t.Errorf("every %s, the last minute of 9999 has %d activities, want %d", tc.every, len(all), tc.starts)
+			continue
+		}
+		last := all[len(all)-1:]
+		if start := end.Add(-tc.last); !last[0].Start.Equal(start) || !last[0].End.Equal(start.Add(lasts)) {
+			t.Errorf("every %s, the last activity is %+v, want one from %v", tc.every, last[0], start)
+		}
+		at := last[0].End.Add(-1)
+		if got := p.Active("a", at); !slices.Equal(got, last) {
+			t.Errorf("every %s, Active(%v) = %+v, want %+v", tc.every, at, got, last)
+		}
+		if got := p.Next("a", at); !got.Equal(last[0].End) {
+			t.Errorf("every %s, Next(%v) = %v, want %v", tc.every, at, got, last[0].End)
+		}
 	}
 }
 
@@ -634,6 +659,8 @@ func policies(t *testing.T) map[string]*scene.Policy {
 		"rural-road":  builtin(t, "rural-road", paris),
 		"steady":      builtin(t, "steady", paris),
 		"mixed":       parse(t, mixed, paris),
+		"long first":  parse(t, policy(uneven...), paris),
+		"short first": parse(t, policy(uneven[2], uneven[3], uneven[0], uneven[1]), paris),
 	}
 }
 
@@ -680,6 +707,29 @@ func TestActiveAndNext(t *testing.T) {
 				t.Error("no activity begun in the hour before was met")
 			}
 		})
+	}
+}
+
+// An activity that lasts an hour does not have the beats of another drawn over that
+// hour: each is looked for over the time that it may last itself. The allocations tell,
+// where a clock would depend on the machine.
+func TestActiveAndNext_LookBack(t *testing.T) {
+	p := parse(t, `{"activities":[
+		{"kind":"digital-input","lasts":"1h","when":[{"every":"1h"}]},
+		{"kind":"motion","lasts":"1s","when":[{"every":"1.001s"}]}
+	]}`, nil)
+	at := time.Date(2027, time.January, 6, 12, 59, 59, 0, time.UTC)
+	if got := p.Active("a", at); len(got) != 2 {
+		t.Fatalf("%+v are under way, want one of each", got)
+	}
+	// Some 20 for Active, and 350 for Next, which draws the coming minute; 18,000 with
+	// the beats of the hour before.
+	const most = 2000
+	if got := testing.AllocsPerRun(10, func() { p.Active("a", at) }); got > most {
+		t.Errorf("Active makes %v allocations, want at most %d", got, most)
+	}
+	if got := testing.AllocsPerRun(10, func() { p.Next("a", at) }); got > most {
+		t.Errorf("Next makes %v allocations, want at most %d", got, most)
 	}
 }
 

@@ -285,7 +285,7 @@ func TestParse_BadName(t *testing.T) {
 
 const (
 	tooMany = ` activities an hour, adding up the busiest window of each activity: want at most 3600`
-	tooLong = ` activities under way at once on average, adding up the busiest window and the longest lasts of each activity:` +
+	tooLong = ` activities under way at once, counting each at its busiest window and its longest lasts:` +
 		` want at most 32, with fewer an hour or shorter ones`
 )
 
@@ -320,6 +320,7 @@ var wholes = []struct{ raw, says string }{
 	{policy(activity(`"1h"`, `{"per_hour":16}`), activity(`"161s"`, `{"every":"10s"}`)), `32.1` + tooLong},
 	{policy(activity(`["1s","320s"]`, `{"every":"10s"}`)), ``},
 	{policy(activity(`["1s","321s"]`, `{"every":"10s"}`)), `32.1` + tooLong},
+	{policy(activity(`["10s","1h"]`, `{"per_hour":60}`)), `60` + tooLong}, // though some 30 are, most of the time
 
 	// Met exactly, though the sum of the floats is a little over: 13 every 13 s are
 	// 3600 an hour, and one every 7 s for 224 s is 32 at once.

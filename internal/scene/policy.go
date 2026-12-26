@@ -45,7 +45,8 @@ const (
 	minLasts, maxLasts = 100 * time.Millisecond, time.Hour
 
 	// Of a policy as a whole, since a camera draws all of its activities again and
-	// again: those that start in an hour, and those under way at once on average.
+	// again: those that start in an hour, and those under way at once, as checkWhole
+	// counts them.
 	maxPolicyRate = 3600
 	maxUnderWay   = 32
 )
@@ -56,7 +57,6 @@ type Policy struct {
 	name     string
 	zone     *time.Location
 	patterns []pattern
-	longest  time.Duration // that any activity lasts
 }
 
 // pattern is an activity as a policy writes it: what comes, for how long and when.
@@ -139,14 +139,14 @@ func readPolicy(raw json.RawMessage) (*Policy, error) {
 			return nil, fmt.Errorf("activity %d: %w", i+1, err)
 		}
 		p.patterns = append(p.patterns, pat)
-		p.longest = max(p.longest, pat.longest)
 	}
 	return p, p.checkWhole()
 }
 
 // checkWhole refuses activities that are too many together, though each is within
-// its own limits. It takes each at its busiest, even when they are so at different
-// hours.
+// its own limits. It counts each at its busiest window, even when they are so at
+// different hours, and at its longest lasts, even when most are shorter: that is
+// simple, and on the safe side.
 func (p *Policy) checkWhole() error {
 	var rate, underWay float64
 	for _, pat := range p.patterns {
@@ -167,8 +167,8 @@ func (p *Policy) checkWhole() error {
 			rate, maxPolicyRate)
 	}
 	if underWay > maxUnderWay {
-		return fmt.Errorf("%v activities under way at once on average, adding up the busiest window and the longest lasts"+
-			" of each activity: want at most %d, with fewer an hour or shorter ones", underWay, maxUnderWay)
+		return fmt.Errorf("%v activities under way at once, counting each at its busiest window and its longest lasts:"+
+			" want at most %d, with fewer an hour or shorter ones", underWay, maxUnderWay)
 	}
 	return nil
 }

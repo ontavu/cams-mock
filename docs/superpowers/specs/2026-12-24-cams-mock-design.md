@@ -349,8 +349,8 @@ In the configuration file. Illustration:
   windows of one activity that overlap are refused.
 * `lasts` is a duration, or a range drawn from uniformly. Rates go up to 3600 an hour, and
   durations from 100 ms to an hour. An activity has at most 64 windows. Over a whole
-  policy, adding up the busiest window of each activity, at most 3600 activities come an
-  hour, and at most 32 are under way at once on average.
+  policy, counting each activity at its busiest window and its longest `lasts`, at most
+  3600 come an hour, and at most 32 are under way at once.
 * Hours are those of `--timezone`, or of the policy's own `timezone`.
 
 ### The policies built in

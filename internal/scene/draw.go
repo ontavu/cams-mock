@@ -36,16 +36,22 @@ var endOfTime = time.Date(10000, time.January, 1, 0, 0, 0, 0, time.UTC)
 // Nothing is kept from one call to the next: every hour that the two instants touch
 // is drawn again, so the cost grows with the hours. Callers ask for a few.
 func (p *Policy) Starting(camera string, from, to time.Time) []Activity {
+	return p.draw(camera, func(pattern) time.Time { return from }, to)
+}
+
+// draw is Starting, with a from for each pattern.
+func (p *Policy) draw(camera string, from func(pattern) time.Time, to time.Time) []Activity {
 	if to.After(endOfTime) {
 		to = endOfTime
 	}
-	if !from.Before(to) {
-		return nil
-	}
-	d := drawing{policy: p, camera: camera, from: from, to: to}
+	d := drawing{policy: p, camera: camera, to: to}
 	for n, pat := range p.patterns {
+		d.from = from(pat)
+		if !d.from.Before(to) {
+			continue
+		}
 		if pat.peak > 0 {
-			for hour := from.UTC().Truncate(time.Hour); hour.Before(to); hour = hour.Add(time.Hour) {
+			for hour := d.from.UTC().Truncate(time.Hour); hour.Before(to); hour = hour.Add(time.Hour) {
 				d.hour(n, hour)
 			}
 		}
@@ -62,15 +68,26 @@ func (p *Policy) Starting(camera string, from, to time.Time) []Activity {
 }
 
 // Active gives the activities under way at an instant, in the order of Starting.
-// The end of an activity is no part of it.
+// The end of an activity is no part of it. It looks back by the longest that each
+// pattern lasts, see lookBack.
 func (p *Policy) Active(camera string, at time.Time) []Activity {
-	begun := p.Starting(camera, at.Add(-p.longest), at.Add(time.Nanosecond))
+	begun := p.draw(camera, lookBack(at), at.Add(time.Nanosecond))
 	return slices.DeleteFunc(begun, func(a Activity) bool { return !a.End.After(at) })
+}
+
+// lookBack gives, for each pattern, the instant from which to look for what may not
+// be over at another: the longest that this very pattern lasts before it. By the
+// longest of the whole policy, one activity of an hour would have every beat of a
+// second drawn over that hour, for activities long over.
+func lookBack(at time.Time) func(pattern) time.Time {
+	return func(pat pattern) time.Time { return at.Add(-pat.longest) }
 }
 
 // Next gives the next instant at which an activity starts, is halfway or ends,
 // whatever its kind. It is always later than after, by an hour at most: when there
-// is nothing until then, the caller asks again.
+// is nothing until then, the caller asks again. Only at the last second that a
+// time.Time can hold, which no clock shows, does it give after itself. It looks back
+// as Active does, for what is under way has its crossing or its end to come.
 func (p *Policy) Next(camera string, after time.Time) time.Time {
 	after = after.UTC() // without its monotonic reading either
 	var next time.Time
@@ -78,7 +95,7 @@ func (p *Policy) Next(camera string, after time.Time) time.Time {
 	for _, ahead := range [...]time.Duration{time.Minute, time.Hour} {
 		limit := after.Add(ahead)
 		next = limit
-		for _, a := range p.Starting(camera, after.Add(-p.longest), limit) {
+		for _, a := range p.draw(camera, lookBack(after), limit) {
 			for _, at := range [...]time.Time{a.Start, a.Crossing(), a.End} {
 				if at.After(after) && at.Before(next) {
 					next = at
@@ -92,11 +109,11 @@ func (p *Policy) Next(camera string, after time.Time) time.Time {
 	return next
 }
 
-// drawing is one call to Starting: what is asked, and what is found.
+// drawing is one call to draw: what is asked, and what is found.
 type drawing struct {
 	policy   *Policy
 	camera   string
-	from, to time.Time
+	from, to time.Time // from is that of the pattern being drawn
 	found    []Activity
 }
 
