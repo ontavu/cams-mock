@@ -45,6 +45,8 @@ github.com/ontavu/cams-go-utils v0.6.1 h1:J82UMLowYq8oCY4a36BWgE5klKJiZRnzq/rpk1
 github.com/ontavu/cams-go-utils v0.6.1/go.mod h1:AdKr+l7T0BkL+cSEE6S9IJkpqKyfaMJjTJbZ9Xomo/I=
 github.com/ontavu/go-wsd/v2 v2.0.0 h1:1eor1OC1RzfpewiXAbWs0NesYuGlusim34GN7xaJGkQ=
 github.com/ontavu/go-wsd/v2 v2.0.0/go.mod h1:IS+oMUsbTUVgV84bnnqm6UjpxO9hagcCH2K5ocqZ0/A=
+github.com/ontavu/onvif/v2 v2.0.2 h1:8xuoMaApPTfsKXGbJ6Kf0pwG7w9YGKthu5xbOlvWMIE=
+github.com/ontavu/onvif/v2 v2.0.2/go.mod h1:wOzz8frkNNzaMmNjRqI/aDbLv6MmsksPnp1YHRHZt4s=
 github.com/opentracing/opentracing-go v1.1.0/go.mod h1:UkNAQd3GIcIGf0SeVgPpRdFStlNbqXla1AfSYxPUl2o=
 github.com/pkg/errors v0.8.1/go.mod h1:bwawxfHBFNV+L2hUp1rHADufV3IMtnDRdf1r5NINEl0=
 github.com/pmezard/go-difflib v1.0.0 h1:4DBwDE0NGyQoBHbLQYPwSUPoCMWR5BEzIk/f1lZbAQM=

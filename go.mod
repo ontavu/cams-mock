@@ -5,6 +5,7 @@ go 1.26.7
 require (
 	github.com/ontavu/cams-go-utils v0.6.1
 	github.com/ontavu/go-wsd/v2 v2.0.0
+	github.com/ontavu/onvif/v2 v2.0.2
 )
 
 require (
