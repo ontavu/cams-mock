@@ -1,0 +1,49 @@
+{
+  "policies": {
+    "quiet": { "activities": [] },
+    "rural-road": {
+      "activities": [
+        { "kind": "vehicle", "lasts": ["3s", "8s"],
+          "when": [
+            { "from": "06:00", "to": "09:00", "per_hour": 20 },
+            { "from": "09:00", "to": "21:00", "per_hour": 8 },
+            { "from": "21:00", "to": "06:00", "per_hour": 0.5 }
+          ] },
+        { "kind": "animal", "lasts": ["5s", "30s"],
+          "when": [ { "from": "22:00", "to": "05:00", "per_hour": 0.3 } ] },
+        { "kind": "person", "lasts": ["10s", "40s"],
+          "when": [ { "days": ["sat", "sun"], "from": "10:00", "to": "18:00", "per_hour": 1 } ] }
+      ]
+    },
+    "city-street": {
+      "activities": [
+        { "kind": "vehicle", "lasts": ["2s", "6s"],
+          "when": [
+            { "from": "07:00", "to": "10:00", "per_hour": 240 },
+            { "from": "10:00", "to": "16:00", "per_hour": 150 },
+            { "from": "16:00", "to": "20:00", "per_hour": 280 },
+            { "from": "20:00", "to": "00:00", "per_hour": 90 },
+            { "from": "00:00", "to": "07:00", "per_hour": 20 }
+          ] },
+        { "kind": "person", "lasts": ["5s", "20s"],
+          "when": [
+            { "from": "07:00", "to": "20:00", "per_hour": 60 },
+            { "from": "20:00", "to": "07:00", "per_hour": 6 }
+          ] }
+      ]
+    },
+    "front-door": {
+      "activities": [
+        { "kind": "person", "lasts": ["10s", "60s"],
+          "when": [ { "from": "08:00", "to": "20:00", "per_hour": 0.5 } ] },
+        { "kind": "digital-input", "lasts": "1s",
+          "when": [ { "from": "08:00", "to": "20:00", "per_hour": 0.3 } ] }
+      ]
+    },
+    "steady": {
+      "activities": [
+        { "kind": "vehicle", "lasts": "4s", "when": [ { "every": "10s" } ] }
+      ]
+    }
+  }
+}

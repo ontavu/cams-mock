@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/ontavu/cams-go-utils/utils"
+	"github.com/ontavu/cams-mock/internal/tz"
 	"github.com/ontavu/cams-mock/internal/uuid"
 )
 
@@ -119,9 +120,9 @@ func Load(opts Options, getenv func(string) string) (*Config, error) {
 	if opts.Interface == "" {
 		return nil, fmt.Errorf("%w: it is empty, name an interface, as lo or eth0", ErrInterface)
 	}
-	zone, err := loadZone(opts.Timezone)
+	zone, err := tz.Load(opts.Timezone)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w %w", ErrTimezone, err)
 	}
 	cfg := &Config{
 		Cameras:        cameras,
@@ -218,21 +219,4 @@ func isHostName(host string) bool {
 
 func notInLabel(r rune) bool {
 	return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_')
-}
-
-// loadZone is time.LoadLocation, without the names it accepts that do not say
-// which zone: "" is UTC to it, "Local" the host's, and "localtime" and
-// "posixrules" are links of a host's database to what the host chose, which the
-// embedded database lacks.
-func loadZone(name string) (*time.Location, error) {
-	const want = "want a zone of the IANA database, as UTC or Europe/Paris"
-	switch name {
-	case "", "Local", "localtime", "posixrules":
-		return nil, fmt.Errorf("%w %q: %s", ErrTimezone, name, want)
-	}
-	zone, err := time.LoadLocation(name)
-	if err != nil {
-		return nil, fmt.Errorf("%w %q: %s: %w", ErrTimezone, name, want, err)
-	}
-	return zone, nil
 }
