@@ -74,9 +74,10 @@ func New(cam *camera.Camera, broker *events.Broker, client *http.Client) []soap.
 			"SetSynchronizationPoint":     operation(soap.ReadMedia, pullPoint+"SetSynchronizationPointResponse", s.synchronize),
 		}},
 		{Namespace: ns.WSNT, Operations: map[string]soap.Operation{
-			"Subscribe":   operation(soap.ReadMedia, producer+"SubscribeResponse", s.subscribe),
-			"Renew":       operation(soap.ReadMedia, manager+"RenewResponse", s.renew),
-			"Unsubscribe": operation(soap.ReadMedia, manager+"UnsubscribeResponse", s.unsubscribe),
+			"Subscribe":         operation(soap.ReadMedia, producer+"SubscribeResponse", s.subscribe),
+			"GetCurrentMessage": operation(soap.ReadMedia, producer+"GetCurrentMessageResponse", s.getCurrentMessage),
+			"Renew":             operation(soap.ReadMedia, manager+"RenewResponse", s.renew),
+			"Unsubscribe":       operation(soap.ReadMedia, manager+"UnsubscribeResponse", s.unsubscribe),
 		}},
 	}
 }

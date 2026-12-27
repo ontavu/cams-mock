@@ -84,6 +84,7 @@ type granted struct {
 // grant makes the subscription that the element of a request asks for: its filter, its
 // policy and its life are said alike for a pull point and for a consumer, which add makes.
 func (s *service) grant(body *etree.Element, add func(*events.Filter, time.Duration) (*events.Subscription, error)) (granted, error) {
+	const unacceptable = "wsnt:UnacceptableInitialTerminationTimeFault"
 	if err := s.checkPolicy(body); err != nil {
 		return granted{}, err
 	}
@@ -94,15 +95,22 @@ func (s *service) grant(body *etree.Element, add func(*events.Filter, time.Durat
 	// Taken first, so that the life in the reply is no shorter than the one asked for.
 	now := time.Now()
 	life := defaultLife
-	if e := body.FindElement("InitialTerminationTime"); e != nil && !isNil(e) {
-		if life, err = s.life(soap.Text(body, "InitialTerminationTime"), now); err != nil {
-			return granted{}, err
+	if e := body.FindElement("InitialTerminationTime"); e != nil {
+		switch text := soap.Text(e, "."); {
+		case isNil(e): // it asks for a life without end, WS-BN section 4.2
+			return granted{}, s.unacceptable(unacceptable, now)
+		// Empty, it is as none: it is optional, and some clients, as that of onvif/v2, write
+		// it so when they have not set it.
+		case text != "" || len(e.ChildElements()) > 0:
+			if life, err = s.life(text, now); err != nil {
+				return granted{}, err
+			}
 		}
 	}
 	subscription, err := add(f, life)
 	switch {
 	case errors.Is(err, events.ErrOutOfRange):
-		return granted{}, s.unacceptable("wsnt:UnacceptableInitialTerminationTimeFault", now)
+		return granted{}, s.unacceptable(unacceptable, now)
 	case errors.Is(err, events.ErrTooManySubscriptions), errors.Is(err, events.ErrClosed):
 		return granted{}, s.fault("wsnt:SubscribeCreationFailedFault", err.Error())
 	case err != nil:
@@ -227,16 +235,23 @@ func duration(text string) (time.Duration, bool) {
 }
 
 // isNil tells whether an element says that it has no value, XML Schema part 1 section
-// 2.6.2. It looks at one attribute alone: to look for the namespace of each would be long
-// in a request that has thousands.
+// 2.6.2: an attribute nil of another namespace says nothing of it. What the prefixes stand
+// for is gathered once: etree would look for each among all the attributes around it, which
+// takes long in a request that has thousands.
 func isNil(e *etree.Element) bool {
-	for _, a := range e.Attr {
-		if a.Key == "nil" && a.Space != "" && a.Space != "xmlns" {
-			value := strings.TrimSpace(a.Value)
-			return a.NamespaceURI() == "http://www.w3.org/2001/XMLSchema-instance" && (value == "true" || value == "1")
+	declared := map[string]string{} // by prefix, as they are at e
+	for at := e; at != nil; at = at.Parent() {
+		for _, a := range at.Attr {
+			if _, nearer := declared[a.Key]; a.Space == "xmlns" && !nearer {
+				declared[a.Key] = a.Value
+			}
 		}
 	}
-	return false
+	return slices.ContainsFunc(e.Attr, func(a etree.Attr) bool {
+		value := strings.TrimSpace(a.Value)
+		return a.Key == "nil" && declared[a.Space] == "http://www.w3.org/2001/XMLSchema-instance" &&
+			(value == "true" || value == "1")
+	})
 }
 
 func (s *service) createPullPoint(_ context.Context, r *soap.Request) (any, error) {
@@ -250,7 +265,8 @@ func (s *service) createPullPoint(_ context.Context, r *soap.Request) (any, erro
 }
 
 // pullMessages waits for events, Core section 9.1.2. It keeps nothing of the request while
-// it does: see soap.Operation.
+// it does: see soap.Operation. What it has taken when its client leaves, before the reply
+// is written, is lost and not counted, as with a camera.
 func (s *service) pullMessages(ctx context.Context, r *soap.Request) (any, error) {
 	subscription, timeout, limit, err := s.readPull(r)
 	if err != nil {
@@ -266,12 +282,19 @@ func (s *service) pullMessages(ctx context.Context, r *soap.Request) (any, error
 	case err != nil:
 		return nil, err
 	}
+	// The end was set by Pull, a moment ago: a present that is read now may leave less than
+	// the Timeout up to it, so it is no later than that.
+	end := subscription.Expires()
+	current := time.Now()
+	if latest := end.Add(-timeout); current.After(latest) {
+		current = latest
+	}
 	return struct {
 		XMLName     xml.Name `xml:"tev:PullMessagesResponse"`
 		Current     string   `xml:"tev:CurrentTime"`
 		Termination string   `xml:"tev:TerminationTime"`
 		Messages    []any
-	}{Current: s.date(time.Now()), Termination: s.date(subscription.Expires()), Messages: messages(all)}, nil
+	}{Current: s.date(current), Termination: s.date(end), Messages: messages(all)}, nil
 }
 
 // readPull gives what a PullMessages asks for, in values that lead to nothing of the request.
@@ -318,6 +341,12 @@ func (s *service) synchronize(_ context.Context, r *soap.Request) (any, error) {
 	return struct {
 		XMLName xml.Name `xml:"tev:SetSynchronizationPointResponse"`
 	}{}, nil
+}
+
+// getCurrentMessage has no message to give, whatever the topic, as Core section 9.3.2
+// allows: the operation is of the NotificationProducer interface, which is here.
+func (s *service) getCurrentMessage(context.Context, *soap.Request) (any, error) {
+	return nil, s.fault("wsnt:NoCurrentMessageOnTopicFault", "no current message is kept of any topic")
 }
 
 func (s *service) renew(_ context.Context, r *soap.Request) (any, error) {

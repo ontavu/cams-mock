@@ -280,8 +280,16 @@ func TestConsumerAddress(t *testing.T) {
 		"http://viewer:5ecret@a.invalid/": false,
 		"http://@a.invalid/":              false,
 		"http://viewer:5ecret@%zz/":       false,
+
+		// WS-Addressing keeps these two for itself, and them alone.
+		"http://www.w3.org/2005/08/addressing/anonymous":  false,
+		" http://www.w3.org/2005/08/addressing/none\n":    false,
+		"http://www.w3.org/2005/08/addressing/anonymous/": true,
+		"http://www.w3.org/2005/08/addressing/none?a":     true,
+		"https://www.w3.org/2005/08/addressing/anonymous": true,
+		"http://www.w3.org/2005/08/addressing/nonesuch":   true,
 	} {
-		t.Run(address[:min(len(address), 40)], func(t *testing.T) {
+		t.Run(address[max(0, len(address)-40):], func(t *testing.T) {
 			inABubble(t, func(t *testing.T, l *lab) {
 				if good {
 					l.subscriptionPath(t, subscribeTo(address))
@@ -337,6 +345,11 @@ func TestFailingConsumer(t *testing.T) {
 		"a redirect": {func(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, "/elsewhere", http.StatusTemporaryRedirect)
 		}, "status 307"},
+		// The error of net/http quotes where it was sent to.
+		"a redirect to nothing that can be read": {func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Location", r.URL.Path+"/%zz")
+			w.WriteHeader(http.StatusFound)
+		}, "the consumer does not answer"},
 		"another host": {func(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, "http://b.invalid/", http.StatusFound)
 		}, "status 302"},
@@ -378,8 +391,11 @@ func TestFailingConsumer(t *testing.T) {
 				}
 				warned := 0
 				for _, line := range logged.lines(t, "") {
+					if text := fmt.Sprint(line); strings.Contains(text, "/notify") || strings.Contains(text, "5ecret") {
+						t.Errorf("the log has %q", text)
+					}
 					if line["level"] == "debug" {
-						if line["consumer"] != nil && line["consumer"] != "http://consumer.invalid:8080/notify" {
+						if line["consumer"] != nil && line["consumer"] != "http://consumer.invalid:8080" {
 							t.Errorf("the log has the consumer %q", line["consumer"])
 						}
 						continue
@@ -420,36 +436,43 @@ func TestTimeOfACall(t *testing.T) {
 	}
 }
 
-// The errors of the network name the address that they are about: neither the query of a
-// consumer nor its host is in the log but where they may be.
+// The errors of the network name the address that they are about. The log has where it
+// leads, at debug alone, and nothing else of it: the path of a webhook is its secret.
 func TestLogOfAConsumer(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		l := start(t, "steady")
-		refused := transport(func(r *http.Request) (*http.Response, error) {
-			return nil, fmt.Errorf("dial tcp %s: connection refused", r.URL.Host)
-		})
-		l.server = servicetest.Serve(t, l.cam, event.New(l.cam, l.broker, &http.Client{Transport: refused})...)
-		logged.lines(t, "")
-		l.subscriptionPath(t, subscribeTo(consumerURL))
-		time.Sleep(time.Minute)
-		levels := map[any]int{}
-		for _, line := range logged.lines(t, "") {
-			text := fmt.Sprint(line)
-			if strings.Contains(text, "5ecret") {
-				t.Errorf("the log has %s", text)
-			}
-			if strings.Contains(text, "consumer.invalid") {
-				levels[line["level"]]++
-				if want := "dial tcp consumer.invalid:8080: connection refused"; line["error"] != want || line["camera"] != "lab-1" ||
-					line["consumer"] != "http://consumer.invalid:8080/notify" || line["lost"] != 1.0 {
-					t.Errorf("the log has %s", text)
+	for address, tc := range map[string]struct{ consumer, host string }{
+		"http://hub.invalid:8123/api/webhook/5ecret?key=5ecret": {"http://hub.invalid:8123", "hub.invalid:8123"},
+		"https://[2001:db8::1]/api/webhook/5ecret#5ecret":       {"https://[2001:db8::1]", "[2001:db8::1]"},
+	} {
+		t.Run(tc.host, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				l := start(t, "steady")
+				refused := transport(func(r *http.Request) (*http.Response, error) {
+					return nil, fmt.Errorf("dial tcp %s: connection refused", r.URL.Host)
+				})
+				l.server = servicetest.Serve(t, l.cam, event.New(l.cam, l.broker, &http.Client{Transport: refused})...)
+				logged.lines(t, "")
+				l.subscriptionPath(t, subscribeTo(address))
+				time.Sleep(time.Minute)
+				levels := map[any]int{}
+				for _, line := range logged.lines(t, "") {
+					text := fmt.Sprint(line)
+					if strings.Contains(text, "5ecret") || strings.Contains(text, "webhook") {
+						t.Errorf("the log has %s", text)
+					}
+					if strings.Contains(text, tc.host) {
+						levels[line["level"]]++
+						if want := "dial tcp " + tc.host + ": connection refused"; line["error"] != want || line["camera"] != "lab-1" ||
+							line["consumer"] != tc.consumer || line["lost"] != 1.0 {
+							t.Errorf("the log has %s", text)
+						}
+					}
 				}
-			}
-		}
-		if levels["debug"] != 5 || len(levels) != 1 {
-			t.Errorf("the consumer is in the log at the levels %v, want five at debug", levels)
-		}
-	})
+				if levels["debug"] != 5 || len(levels) != 1 {
+					t.Errorf("the consumer is in the log at the levels %v, want five at debug", levels)
+				}
+			})
+		})
+	}
 }
 
 // What a consumer answers is read up to 64 KB, and closed.

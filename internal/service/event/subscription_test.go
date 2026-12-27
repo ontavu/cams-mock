@@ -22,9 +22,11 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -48,6 +50,7 @@ const (
 	unsupportedPolicy = "wsnt:UnsupportedPolicyRequestFault"
 	unknownPolicy     = "wsnt:UnrecognizedPolicyRequestFault"
 	invalidFilter     = "wsnt:InvalidFilterFault"
+	noMessage         = "wsnt:NoCurrentMessageOnTopicFault"
 
 	xsi = `xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" `
 )
@@ -170,7 +173,8 @@ func TestFaults(t *testing.T) {
 	renew := func(text string) string {
 		return "<wsnt:Renew><wsnt:TerminationTime>" + text + "</wsnt:TerminationTime></wsnt:Renew>"
 	}
-	const bounds = "wsnt:MinimumTime \"2010-06-01T12:00:00.000Z\"\nwsnt:MaximumTime \"2010-06-01T13:00:00.000Z\"\n"
+	// The present and the default life, and the present and the longest.
+	const bounds = "wsnt:MinimumTime \"2010-06-01T12:01:00.000Z\"\nwsnt:MaximumTime \"2010-06-01T13:00:00.000Z\"\n"
 	for name, tc := range map[string]struct {
 		request       string
 		subcode, says string
@@ -220,36 +224,51 @@ func TestFaults(t *testing.T) {
 			offending("UnrecognizedPolicy", `"`+strings.Repeat("a", 256)+`"`)},
 		"a policy in a text": {policy(">a"), unknownPolicy, "text", ""},
 
-		"a life of nothing":               {initial("PT0S"), badInitialTime, "PT1H", bounds},
-		"a life below zero":               {initial("-PT1M"), badInitialTime, "PT1H", bounds},
-		"a life over the longest":         {initial("PT1H0.001S"), badInitialTime, "PT1H", bounds},
-		"a life of a year":                {initial("P1Y"), badInitialTime, "PT1H", bounds},
-		"a life of minus a month":         {initial("-P1M"), badInitialTime, "PT1H", bounds},
-		"a life of centuries":             {initial("P99999999999999999999D"), badInitialTime, "PT1H", bounds},
-		"a date that is past":             {initial("2010-06-01T11:59:59Z"), badInitialTime, "PT1H", bounds},
-		"the present":                     {initial(began), badInitialTime, "PT1H", bounds},
-		"a date too far":                  {initial("2010-06-01T15:00:01+02:00"), badInitialTime, "PT1H", bounds},
-		"the host's date":                 {initial("2000-01-01T00:01:00Z"), badInitialTime, "PT1H", bounds},
-		"a word for a time":               {initial("soon"), "ter:InvalidArgVal", `"soon"`, ""},
-		"no time in the element":          {initial(""), "ter:InvalidArgVal", `""`, ""},
-		"a duration that is none":         {initial("P1YT"), "ter:InvalidArgVal", `"P1YT"`, ""},
-		"a day alone":                     {initial("2010-06-01"), "ter:InvalidArgVal", `"2010-06-01"`, ""},
-		"a day that is none":              {initial("2010-06-31T00:00:00Z"), "ter:InvalidArgVal", `"2010-06-31T00:00:00Z"`, ""},
-		"to renew for nothing":            {renew("PT0S"), badTime, "PT1H", bounds},
-		"to renew for too long":           {renew("P1D"), badTime, "PT1H", bounds},
-		"to renew until the past":         {renew("2010-06-01T11:59:59Z"), badTime, "PT1H", bounds},
-		"to renew for ever":               {"<wsnt:Renew " + xsi + `><wsnt:TerminationTime xsi:nil="true"/></wsnt:Renew>`, badTime, "PT1H", bounds},
-		"to renew until a word":           {renew("soon"), "ter:InvalidArgVal", `"soon"`, ""},
-		"to renew without a time":         {"<wsnt:Renew/>", "ter:InvalidArgs", "TerminationTime", ""},
-		"a pull without a Timeout":        {"<tev:PullMessages><tev:MessageLimit>1</tev:MessageLimit></tev:PullMessages>", "ter:InvalidArgs", "Timeout", ""},
-		"a pull without a MessageLimit":   {"<tev:PullMessages><tev:Timeout>PT1M</tev:Timeout></tev:PullMessages>", "ter:InvalidArgs", "MessageLimit", ""},
-		"a pull for a word":               {pull("soon", 1), "ter:InvalidArgs", `"soon"`, ""},
-		"a pull of a word":                {strings.Replace(pull("PT1M", 1), ">1<", ">all<", 1), "ter:InvalidArgs", `"all"`, ""},
-		"a pull of more than an xs:int":   {strings.Replace(pull("PT1M", 1), ">1<", ">2147483648<", 1), "ter:InvalidArgs", `"2147483648"`, ""},
-		"a pull for less than nothing":    {pull("-PT0.001S", 1), "ter:InvalidArgVal", "Timeout", ""},
-		"a pull for less by a year":       {pull("-P1Y", 1), "ter:InvalidArgVal", "Timeout", ""},
-		"a pull of nothing":               {pull("PT1M", 0), "ter:InvalidArgVal", "MessageLimit", ""},
-		"a pull of less than nothing":     {pull("PT1M", -1), "ter:InvalidArgVal", "MessageLimit", ""},
+		"a life for ever":              {create("<tev:InitialTerminationTime " + xsi + `xsi:nil="true"/>`), badInitialTime, "PT1H", bounds},
+		"a life for ever, by a number": {create("<tev:InitialTerminationTime " + xsi + `xsi:nil=" 1 ">PT1M</tev:InitialTerminationTime>`), badInitialTime, "PT1H", bounds},
+		"a life for ever, after a nil of another": {create("<tev:InitialTerminationTime " + xsi +
+			`xmlns:far="urn:far" far:nil="false" xsi:nil="true"/>`), badInitialTime, "PT1H", bounds},
+		"a life for ever, its prefix declared above": {`<tev:CreatePullPointSubscription xmlns:i="http://www.w3.org/2001/XMLSchema-instance">` +
+			`<tev:InitialTerminationTime i:nil="true"/></tev:CreatePullPointSubscription>`, badInitialTime, "PT1H", bounds},
+		"to renew for ever, after a nil of another": {"<wsnt:Renew " + xsi + `xmlns:far="urn:far"><wsnt:TerminationTime far:nil="1" xsi:nil="true"/></wsnt:Renew>`,
+			badTime, "PT1H", bounds},
+		"a consumer for ever": {strings.Replace(subscribeTo(consumerURL), "</wsnt:ConsumerReference>",
+			"</wsnt:ConsumerReference><wsnt:InitialTerminationTime "+xsi+`xsi:nil="true"/>`, 1), badInitialTime, "PT1H", bounds},
+		"a life of nothing":             {initial("PT0S"), badInitialTime, "PT1H", bounds},
+		"a life below zero":             {initial("-PT1M"), badInitialTime, "PT1H", bounds},
+		"a life over the longest":       {initial("PT1H0.001S"), badInitialTime, "PT1H", bounds},
+		"a life of a year":              {initial("P1Y"), badInitialTime, "PT1H", bounds},
+		"a life of minus a month":       {initial("-P1M"), badInitialTime, "PT1H", bounds},
+		"a life of centuries":           {initial("P99999999999999999999D"), badInitialTime, "PT1H", bounds},
+		"a date that is past":           {initial("2010-06-01T11:59:59Z"), badInitialTime, "PT1H", bounds},
+		"the present":                   {initial(began), badInitialTime, "PT1H", bounds},
+		"a date too far":                {initial("2010-06-01T15:00:01+02:00"), badInitialTime, "PT1H", bounds},
+		"the host's date":               {initial("2000-01-01T00:01:00Z"), badInitialTime, "PT1H", bounds},
+		"a word for a time":             {initial("soon"), "ter:InvalidArgVal", `"soon"`, ""},
+		"something else in the element": {initial("<tev:a/>"), "ter:InvalidArgVal", `""`, ""},
+		"a duration that is none":       {initial("P1YT"), "ter:InvalidArgVal", `"P1YT"`, ""},
+		"a day alone":                   {initial("2010-06-01"), "ter:InvalidArgVal", `"2010-06-01"`, ""},
+		"a day that is none":            {initial("2010-06-31T00:00:00Z"), "ter:InvalidArgVal", `"2010-06-31T00:00:00Z"`, ""},
+		"to renew for nothing":          {renew("PT0S"), badTime, "PT1H", bounds},
+		"to renew for too long":         {renew("P1D"), badTime, "PT1H", bounds},
+		"to renew until the past":       {renew("2010-06-01T11:59:59Z"), badTime, "PT1H", bounds},
+		"to renew for ever":             {"<wsnt:Renew " + xsi + `><wsnt:TerminationTime xsi:nil="true"/></wsnt:Renew>`, badTime, "PT1H", bounds},
+		"to renew until a word":         {renew("soon"), "ter:InvalidArgVal", `"soon"`, ""},
+		"to renew until nothing":        {renew(""), "ter:InvalidArgVal", `""`, ""},
+		"to renew without a time":       {"<wsnt:Renew/>", "ter:InvalidArgs", "TerminationTime", ""},
+		"a pull without a Timeout":      {"<tev:PullMessages><tev:MessageLimit>1</tev:MessageLimit></tev:PullMessages>", "ter:InvalidArgs", "Timeout", ""},
+		"a pull without a MessageLimit": {"<tev:PullMessages><tev:Timeout>PT1M</tev:Timeout></tev:PullMessages>", "ter:InvalidArgs", "MessageLimit", ""},
+		"a pull for a word":             {pull("soon", 1), "ter:InvalidArgs", `"soon"`, ""},
+		"a pull of a word":              {strings.Replace(pull("PT1M", 1), ">1<", ">all<", 1), "ter:InvalidArgs", `"all"`, ""},
+		"a pull of more than an xs:int": {strings.Replace(pull("PT1M", 1), ">1<", ">2147483648<", 1), "ter:InvalidArgs", `"2147483648"`, ""},
+		"a pull for less than nothing":  {pull("-PT0.001S", 1), "ter:InvalidArgVal", "Timeout", ""},
+		"a pull for less by a year":     {pull("-P1Y", 1), "ter:InvalidArgVal", "Timeout", ""},
+		"a pull of nothing":             {pull("PT1M", 0), "ter:InvalidArgVal", "MessageLimit", ""},
+		"a pull of less than nothing":   {pull("PT1M", -1), "ter:InvalidArgVal", "MessageLimit", ""},
+		// Whatever is asked, there is none.
+		"a current message of nothing": {"<wsnt:GetCurrentMessage/>", noMessage, noCurrent, ""},
+		"a current message of a dialect that is none": {
+			`<wsnt:GetCurrentMessage><wsnt:Topic Dialect="urn:a">nowhere:X</wsnt:Topic></wsnt:GetCurrentMessage>`, noMessage, noCurrent, ""},
 		"a consumer without a reference":  {"<wsnt:Subscribe/>", createFailed, "ConsumerReference", ""},
 		"a consumer without an address":   {"<wsnt:Subscribe><wsnt:ConsumerReference/></wsnt:Subscribe>", createFailed, "address", ""},
 		"a consumer that wants something": {strings.Replace(subscribeTo(consumerURL), "</wsa:Address>", "</wsa:Address><wsa:ReferenceParameters><a/></wsa:ReferenceParameters>", 1), createFailed, "ReferenceParameters", ""},
@@ -261,7 +280,8 @@ func TestFaults(t *testing.T) {
 				// they change in nothing.
 				manager := l.subscriptionPath(t, createPullPoint)
 				to := manager
-				if strings.HasPrefix(tc.request, "<tev:Create") || strings.HasPrefix(tc.request, "<wsnt:Subscribe") {
+				if strings.HasPrefix(tc.request, "<tev:Create") || strings.HasPrefix(tc.request, "<wsnt:Subscribe") ||
+					strings.HasPrefix(tc.request, "<wsnt:GetCurrent") {
 					to = path
 				}
 				l.refuses(t, to, tc.request, tc.subcode, tc.says, tc.more)
@@ -353,24 +373,72 @@ func TestAddress(t *testing.T) {
 // fault, or none for "".
 func (l *lab) asks(t testing.TB, operation, request, path, to, subcode string) {
 	t.Helper()
-	envelope := "<s:Envelope"
-	for _, a := range ns.Declarations() {
-		envelope += fmt.Sprintf(" %s=%q", a.Name.Local, a.Value)
-	}
-	doc := etree.NewDocument()
-	if err := doc.ReadFromString(envelope + ">" + request + "</s:Envelope>"); err != nil {
-		t.Fatal(err)
-	}
-	var handle func(context.Context, *soap.Request) (any, error)
-	for _, service := range l.services {
-		if o, ok := service.Operations[operation]; ok {
-			handle = o.Handle
-		}
-	}
-	_, err := handle(t.Context(), &soap.Request{Body: doc.Root().ChildElements()[0], Path: path, To: to})
+	_, err := handleOf(l.services, operation)(t.Context(), &soap.Request{Body: elementOf(t, request), Path: path, To: to})
 	var fault *soap.Fault
 	if errors.As(err, &fault) != (subcode != "") || err != nil && (fault == nil || !slices.Equal(fault.Subcodes, []string{subcode})) {
 		t.Errorf("%s at %.80s, to %.80s: %v, want %q", operation, path, to, err, subcode)
+	}
+}
+
+// envelopeStart is the start of the envelope of a request, but for the '>' of its tag, with
+// the declarations of the prefixes of ns.
+func envelopeStart() string {
+	start := "<s:Envelope"
+	for _, a := range ns.Declarations() {
+		start += fmt.Sprintf(" %s=%q", a.Name.Local, a.Value)
+	}
+	return start
+}
+
+// elementOf reads the element of a request, for a call without HTTP.
+func elementOf(t testing.TB, request string) *etree.Element {
+	t.Helper()
+	doc := etree.NewDocument()
+	if err := doc.ReadFromString(envelopeStart() + ">" + request + "</s:Envelope>"); err != nil {
+		t.Fatal(err)
+	}
+	return doc.Root().ChildElements()[0]
+}
+
+// handleOf is what an operation of the services does.
+func handleOf(services []soap.Service, operation string) func(context.Context, *soap.Request) (any, error) {
+	for _, service := range services {
+		if o, ok := service.Operations[operation]; ok {
+			return o.Handle
+		}
+	}
+	return nil
+}
+
+// A pull leaves its subscription for its Timeout at least after the CurrentTime that it
+// says, ONVIF Core section 9.1.2. A present that is read after that end was set is a
+// millisecond short now and then. No time passes between the two in a bubble: this one goes
+// by the real clock, over as many pulls as it takes to see it.
+func TestPullLeavesItsTimeout(t *testing.T) {
+	cam := servicetest.Camera(t)
+	broker := events.New(cam, builtin(t, "steady")) // which does not run
+	subscription, err := broker.PullPoint(nil, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handle := handleOf(event.New(cam, broker, http.DefaultClient), "PullMessages")
+	request := &soap.Request{Body: elementOf(t, pull("PT1M", 1)), Path: "/onvif/subscription/" + subscription.ID()}
+	for start := time.Now(); time.Since(start) < 200*time.Millisecond; {
+		subscription.Synchronize() // for the pull to have something, and to be back at once
+		reply, err := handle(t.Context(), request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		at := func(field string) time.Time {
+			date, err := time.Parse(time.RFC3339, reflect.ValueOf(reply).FieldByName(field).String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			return date
+		}
+		if left := at("Termination").Sub(at("Current")); left < time.Minute {
+			t.Fatalf("a pull of a minute leaves %v", left)
+		}
 	}
 }
 
@@ -380,27 +448,60 @@ func TestTerminationTime(t *testing.T) {
 	const element = "tev:InitialTerminationTime"
 	time := func(text string) string { return "<" + element + ">" + text + "</" + element + ">" }
 	for name, tc := range map[string]struct{ inside, end string }{
-		"nothing":                 {"", "12:01:00.000Z"},
-		"nil":                     {"<" + element + " " + xsi + `xsi:nil="true"/>`, "12:01:00.000Z"},
-		"nil by a number":         {"<" + element + " " + xsi + `xsi:nil=" 1 "/>`, "12:01:00.000Z"},
-		"not nil":                 {"<" + element + " " + xsi + `xsi:nil="false">PT2M</` + element + ">", "12:02:00.000Z"},
-		"nil of another":          {"<" + element + ` xmlns:far="urn:far" far:nil="true">PT2M</` + element + ">", "12:02:00.000Z"},
-		"a duration":              {time("PT10M"), "12:10:00.000Z"},
-		"the longest":             {time(" PT1H\n"), "13:00:00.000Z"},
-		"a millisecond":           {time("PT0.001S"), "12:00:00.001Z"},
-		"months of none":          {time("P0Y0M0DT90S"), "12:01:30.000Z"},
-		"a date":                  {time("2010-06-01T12:10:00Z"), "12:10:00.000Z"},
-		"a date with a fraction":  {time("2010-06-01T12:10:00.25Z"), "12:10:00.250Z"},
-		"a date of another zone":  {time("2010-06-01T14:10:00+02:00"), "12:10:00.000Z"},
-		"a date without a zone":   {time("2010-06-01T12:10:00"), "12:10:00.000Z"},
-		"the farthest that it is": {time("2010-06-01T13:00:00Z"), "13:00:00.000Z"},
+		"nothing":           {"", "12:01:00.000Z"},
+		"an empty element":  {time(""), "12:01:00.000Z"},
+		"white space alone": {time(" \t\r\n "), "12:01:00.000Z"},
+		"not nil":           {"<" + element + " " + xsi + `xsi:nil="false">PT2M</` + element + ">", "12:02:00.000Z"},
+		"nil of another":    {"<" + element + ` xmlns:far="urn:far" far:nil="true">PT2M</` + element + ">", "12:02:00.000Z"},
+		// The nearest declaration of a prefix is the one that counts.
+		"nil of another, by a prefix that is declared again": {`<tev:CreatePullPointSubscription xmlns:p="http://www.w3.org/2001/XMLSchema-instance">` +
+			"<" + element + ` xmlns:p="urn:far" p:nil="true">PT2M</` + element + "></tev:CreatePullPointSubscription>", "12:02:00.000Z"},
+		"nil of no namespace":            {"<" + element + ` nil="true">PT2M</` + element + ">", "12:02:00.000Z"},
+		"a policy that asks for nothing": {`<tev:SubscriptionPolicy ChangedOnly="0"/>`, "12:01:00.000Z"},
+		"a duration":                     {time("PT10M"), "12:10:00.000Z"},
+		"the longest":                    {time(" PT1H\n"), "13:00:00.000Z"},
+		"a millisecond":                  {time("PT0.001S"), "12:00:00.001Z"},
+		"months of none":                 {time("P0Y0M0DT90S"), "12:01:30.000Z"},
+		"a date":                         {time("2010-06-01T12:10:00Z"), "12:10:00.000Z"},
+		"a date with a fraction":         {time("2010-06-01T12:10:00.25Z"), "12:10:00.250Z"},
+		"a date of another zone":         {time("2010-06-01T14:10:00+02:00"), "12:10:00.000Z"},
+		"a date without a zone":          {time("2010-06-01T12:10:00"), "12:10:00.000Z"},
+		"the farthest that it is":        {time("2010-06-01T13:00:00Z"), "13:00:00.000Z"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			inABubble(t, func(t *testing.T, l *lab) {
-				reply := l.server.Post(t, "viewer", path, create(tc.inside))
+				request := tc.inside
+				if !strings.HasPrefix(request, "<tev:Create") {
+					request = create(request)
+				}
+				reply := l.server.Post(t, "viewer", path, request)
 				current, end := soap.Text(reply.Body, "CurrentTime"), soap.Text(reply.Body, "TerminationTime")
 				if current != began || end != "2010-06-01T"+tc.end {
 					t.Errorf("the times are %q and %q, want %s: %s", current, end, tc.end, reply.Raw)
+				}
+			})
+		})
+	}
+}
+
+// Core section 9.3.2 wants in this fault a time that is taken: a client may send back
+// either of the two as it is, a few seconds later.
+func TestTimesOfAFault(t *testing.T) {
+	for _, which := range []string{"MinimumTime", "MaximumTime"} {
+		t.Run(which, func(t *testing.T) {
+			inABubble(t, func(t *testing.T, l *lab) {
+				manager := l.subscriptionPath(t, createPullPoint)
+				for _, ask := range []struct{ path, request string }{
+					{path, create("<tev:InitialTerminationTime>%s</tev:InitialTerminationTime>")},
+					{manager, "<wsnt:Renew><wsnt:TerminationTime>%s</wsnt:TerminationTime></wsnt:Renew>"},
+				} {
+					refused := l.server.Post(t, "viewer", ask.path, fmt.Sprintf(ask.request, "PT0S"))
+					given := soap.Text(refused.Body, ".//"+which)
+					time.Sleep(5 * time.Second)
+					reply := l.server.Post(t, "viewer", ask.path, fmt.Sprintf(ask.request, given))
+					if end := soap.Text(reply.Body, "TerminationTime"); given == "" || end != given {
+						t.Errorf("the %s of\n%s\nis %q, and to send it back gives\n%s", which, refused.Raw, given, reply.Raw)
+					}
 				}
 			})
 		})
@@ -605,12 +706,14 @@ func TestSubscribeAtTheEnd(t *testing.T) {
 	})
 }
 
-// inUse is the memory that something holds.
-func inUse() uint64 {
+// inUse is the memory that something holds. It is signed: a test may hold less than what
+// those before it leave to be freed.
+func inUse() int64 {
 	var stats runtime.MemStats
 	runtime.GC()
+	runtime.GC() // a sync.Pool lets go of what it has at the second
 	runtime.ReadMemStats(&stats)
-	return stats.HeapAlloc
+	return int64(stats.HeapAlloc)
 }
 
 // sent is a body that is gone once it is read, as one that comes by a connection.
@@ -631,12 +734,7 @@ func largestPull(t testing.TB, manager string) string {
 	t.Helper()
 	const maxBody, maxTokens = 256 << 10, 4096
 	envelope := func(to, more string) string {
-		var b strings.Builder
-		b.WriteString("<s:Envelope")
-		for _, a := range ns.Declarations() {
-			fmt.Fprintf(&b, " %s=%q", a.Name.Local, a.Value)
-		}
-		return b.String() + "><s:Header><wsa:To>" + to + "</wsa:To></s:Header><s:Body>" +
+		return envelopeStart() + "><s:Header><wsa:To>" + to + "</wsa:To></s:Header><s:Body>" +
 			strings.Replace(pull("PT5M", 1), "</tev:PullMessages>", more+"</tev:PullMessages>", 1) + "</s:Body></s:Envelope>"
 	}
 	bare := envelope(manager, "")
@@ -710,7 +808,75 @@ func TestWaitingPullsHoldNoRequest(t *testing.T) {
 		for range all {
 			<-over
 		}
+		// What was there before has to be there still, or its end would hide what is held.
 		runtime.KeepAlive(all)
+		runtime.KeepAlive(request)
+	})
+}
+
+// What a subscription keeps of its request is a copy: it keeps it for up to an hour, and a
+// process has 320. Each is asked here with a request of 250 KB, which is white space around
+// the two expressions of a filter and, for a consumer, around its address.
+func TestSubscriptionsHoldNoRequest(t *testing.T) {
+	const cameras, subscriptions, size = 32, 32 * events.MaxSubscriptions, 250 << 10
+	synctest.Test(t, func(t *testing.T) {
+		limits, p := soap.NewLimits(), builtin(t, "steady")
+		answering := &http.Client{Transport: transport(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusNoContent, Body: http.NoBody}, nil
+		})}
+		// Each %[1]s is where white space goes.
+		filter := topicFilter(concrete, "%[1]stns1:VideoSource/MotionAlarm") +
+			contentFilter(itemFilter, `%[1]sboolean(//tt:SimpleItem[@Name="State"])`)
+		request := func(body string, parts int) string {
+			with := func(space string) string {
+				return envelopeStart() + "><s:Body>" + fmt.Sprintf(body, space) + "</s:Body></s:Envelope>"
+			}
+			return with(strings.Repeat(" ", (size-len(with("")))/parts))
+		}
+		requests := []string{
+			request(create("<tev:Filter>"+filter+"</tev:Filter>"), 2),
+			request("<wsnt:Subscribe><wsnt:ConsumerReference><wsa:Address>%[1]s"+consumerURL+"</wsa:Address></wsnt:ConsumerReference>"+
+				"<wsnt:Filter>"+filter+"</wsnt:Filter></wsnt:Subscribe>", 3),
+		}
+		var brokers []*events.Broker
+		var handlers []http.Handler
+		for range cameras {
+			cam := servicetest.Camera(t)
+			broker := events.New(cam, p) // which does not run: nothing comes but the state
+			brokers = append(brokers, broker)
+			handlers = append(handlers, limits.NewHandler(device.Guard(cam), true, event.New(cam, broker, answering)...))
+		}
+		before := inUse()
+		var asked sync.WaitGroup
+		for i := range subscriptions {
+			asked.Go(func() {
+				r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, &sent{requests[i%2]})
+				r.Header.Set("Content-Type", "application/soap+xml")
+				w := httptest.NewRecorder()
+				handlers[i/events.MaxSubscriptions].ServeHTTP(w, r)
+				if w.Code != http.StatusOK {
+					t.Errorf("a subscription is answered %d, %.2000s", w.Code, w.Body)
+				}
+			})
+			if i%8 == 7 { // as many as are read at once
+				asked.Wait()
+			}
+		}
+		asked.Wait()
+		synctest.Wait() // for each consumer to have the state
+		held := inUse() - before
+		// What was there before has to be there still, or its end would hide what is held.
+		runtime.KeepAlive(requests)
+		runtime.KeepAlive(handlers)
+		t.Logf("%d subscriptions hold %d KB", subscriptions, held>>10)
+		if held > 8<<20 {
+			t.Errorf("%d subscriptions hold %d KB, want 8 MB at most", subscriptions, held>>10)
+		}
+		stopped, stop := context.WithCancel(t.Context())
+		stop()
+		for _, broker := range brokers {
+			broker.Run(stopped) // which ends the pushes
+		}
 	})
 }
 

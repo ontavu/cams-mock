@@ -364,6 +364,9 @@ func TestAddressing(t *testing.T) {
 		{"both", blocks, "<d:Pull/>", 200, "http://160.10.64.10/Subscription?Idx=0&b", "urn:PullResponse", id},
 		{"a fault of the operation", blocks, "<d:Refuse/>", 400, "http://160.10.64.10/Subscription?Idx=0&b", faultAction, id},
 		{"not offered", blocks, "<d:Other/>", 500, "", "-", id},
+		// Section 9.9 has it for the faults of WS-BaseNotification, and so of events.
+		{"not offered, of events", blocks, `<Seek xmlns="` + ns.Event + `"/>`, 500, "", faultAction, id},
+		{"not offered, of notifications", "", `<PauseSubscription xmlns="` + ns.WSNT + `"/>`, 500, "", faultAction, "-"},
 		{"not understood, said first", `<x e:mustUnderstand="1"/>` + blocks, "<d:Pull/>", 500, "", "-", id},
 		{"a bad body", blocks, "", 400, "", "-", id},
 		{"an empty identifier", "<a:MessageID/>", "<d:Get/>", 200, "", "-", "-"},

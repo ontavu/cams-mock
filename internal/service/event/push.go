@@ -30,6 +30,7 @@ import (
 	"github.com/beevik/etree"
 	"github.com/ontavu/cams-go-utils/utils"
 	"github.com/ontavu/cams-mock/internal/events"
+	"github.com/ontavu/cams-mock/internal/ns"
 	"github.com/ontavu/cams-mock/internal/soap"
 	"github.com/ontavu/cams-mock/internal/uuid"
 )
@@ -76,10 +77,12 @@ func (s *service) consumer(body *etree.Element) (string, error) {
 	}
 	text := soap.Text(reference, "Address")
 	address, err := url.Parse(text)
+	// The last two are those that WS-Addressing 1.0 Core section 2.1 keeps for itself: they
+	// are the address of nothing that could be called.
 	if len(text) > maxAddress || err != nil || address.Scheme != "http" && address.Scheme != "https" ||
-		address.Hostname() == "" || address.User != nil {
-		return "", s.fault(failed, fmt.Sprintf(
-			"the address of the consumer: want a whole URL of http or https, without a user, in %d bytes at most", maxAddress))
+		address.Hostname() == "" || address.User != nil || text == ns.WSA+"/anonymous" || text == ns.WSA+"/none" {
+		return "", s.fault(failed, fmt.Sprintf("the address of the consumer: want a whole URL of http or https, "+
+			"without a user, in %d bytes at most, and none that WS-Addressing keeps for itself", maxAddress))
 	}
 	return strings.Clone(text), nil
 }
@@ -129,13 +132,25 @@ func (s *service) post(ctx context.Context, address string, document []byte) (in
 }
 
 // log tells what is wrong with a consumer, and how many events are lost by it. It does so at
-// debug, with the address but for its query, which may hold a secret.
+// debug, and of the address it has where it leads alone: a path, as that of a webhook, or a
+// query may be a secret.
 func (s *service) log(address string, err error, lost int) {
 	var whole *url.Error // which repeats the address
 	if errors.As(err, &whole) {
 		err = whole.Err
 	}
-	shown, _, _ := strings.Cut(address, "?")
-	utils.Logger.Debug().Str("camera", s.cam.Name()).Str("consumer", shown).Int("lost", lost).
-		Str("error", fmt.Sprintf("%.256s", err)).Msg("a call to a consumer went wrong")
+	// Others quote what may be of the address too, as net/http does the Location of a
+	// redirect that cannot be read: what is quoted, and what follows, is left out.
+	text, _, _ := strings.Cut(fmt.Sprint(err), `"`)
+	utils.Logger.Debug().Str("camera", s.cam.Name()).Str("consumer", origin(address)).Int("lost", lost).
+		Str("error", fmt.Sprintf("%.256s", text)).Msg("a call to a consumer went wrong")
+}
+
+// origin is the scheme and the host, with its port, of an address that consumer has taken.
+func origin(address string) string {
+	u, err := url.Parse(address)
+	if err != nil { // cannot be: consumer has read it
+		return "an address that cannot be read"
+	}
+	return u.Scheme + "://" + u.Host
 }

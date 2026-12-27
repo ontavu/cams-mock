@@ -58,11 +58,15 @@ func (s *service) gone() *soap.Fault {
 	return s.fault("wsrf-r:ResourceUnknownFault", "no subscription has this address: it is unknown, closed or expired")
 }
 
-// unacceptable is the fault of a life that is out of range, with the ends of the range by
-// the camera's clock, WS-BN sections 4.2 and 6.1.1.
+// unacceptable is the fault of a life that is not granted, WS-BN sections 4.2 and 6.1.1,
+// with two times of the camera's clock that are: a client may send either back as it is,
+// for Core section 9.3.2 wants a valid time in the fault. So MinimumTime is not where the
+// range starts, the present, which is past when it comes back: it is where the default life
+// ends. MaximumTime is where the longest does.
 func (s *service) unacceptable(name string, now time.Time) *soap.Fault {
-	return s.fault(name, fmt.Sprintf("the termination time: want over 0, up to %s from now", soap.FormatDuration(events.MaxLife)),
-		element{XMLName: xml.Name{Local: "wsnt:MinimumTime"}, Text: s.date(now)},
+	return s.fault(name, fmt.Sprintf("the termination time: want one after now, at most %s from now; MinimumTime is one, %s from now",
+		soap.FormatDuration(events.MaxLife), soap.FormatDuration(defaultLife)),
+		element{XMLName: xml.Name{Local: "wsnt:MinimumTime"}, Text: s.date(now.Add(defaultLife))},
 		element{XMLName: xml.Name{Local: "wsnt:MaximumTime"}, Text: s.date(now.Add(events.MaxLife))})
 }
 

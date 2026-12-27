@@ -332,6 +332,9 @@ func (h *handler) serve(x *exchange, data []byte) (any, error) {
 	operation, ok := h.operations[name]
 	if !ok {
 		h.remember(m.security)
+		if name.Space == ns.Event || name.Space == ns.WSNT { // every fault of theirs, ONVIF Core section 9.9
+			x.header.Action = faultAction
+		}
 		if strings.HasPrefix(name.Space, onvifNamespaces) || name.Space == ns.WSNT {
 			return nil, NotSupported(x.operation)
 		}

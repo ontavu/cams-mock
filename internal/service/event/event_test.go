@@ -17,7 +17,6 @@ package event_test
 
 import (
 	"context"
-	"encoding/xml"
 	"fmt"
 	"maps"
 	"net/http"
@@ -37,6 +36,7 @@ import (
 	"github.com/ontavu/cams-mock/internal/scene"
 	"github.com/ontavu/cams-mock/internal/service/device"
 	"github.com/ontavu/cams-mock/internal/service/event"
+	"github.com/ontavu/cams-mock/internal/service/media"
 	"github.com/ontavu/cams-mock/internal/service/servicetest"
 	"github.com/ontavu/cams-mock/internal/soap"
 	client "github.com/ontavu/onvif/v2/event"
@@ -52,6 +52,7 @@ const (
 	itemFilter   = "http://www.onvif.org/ver10/tev/messageContentFilter/ItemFilter"
 	faultAction  = "http://www.w3.org/2005/08/addressing/soap/fault"
 	notifyAction = "http://docs.oasis-open.org/wsn/bw-2/NotificationConsumer/Notify"
+	noCurrent    = "no current message is kept of any topic"
 
 	// A camera's clock is not that of its host: this is what it shows when a bubble begins.
 	// Its zone is that of Paris, and what it says of a time is in UTC all the same.
@@ -69,9 +70,9 @@ type lab struct {
 	consumer *consumer
 }
 
-func start(t testing.TB, policy string) *lab {
+func start(t testing.TB, policy string, change ...func(*camera.Spec)) *lab {
 	t.Helper()
-	l := &lab{cam: servicetest.Camera(t), consumer: &consumer{t: t}}
+	l := &lab{cam: servicetest.Camera(t, change...), consumer: &consumer{t: t}}
 	l.setClock(t, began)
 	l.broker = events.New(l.cam, builtin(t, policy))
 	var running sync.WaitGroup
@@ -340,9 +341,19 @@ func exchanges() map[string]exchange {
 			action:  producer + "SubscribeResponse",
 			tree: nest("wsnt:SubscribeResponse", "wsnt:"+strings.ReplaceAll(subscriptionReference, "    ", "  "),
 				"wsnt:CurrentTime \""+began+"\"\nwsnt:TerminationTime \""+oneMinute+"\"\n"),
+			// Without an InitialTerminationTime, which this client then writes empty: it is as
+			// none, and the life is the default one.
 			call: call(client.Call_Subscribe, func(string) client.Subscribe {
-				return client.Subscribe{ConsumerReference: client.EndpointReferenceType{Address: consumerURL}, InitialTerminationTime: "PT1M"}
+				return client.Subscribe{ConsumerReference: client.EndpointReferenceType{Address: consumerURL}}
 			}, func(r client.SubscribeResponse) bool { return r.TerminationTime == oneMinute }),
+		},
+		// There is no current message of any topic, ONVIF Core section 9.3.2, and onvif/v2 has no
+		// function for it.
+		"wsnt:GetCurrentMessage": {
+			request: `<wsnt:GetCurrentMessage><wsnt:Topic Dialect="` + concrete + `">tns1:VideoSource/MotionAlarm</wsnt:Topic></wsnt:GetCurrentMessage>`,
+			action:  faultAction,
+			tree: faultTree("wsnt:NoCurrentMessageOnTopicFault", noCurrent, nest("wsnt:NoCurrentMessageOnTopicFault",
+				"wsrf-bf:Timestamp \""+began+"\"\nwsrf-bf:Description \""+noCurrent+"\"\n")),
 		},
 		"wsnt:Renew": {
 			manager: true,
@@ -378,12 +389,31 @@ func TestReplies(t *testing.T) {
 					to = l.subscriptionPath(t, createPullPoint)
 				}
 				l.answers(t, to, x.request, x.action, x.tree)
+				if x.call == nil {
+					return
+				}
 				// Again on a subscription of its own: one is closed once.
 				manager := l.subscriptionPath(t, createPullPoint)
 				x.call(t, l.server.Client(t, "viewer"), "http://127.0.0.1:8081"+manager)
 			})
 		})
 	}
+}
+
+// GetCurrentMessage is answered by a fault alone, which has the action of the faults: that
+// of its reply, which is of WS-BaseNotification.wsdl, is seen in the table only.
+func TestActionOfGetCurrentMessage(t *testing.T) {
+	cam := servicetest.Camera(t)
+	const want = "http://docs.oasis-open.org/wsn/bw-2/NotificationProducer/GetCurrentMessageResponse"
+	for _, service := range event.New(cam, events.New(cam, builtin(t, "steady")), http.DefaultClient) {
+		if o, ok := service.Operations["GetCurrentMessage"]; ok {
+			if o.ReplyAction != want || service.Namespace != ns.WSNT {
+				t.Errorf("it is in %s, with the action %s", service.Namespace, o.ReplyAction)
+			}
+			return
+		}
+	}
+	t.Error("there is no GetCurrentMessage")
 }
 
 // operations are those of the two tables, sorted, each with the prefix of its namespace.
@@ -419,7 +449,8 @@ func TestMandatoryFunctions(t *testing.T) {
 	tests := map[string]func(*testing.T){
 		"TestNotify": TestNotify, "TestTopicFilter": TestTopicFilter, "TestMessageContentFilter": TestMessageContentFilter,
 	}
-	wanted := []string{"tev:GetServiceCapabilities"} // of ONVIF Core section 8.1.2.3
+	// Of ONVIF Core section 8.1.2.3, and of 9.3.2: the NotificationProducer interface has it.
+	wanted := []string{"tev:GetServiceCapabilities", "wsnt:GetCurrentMessage"}
 	for function, by := range mandatory {
 		if _, isTest := tests[by]; !isTest {
 			if _, name, _ := strings.Cut(by, ":"); name != function {
@@ -460,56 +491,132 @@ func TestAccess(t *testing.T) {
 	})
 }
 
-// What is said of the service elsewhere is what it says of itself, and the two parts go in
-// one handler with another service.
-func TestOffered(t *testing.T) {
-	inABubble(t, func(t *testing.T, l *lab) {
-		offered := event.Offered()
-		if offered.Namespace != ns.Event || offered.Path != "event_service" || offered.Category != "Events" {
-			t.Errorf("the service is %+v", offered)
+// What differs from a camera, a time, a consumer or a topic to another is seen here with a
+// second value: the other tests mostly ask lab-1 on 127.0.0.1 when the bubble begins.
+func TestSecondValues(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const (
+			eventPort = "http://www.onvif.org/ver10/events/wsdl/EventPortType/"
+			producer  = "http://docs.oasis-open.org/wsn/bw-2/NotificationProducer/"
+			other     = "http://other.invalid/events"
+			now       = "2010-06-01T12:00:03.000Z"
+			reference = "SubscriptionReference\n  wsa:Address \"http://[2001:db8::2]:8099/onvif/subscription/ID\"\n"
+		)
+		times := func(end string) string {
+			return "wsnt:CurrentTime \"" + now + "\"\nwsnt:TerminationTime \"" + end + "\"\n"
 		}
-		type legacyReply struct {
-			XMLName xml.Name              `xml:"tds:GetCapabilitiesResponse"`
-			Events  struct{ Content any } `xml:"tds:Capabilities"`
+		l := start(t, "steady", func(spec *camera.Spec) { spec.Host, spec.HTTPPort = "2001:db8::2", 8099 })
+		time.Sleep(3 * time.Second)
+
+		crossings := create("<tev:Filter>" + topicFilter(concrete, "tns1:RuleEngine/LineDetector/Crossed") +
+			"</tev:Filter><tev:InitialTerminationTime>PT2M</tev:InitialTerminationTime>")
+		l.answers(t, path, crossings, eventPort+"CreatePullPointSubscriptionResponse",
+			nest("tev:CreatePullPointSubscriptionResponse", "tev:"+reference, times("2010-06-01T12:02:03.000Z")))
+		pullPoint := l.server.Post(t, "viewer", path, crossings)
+		_, manager, ok := strings.Cut(soap.Text(pullPoint.Body, "SubscriptionReference/Address"), ":8099")
+		if !ok {
+			t.Fatalf("no address: %s", pullPoint.Raw)
 		}
-		type servicesReply struct {
-			XMLName xml.Name `xml:"tds:GetServicesResponse"`
-			Service struct {
-				Namespace    string                `xml:"tds:Namespace"`
-				Address      string                `xml:"tds:XAddr"`
-				Capabilities struct{ Content any } `xml:"tds:Capabilities"`
-				Version      struct {
-					Major int `xml:"tt:Major"`
-					Minor int `xml:"tt:Minor"`
-				} `xml:"tds:Version"`
-			} `xml:"tds:Service"`
+		l.answers(t, path, strings.Replace(subscribeTo(other), "</wsnt:ConsumerReference>",
+			"</wsnt:ConsumerReference><wsnt:InitialTerminationTime>PT3M</wsnt:InitialTerminationTime>", 1), producer+"SubscribeResponse",
+			nest("wsnt:SubscribeResponse", "wsnt:"+reference, times("2010-06-01T12:03:03.000Z")))
+
+		// The Notify of the other consumer, whole, for the state of the alarm then a crossing.
+		notified := func(message string) {
+			t.Helper()
+			all := l.consumer.received()
+			if len(all) == 0 {
+				t.Fatal("no notification")
+			}
+			last := all[len(all)-1]
+			want := nest("s:Envelope", nest("s:Header",
+				"wsa:Action \""+notifyAction+"\"\nwsa:MessageID \"urn:uuid:ID\"\nwsa:To \""+other+"\"\n"),
+				nest("s:Body", nest("wsnt:Notify", message)))
+			if got := stripped(treeOf(&servicetest.Reply{Body: last.envelope(t).Body.Parent().Parent()})); got != want || last.url != other {
+				t.Errorf("the notification to %s is\n%swant\n%s", last.url, got, want)
+			}
 		}
-		address := l.cam.ServiceURL(offered.Path)
-		var legacy legacyReply
-		legacy.Events.Content = offered.Legacy(address)
-		var services servicesReply
-		services.Service.Namespace, services.Service.Address = offered.Namespace, address
-		services.Service.Capabilities.Content = offered.Capabilities
-		server := servicetest.Serve(t, l.cam, append(l.services, soap.Service{Namespace: ns.Device, Operations: map[string]soap.Operation{
-			"GetCapabilities": {Access: soap.PreAuth, Handle: func(context.Context, *soap.Request) (any, error) { return legacy, nil }},
-			"GetServices":     {Access: soap.PreAuth, Handle: func(context.Context, *soap.Request) (any, error) { return services, nil }},
-		}})...)
-		if got, want := server.Post(t, "", path, "<tds:GetCapabilities/>").Tree(), `tds:GetCapabilitiesResponse
-  tds:Capabilities
-    tt:Events
-      tt:XAddr "http://127.0.0.1:8081/onvif/event_service"
-      tt:WSSubscriptionPolicySupport "false"
-      tt:WSPullPointSupport "true"
-      tt:WSPausableSubscriptionManagerInterfaceSupport "false"
-`; got != want {
-			t.Errorf("the legacy capabilities are\n%swant\n%s", got, want)
-		}
-		if got, want := server.Post(t, "", path, "<tds:GetServices/>").Tree(), nest("tds:GetServicesResponse", nest("tds:Service",
-			"tds:Namespace \"http://www.onvif.org/ver10/events/wsdl\"\ntds:XAddr \"http://127.0.0.1:8081/onvif/event_service\"\n",
-			nest("tds:Capabilities", capabilities), "tds:Version\n  tt:Major \"0\"\n  tt:Minor \"0\"\n")); got != want {
-			t.Errorf("the services are\n%swant\n%s", got, want)
-		}
+		notified(alarm(now, "Initialized", "true"))
+
+		// The faults of another time, whole.
+		const bounds = "wsnt:MinimumTime \"2010-06-01T12:01:03.000Z\"\nwsnt:MaximumTime \"2010-06-01T13:00:03.000Z\"\n"
+		l.refuses(t, manager, "<wsnt:Renew><wsnt:TerminationTime>PT0S</wsnt:TerminationTime></wsnt:Renew>",
+			"wsnt:UnacceptableTerminationTimeFault", "PT1H", bounds)
+		l.refuses(t, path, create("<tev:InitialTerminationTime>PT0S</tev:InitialTerminationTime>"),
+			"wsnt:UnacceptableInitialTerminationTimeFault", "PT1H", bounds)
+
+		// A crossing has other items than the alarm, in a pull and in a Notify.
+		time.Sleep(10 * time.Second)
+		crossing := "wsnt:NotificationMessage\n  wsnt:Topic Dialect=\"" + concrete + "\" \"tns1:RuleEngine/LineDetector/Crossed\"\n" +
+			"  wsnt:Message\n    tt:Message UtcTime=\"2010-06-01T12:00:12.000Z\"\n      tt:Source\n" +
+			"        tt:SimpleItem Name=\"VideoSourceConfigurationToken\" Value=\"video-source\"\n" +
+			"        tt:SimpleItem Name=\"VideoAnalyticsConfigurationToken\" Value=\"\"\n" +
+			"        tt:SimpleItem Name=\"Rule\" Value=\"line\"\n" +
+			"      tt:Data\n        tt:SimpleItem Name=\"ObjectId\" Value=\"" + l.object(t, 12*time.Second) + "\"\n"
+		l.answers(t, manager, pull("PT1M", 9), "http://www.onvif.org/ver10/events/wsdl/PullPointSubscription/PullMessagesResponse",
+			nest("tev:PullMessagesResponse", "tev:CurrentTime \"2010-06-01T12:00:13.000Z\"\ntev:TerminationTime \"2010-06-01T12:02:03.000Z\"\n", crossing))
+		notified(crossing)
 	})
+}
+
+// noStreams stands for the streams that the media service asks of.
+type noStreams struct{}
+
+func (noStreams) Synchronize(string, string) {}
+
+// The device service tells of this one, beside the media service, as this one tells of
+// itself, whatever the address of the camera. The two parts go in one handler with both.
+func TestOffered(t *testing.T) {
+	for _, at := range []struct {
+		host string
+		port int
+		url  string
+	}{
+		{"127.0.0.1", 8081, "http://127.0.0.1:8081/onvif/"},
+		{"2001:db8::2", 8099, "http://[2001:db8::2]:8099/onvif/"},
+	} {
+		t.Run(at.host, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				l := start(t, "steady", func(spec *camera.Spec) { spec.Host, spec.HTTPPort = at.host, at.port })
+				server := servicetest.Serve(t, l.cam, append(l.services,
+					device.New(l.cam, media.Offered(), event.Offered()), media.New(l.cam, noStreams{}))...)
+				asked := func(operation string) *servicetest.Reply {
+					return server.Post(t, "", "/onvif/device_service", operation)
+				}
+
+				if got, want := asked("<tds:GetCapabilities><tds:Category>Events</tds:Category></tds:GetCapabilities>").Tree(),
+					nest("tds:GetCapabilitiesResponse", nest("tds:Capabilities", nest("tt:Events", "tt:XAddr \""+at.url+"event_service\"\n"+
+						"tt:WSSubscriptionPolicySupport \"false\"\ntt:WSPullPointSupport \"true\"\n"+
+						"tt:WSPausableSubscriptionManagerInterfaceSupport \"false\"\n"))); got != want {
+					t.Errorf("the legacy capabilities are\n%swant\n%s", got, want)
+				}
+				var all []string
+				for _, of := range asked("<tds:GetCapabilities/>").Body.FindElements("Capabilities/*") {
+					all = append(all, of.Tag+" "+soap.Text(of, "XAddr"))
+				}
+				if want := []string{"Device " + at.url + "device_service", "Events " + at.url + "event_service",
+					"Media " + at.url + "media_service"}; !slices.Equal(all, want) {
+					t.Errorf("the capabilities are of %q, want %q", all, want)
+				}
+
+				services := asked("<tds:GetServices><tds:IncludeCapability>true</tds:IncludeCapability></tds:GetServices>").
+					Body.SelectElements("Service")
+				all = nil
+				for _, service := range services {
+					all = append(all, soap.Text(service, "Namespace")+" "+soap.Text(service, "XAddr"))
+				}
+				if want := []string{ns.Device + " " + at.url + "device_service", ns.Media + " " + at.url + "media_service",
+					ns.Event + " " + at.url + "event_service"}; !slices.Equal(all, want) {
+					t.Fatalf("the services are %q, want %q", all, want)
+				}
+				if got, want := (&servicetest.Reply{Body: services[2]}).Tree(), nest("tds:Service",
+					"tds:Namespace \""+ns.Event+"\"\ntds:XAddr \""+at.url+"event_service\"\n",
+					nest("tds:Capabilities", capabilities), "tds:Version\n  tt:Major \"19\"\n  tt:Minor \"12\"\n"); got != want {
+					t.Errorf("the event service is\n%swant\n%s", got, want)
+				}
+			})
+		})
+	}
 }
 
 // A camera tells of the topics that its policy can give events of, and of no other.
@@ -591,22 +698,31 @@ func (l *lab) object(t testing.TB, since time.Duration) string {
 }
 
 // What makes of a request whatever a client likes is answered, and leaves no more than it
-// may. Each run asks for one thing twice, for the service then for a subscription.
+// may. Each run asks for one thing twice, for the service then for a subscription, with a
+// wsa:To when to is not empty, where {id} is the identifier of that subscription.
 func FuzzRequest(f *testing.F) {
+	const there = "http://a.invalid/onvif/subscription/{id}"
 	names := operations(f)
 	for name, x := range exchanges() {
 		_, inside, _ := strings.Cut(strings.TrimSuffix(x.request, "</"+name+">"), ">")
-		f.Add(uint(slices.Index(names, name)), inside)
+		f.Add(uint(slices.Index(names, name)), inside, "")
+		if x.manager { // which the wsa:To then finds, on the path of the service
+			f.Add(uint(slices.Index(names, name)), inside, there)
+		}
 	}
 	create, subscribe := uint(slices.Index(names, "tev:CreatePullPointSubscription")), uint(slices.Index(names, "wsnt:Subscribe"))
-	f.Add(create, `<tev:Filter><far:a xmlns:far="urn:far"/></tev:Filter>`)
-	f.Add(create, `<tev:Filter><wsnt:MessageContent Dialect="`+itemFilter+`">boolean(//tt:SimpleItem[@Name="State"])</wsnt:MessageContent></tev:Filter>`)
-	f.Add(create, `<tev:SubscriptionPolicy><far:a xmlns:far="urn:far"/></tev:SubscriptionPolicy>`)
-	f.Add(create, `<tev:InitialTerminationTime xmlns:i="http://www.w3.org/2001/XMLSchema-instance" i:nil="1"/>`)
-	f.Add(subscribe, `<wsnt:ConsumerReference><wsa:Address>https://a.invalid</wsa:Address><wsa:ReferenceParameters/></wsnt:ConsumerReference>`)
-	f.Add(uint(slices.Index(names, "wsnt:Renew")), `<wsnt:TerminationTime>2030-01-01T00:00:00Z</wsnt:TerminationTime>`)
+	f.Add(create, `<tev:Filter><far:a xmlns:far="urn:far"/></tev:Filter>`, "")
+	f.Add(create, `<tev:Filter><wsnt:MessageContent Dialect="`+itemFilter+`">boolean(//tt:SimpleItem[@Name="State"])</wsnt:MessageContent></tev:Filter>`, "")
+	f.Add(create, `<tev:SubscriptionPolicy><far:a xmlns:far="urn:far"/></tev:SubscriptionPolicy>`, "")
+	f.Add(create, `<tev:InitialTerminationTime xmlns:i="http://www.w3.org/2001/XMLSchema-instance" i:nil="1"/>`, "")
+	f.Add(subscribe, `<wsnt:ConsumerReference><wsa:Address>https://a.invalid</wsa:Address><wsa:ReferenceParameters/></wsnt:ConsumerReference>`, there)
+	renew := uint(slices.Index(names, "wsnt:Renew"))
+	f.Add(renew, `<wsnt:TerminationTime>2030-01-01T00:00:00Z</wsnt:TerminationTime>`, "")
+	for _, to := range []string{"%zz", "http://%zz/onvif/subscription/{id}", "/onvif/subscription/none", "<a>{id}</a>", " " + there + " "} {
+		f.Add(renew, `<wsnt:TerminationTime>PT1M</wsnt:TerminationTime>`, to)
+	}
 	p := builtin(f, "steady")
-	f.Fuzz(func(t *testing.T, n uint, inside string) {
+	f.Fuzz(func(t *testing.T, n uint, inside, to string) {
 		cam := servicetest.Camera(t)
 		broker := events.New(cam, p)
 		handler := soap.NewHandler(device.Guard(cam), true, event.New(cam, broker, servicetest.Listen(t, &consumer{t: t}))...)
@@ -614,16 +730,16 @@ func FuzzRequest(f *testing.F) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		envelope := `<s:Envelope`
-		for _, a := range ns.Declarations() {
-			envelope += fmt.Sprintf(" %s=%q", a.Name.Local, a.Value)
+		envelope := envelopeStart() + ">"
+		if to != "" {
+			envelope += "<s:Header><wsa:To>" + strings.ReplaceAll(to, "{id}", subscription.ID()) + "</wsa:To></s:Header>"
 		}
 		name := names[n%uint(len(names))]
 		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond) // for a pull that waits
 		defer cancel()
 		for _, path := range []string{path, "/onvif/subscription/" + subscription.ID()} {
 			r := httptest.NewRequestWithContext(ctx, http.MethodPost, path,
-				strings.NewReader(envelope+"><s:Body><"+name+">"+inside+"</"+name+"></s:Body></s:Envelope>"))
+				strings.NewReader(envelope+"<s:Body><"+name+">"+inside+"</"+name+"></s:Body></s:Envelope>"))
 			r.Header.Set("Content-Type", "application/soap+xml")
 			w := httptest.NewRecorder()
 			handler.ServeHTTP(w, r)
@@ -637,7 +753,7 @@ func FuzzRequest(f *testing.F) {
 			// What panics, or fails, is answered so, and no refusal of the service is.
 			reply := &servicetest.Reply{Status: w.Code, Body: doc.FindElement("Envelope/Body/*")}
 			if role, subcodes := reply.Fault(); role == "Receiver" && slices.Equal(subcodes, []string{"ter:Action"}) && ctx.Err() == nil {
-				t.Fatalf("%s with %q\nis answered %s", name, inside, w.Body)
+				t.Fatalf("%s with %q, to %q\nis answered %s", name, inside, to, w.Body)
 			}
 		}
 		left := 0
@@ -648,7 +764,7 @@ func FuzzRequest(f *testing.F) {
 			left++
 		}
 		if least := events.MaxSubscriptions - 3; left < least || left > events.MaxSubscriptions {
-			t.Errorf("after %s with %q, there is room for %d subscriptions", name, inside, left)
+			t.Errorf("after %s with %q, to %q, there is room for %d subscriptions", name, inside, to, left)
 		}
 		stopped, stop := context.WithCancel(t.Context())
 		stop()
