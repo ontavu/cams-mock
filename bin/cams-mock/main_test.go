@@ -55,8 +55,7 @@ func TestExitStatus(t *testing.T) {
 		{"a port that is no number", []string{"serve", "--camera", "a", "--http-port", "x"},
 			utils.ExitUsage, "invalid argument"},
 		{"a word too many", []string{"serve", "--camera", "a", "b"}, utils.ExitUsage, `"b"`},
-		// Nothing is served yet, and that is not a success.
-		{"a camera", []string{"serve", "--camera", "a"}, utils.ExitFailure, "not implemented"},
+		{"a clip that there is not", []string{"serve", "--camera", "a,clip=bras"}, utils.ExitFailure, `no clip "bras"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// Whatever the caller's environment holds.
@@ -87,8 +86,9 @@ func TestServeCredentials(t *testing.T) {
 		says string
 	}{
 		{"no password", []string{"serve", "--camera", "a"}, utils.ExitUsage, "CAMS_ONVIF_PASSWORD"},
-		{"none asked for", []string{"serve", "--camera", "a", "--insecure-no-auth"},
-			utils.ExitFailure, "not implemented"},
+		// Past the configuration, which would exit 2.
+		{"none asked for", []string{"serve", "--camera", "a,clip=bras", "--insecure-no-auth"},
+			utils.ExitFailure, `no clip "bras"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("CAMS_ONVIF_USER", "")
@@ -98,6 +98,20 @@ func TestServeCredentials(t *testing.T) {
 				t.Errorf("exit status %d and %q, want %d and %q", got, said, tc.want, tc.says)
 			}
 		})
+	}
+}
+
+// The help says how the command ends. A signal is no failure of it, as it is of a client:
+// TestProcess sees that.
+func TestHelp(t *testing.T) {
+	for _, args := range [][]string{{"--help"}, {"serve", "--help"}} {
+		status, printed, said := runArgs(t, args...)
+		if status != 0 || said != "" {
+			t.Errorf("%v: exit status %d, and it said %q", args, status, said)
+		}
+		if !strings.Contains(printed, "exits 0 once it is told to stop, by SIGTERM or SIGINT") || strings.Contains(printed, "130") {
+			t.Errorf("%v prints\n%s", args, printed)
+		}
 	}
 }
 

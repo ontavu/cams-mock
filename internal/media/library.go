@@ -116,6 +116,9 @@ func (l *Library) Clip(name string) (*Clip, bool) {
 	return clip, ok
 }
 
+// Names gives the names of the clips, sorted.
+func (l *Library) Names() []string { return slices.Sorted(maps.Keys(l.clips)) }
+
 // Tone gives the built-in tone in PCMU, PCMA or AAC, and nil for another codec.
 func (l *Library) Tone(c Codec) *Track { return l.tones[c] }
 

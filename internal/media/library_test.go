@@ -366,6 +366,9 @@ func TestUserClip(t *testing.T) {
 	if !ok {
 		t.Fatal("the built-in clips are gone")
 	}
+	if got := l.Names(); !slices.Equal(got, []string{"bars", "street", "test", "test2"}) {
+		t.Errorf("the clips are %q", got)
+	}
 	if clip.Video[2] != bars.Video[3] {
 		t.Error("its JPEG is not that of bars")
 	}

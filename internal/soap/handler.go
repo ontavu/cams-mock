@@ -360,7 +360,7 @@ func (x *exchange) giveBack() {
 // it, one that never reads holds the goroutine and the connection for ever. What net/http
 // writes once the handler is over is within it too; then it takes the deadline away, for the
 // next request. One that has passed, while a body came or an operation waited, is replaced
-// by the next, as net.Conn allows.
+// by the next, as net.Conn allows: this is so for HTTP/1 alone, see Limits.
 func (x *exchange) limitWriting() {
 	err := http.NewResponseController(x.w).SetWriteDeadline(time.Now().Add(writeTimeout))
 	if err != nil && !errors.Is(err, http.ErrNotSupported) { // which a recorder gives

@@ -146,7 +146,8 @@ func TestSystemDateAndTimeRefused(t *testing.T) {
 		l.refuses(t, setDateTime("Manual", "false", good, utcDateTime(c[0], c[1], c[2], c[3], c[4], c[5])), date)
 	}
 	now := utcDateTime("2031", "7", "15", "12", "0", "0")
-	for _, tz := range []string{"x", "CET", "CET-25", "Europe/Paris", strings.Repeat("a", 65)} {
+	// A no-break space is no white space of XML, and so no TZ that is empty.
+	for _, tz := range []string{"x", "CET", "CET-25", "Europe/Paris", strings.Repeat("a", 65), "&#xA0;"} {
 		l.refuses(t, setDateTime("Manual", "true", timeZone(tz), now), zone)
 		l.refuses(t, setDateTime("NTP", "true", timeZone(tz)), zone)
 	}

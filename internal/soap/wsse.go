@@ -177,8 +177,7 @@ func (u *usedTokens) add(user, digest string, now time.Time) bool {
 	if slices.ContainsFunc(u.queue, func(t usedToken) bool { return t.digest == digest }) {
 		return false
 	}
-	// The name is a part of the text of the request, which would be kept with it.
-	u.queue = append(u.queue, usedToken{strings.Clone(user), digest, now})
+	u.queue = append(u.queue, usedToken{user, digest, now})
 	if len(u.queue) > maxUsedTokens {
 		u.forgetOne()
 	}

@@ -16,7 +16,6 @@
 package main
 
 import (
-	"errors"
 	"os"
 
 	"github.com/ontavu/cams-mock/internal/config"
@@ -30,16 +29,20 @@ func newServeCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "serve",
 		Short: "Play the cameras until told to stop",
-		Args:  cobra.NoArgs,
+		Long: "Play the cameras until told to stop.\n\n" +
+			"Once they can all be reached, it prints a line for each, in the order of their ports: its name, its UUID, " +
+			"its address for ONVIF, and that of the stream of its first profile. The log is on the standard error.\n\n" + exitStatus,
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			// A configuration refused is a usage error: the flags and what
 			// they name are what was asked for.
-			if _, err := config.Load(opts, os.Getenv); err != nil {
+			cfg, err := config.Load(opts, os.Getenv)
+			if err != nil {
 				return err
 			}
 			// The command line was good: what fails now is not its usage.
 			cmd.SilenceUsage = true
-			return errors.New("serving cameras is not implemented yet")
+			return run(cmd.Context(), cfg, cmd.OutOrStdout())
 		},
 	}
 	flags := cmd.Flags()

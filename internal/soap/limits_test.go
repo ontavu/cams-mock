@@ -954,9 +954,10 @@ func TestWriting_NeverRead(t *testing.T) {
 // place already. A client that does not read it gives the place back when the server's
 // ReadTimeout is over.
 func TestWriting_ContinueNeverRead(t *testing.T) {
+	const readTimeout = 15 * time.Second
 	synctest.Test(t, func(t *testing.T) {
 		l := newLab()
-		dial := connect(t, l, func(s *http.Server) { s.ReadTimeout = 15 * time.Second })
+		dial := connect(t, l, func(s *http.Server) { s.ReadTimeout = readTimeout })
 		for range places {
 			if _, err := io.WriteString(dial(), head+"Expect: 100-continue\r\nContent-Length: 100000\r\n\r\n"); err != nil {
 				t.Fatal(err)
@@ -964,8 +965,19 @@ func TestWriting_ContinueNeverRead(t *testing.T) {
 		}
 		synctest.Wait()
 		busy(t, ask(t, l, request("Get", smallBody+1)))
-		time.Sleep(15 * time.Second)
+		time.Sleep(readTimeout)
 		l.intact(t)
+	})
+	// A small body has no place to give back, but its connection is let go as well.
+	synctest.Test(t, func(t *testing.T) {
+		client := connect(t, newLab(), func(s *http.Server) { s.ReadTimeout = readTimeout })()
+		if _, err := io.WriteString(client, head+"Expect: 100-continue\r\nContent-Length: 1000\r\n\r\n"); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(readTimeout + time.Second) // net/http stays for a part of a second more
+		if n, err := client.Write([]byte("<")); err != io.ErrClosedPipe {
+			t.Errorf("the connection takes %d bytes more, %v", n, err)
+		}
 	})
 	logged.take()
 }
@@ -1019,6 +1031,17 @@ func TestWriting_Kept(t *testing.T) {
 				whole := sent(get)
 				send(whole[:500], whole[500:600], whole[600:700], whole[700:])
 				ok(t, answer("a slow body"), in(ns.Device, "Done"))
+
+				// What is refused keeps the connection too: a client of HTTP Digest logs in on it.
+				send(sent(request("Kept", 1000)))
+				challenged(t, answer("no login"))
+				send(sent(request("Refuse", 1000)))
+				fault(t, answer("a fault"), http.StatusBadRequest, "s:Sender", "ter:InvalidArgVal", "ter:No")
+				whole = sent(request("Refuse", 1000))
+				send(whole[:500], whole[500:600], whole[600:700], whole[700:])
+				fault(t, answer("a fault, after a slow body"), http.StatusBadRequest, "s:Sender", "ter:InvalidArgVal", "ter:No")
+				send(sent(get))
+				ok(t, answer("the last request"), in(ns.Device, "Done"))
 			})
 		})
 	}

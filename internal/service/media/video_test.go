@@ -368,7 +368,7 @@ func TestModeAmongSeveral(t *testing.T) {
 	}
 	// Once it has the second of the three, it keeps it.
 	l := start(t, mixed)
-	for _, length := range []string{"15", "14", ""} {
+	for _, length := range []string{"15", "14", "12", "11", ""} {
 		l.accepts(t, request(length))
 		if got := l.encoder().Mode.GOP; got != 15 {
 			t.Errorf("with a GOP of %q, the encoder has the mode of %d, want 15", length, got)

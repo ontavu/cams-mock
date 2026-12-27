@@ -60,6 +60,10 @@ const (
 // request is answered, and the time of what net/http writes by itself, as to a request that
 // is not HTTP. Its WriteTimeout does the last, and cuts no operation that waits: the
 // deadline of an answer from here takes its place.
+//
+// The time holds for HTTP/1, which has to be all that the http.Server speaks, by its
+// Protocols: over HTTP/2 a deadline to write that has passed cannot be set again, and an
+// operation that has waited for longer than WriteTimeout would have no answer.
 type Limits struct {
 	bodies, trees chan struct{} // a value for each place that is taken
 	refused       tally

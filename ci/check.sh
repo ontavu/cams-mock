@@ -18,7 +18,8 @@ done
 export GOWORK=off
 
 scratch="$(mktemp -d)"
-trap 'rm -rf "$scratch"' EXIT
+# What runs in the background, if anything, writes there.
+trap 'wait; rm -rf "$scratch"' EXIT
 
 # Compared before and after rather than required clean, so that the checks can
 # run on a change that is not committed yet.
@@ -71,8 +72,19 @@ if grep '/internal/service/servicetest$' <<<"$imports"; then
     die "servicetest is for tests alone: import it from a _test.go file"
 fi
 
+# The race detector has memory of its own, so what the program takes is measured without
+# it, beside the other tests.
+CGO_ENABLED=0 go test -count=1 -timeout 5m -run '^TestMemory' ./bin/cams-mock >"$scratch/memory" 2>&1 &
+memory=$!
+
 log "go test -race"
-go test -race -count=1 -timeout 15m ./...
+raced=true
+go test -race -count=1 -timeout 15m ./... || raced=false
+
+log "memory"
+wait "$memory" || { cat "$scratch/memory"; die "cams-mock takes too much memory, or its tests of it fail"; }
+cat "$scratch/memory"
+"$raced" || die "the tests fail"
 
 log "the working tree is unchanged"
 [ "$(tree_state)" = "$tree_before" ] || { git status --short; die "the checks changed the working tree"; }

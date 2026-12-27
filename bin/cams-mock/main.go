@@ -28,7 +28,12 @@ import (
 	"github.com/spf13/cobra"
 )
 
+// infoLevel is zerolog.InfoLevel. What a client does wrong is logged at debug, and one that is
+// not trusted could else write to the log for as long as it likes.
+const infoLevel = 1
+
 func main() {
+	utils.Logger = utils.Logger.Level(infoLevel)
 	ctx, stop := utils.OnSignals(context.Background())
 	status := execute(ctx, newCommand())
 	stop()
@@ -44,12 +49,17 @@ func execute(ctx context.Context, cmd *cobra.Command) int {
 	return utils.ExitCode(err, c != nil && !c.SilenceUsage)
 }
 
+// exitStatus is for the help. It is not utils.ExitStatusHelp, which is that of a client: a
+// signal stops one before it is done, and here it is how the command ends.
+const exitStatus = "serve exits 0 once it is told to stop, by SIGTERM or SIGINT, 1 when it cannot play the cameras " +
+	"or cannot go on, and 2 when the command line, or the configuration that it names, is wrong."
+
 // newCommand is the command line of cams-mock.
 func newCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "cams-mock",
 		Short: "Mock ONVIF cameras, to test their clients without hardware",
-		Long:  "Mock ONVIF cameras, to test their clients without hardware.\n\n" + utils.ExitStatusHelp,
+		Long:  "Mock ONVIF cameras, to test their clients without hardware.\n\n" + exitStatus,
 		// Runnable, so that a command line naming no command is refused rather
 		// than answered with the help and a success.
 		Args: cobra.NoArgs,

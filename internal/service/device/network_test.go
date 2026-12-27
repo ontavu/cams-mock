@@ -375,10 +375,10 @@ func gatewayTree(blocks ...string) string {
 
 func TestGateway(t *testing.T) {
 	l := start(t)
-	l.accepts(t, request("SetNetworkDefaultGateway", in("tds:IPv6Address", "2001:db8::fe"),
+	l.accepts(t, request("SetNetworkDefaultGateway", in("tds:IPv6Address", "2001:db8::fe"), in("tds:IPv6Address", "2001:db8:1::fe"),
 		in("tds:IPv4Address", " 192.0.2.254 "), in("tds:IPv4Address", "10.0.0.1")))
 	l.answers(t, "<tds:GetNetworkDefaultGateway/>", gatewayTree("tt:IPv4Address \"192.0.2.254\"\n",
-		"tt:IPv4Address \"10.0.0.1\"\n", "tt:IPv6Address \"2001:db8::fe\"\n"))
+		"tt:IPv4Address \"10.0.0.1\"\n", "tt:IPv6Address \"2001:db8::fe\"\n", "tt:IPv6Address \"2001:db8:1::fe\"\n"))
 
 	const bad = "Sender ter:InvalidArgVal ter:InvalidGatewayAddress"
 	for _, address := range []string{
@@ -388,7 +388,7 @@ func TestGateway(t *testing.T) {
 		l.refuses(t, request("SetNetworkDefaultGateway", in("tds:IPv4Address", "192.0.2.9"), address), bad)
 	}
 	l.refuses(t, request("SetNetworkDefaultGateway", strings.Repeat(in("tds:IPv4Address", "192.0.2.1"), 9)), invalidValue)
-	if got := l.cam.Network().Gateways; len(got) != 3 || got[0] != netip.MustParseAddr("192.0.2.254") {
+	if got := l.cam.Network().Gateways; len(got) != 4 || got[0] != netip.MustParseAddr("192.0.2.254") {
 		t.Errorf("the gateways are %v", got)
 	}
 
