@@ -274,7 +274,8 @@ func TestDispatch(t *testing.T) {
 
 // An operation is at the paths of its service alone, and who sends it to another service is
 // told where it is. What the camera has not, it has on none of them. A path that is of no
-// service is for HTTP to refuse.
+// service is for HTTP to refuse, which tells a long one cut. A path is compared as it is
+// decoded.
 func TestPaths(t *testing.T) {
 	const faultAction = "http://www.w3.org/2005/08/addressing/soap/fault"
 	d := &device{accounts: map[string]account{"u": {"p", soap.LevelUser}}}
@@ -296,6 +297,7 @@ func TestPaths(t *testing.T) {
 		"/event": events, "/events/": events, "/events/1": events, "/events/1/2?a": events,
 		"/": nil, "/events": nil, "/event/1": nil, "/device/": nil, "/devic": nil, "/devices": nil,
 		"/Device": nil, "//device": nil, "/a/../device": nil, "/?/device": nil,
+		"/%64evice": {ns.Device}, "/" + strings.Repeat("a", 200): nil,
 	} {
 		t.Run(target, func(t *testing.T) {
 			send := func(header, namespace, name string) *httptest.ResponseRecorder {
@@ -306,7 +308,7 @@ func TestPaths(t *testing.T) {
 					w := send(token("u", "p"), o.namespace, o.name)
 					plain(t, w, http.StatusNotFound)
 					path, _, _ := strings.Cut(target, "?")
-					if want := fmt.Sprintf("there is no service at %q\n", path); w.Body.String() != want {
+					if want := fmt.Sprintf("there is no service at %.64q\n", path); w.Body.String() != want {
 						t.Errorf("it says %q, want %q", w.Body, want)
 					}
 					continue

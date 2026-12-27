@@ -1015,8 +1015,7 @@ func TestWarnings(t *testing.T) {
 
 // Without a login, who can reach the cameras matters.
 func TestWarnings_NoAuth(t *testing.T) {
-	cfg := configure(t, "", "a")
-	cfg.InsecureNoAuth = true
+	cfg := withoutLogin(t, "", "a")
 	for host, open := range map[string]bool{"127.0.0.1": false, "::1": false, "192.0.2.7": true, "2001:db8::7": true} {
 		logged.take()
 		warn(cfg, host, nil)
