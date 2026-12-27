@@ -44,6 +44,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -73,6 +74,10 @@ const soapType = "application/soap+xml"
 // three users, admin, operator and viewer, who are Administrator, Operator and User.
 //
 // Each change is made to the Spec, in their order, before the camera is.
+//
+// A camera whose Run is called in a bubble of testing/synctest has to be made in that
+// bubble: what wakes its Run is otherwise of outside, the clock of the bubble never moves,
+// and the test hangs without a word.
 func Camera(t testing.TB, change ...func(*camera.Spec)) *camera.Camera {
 	t.Helper()
 	spec := camera.Spec{
@@ -109,29 +114,51 @@ type Server struct {
 	client *http.Client
 }
 
-// Serve answers for a camera, with these services and its logins, until the test ends. The
-// context of a request that still waits is then done.
+// Serve answers for a camera, with these services and its logins, until the test ends, as
+// Listen does.
+func Serve(t testing.TB, cam *camera.Camera, services ...soap.Service) *Server {
+	t.Helper()
+	client := Listen(t, soap.NewHandler(device.Guard(cam), false, services...))
+	return &Server{URL: "http://" + address{}.String(), cam: cam, client: client}
+}
+
+// Listen is a server in memory until the test ends, and gives the client that reaches it,
+// whatever the address: for what a camera calls, as the consumer of its notifications.
+//
+// The Cleanup that ends it cuts the connections, and the context of a request that still
+// waits is then done. So a call that a test waits for in a Cleanup of its own is let go
+// only once that of Listen, or of Serve, has run: register yours before you call Listen,
+// for the last one registered runs first.
 //
 // A server is for the bubble of testing/synctest that it is made in, or for outside of
 // any. To call it from elsewhere, as when Serve is before synctest.Test and Post inside, is
 // a fatal error of the Go runtime, which ends the tests of the whole package: "receive on
 // synctest channel from outside bubble", or the like.
-func Serve(t testing.TB, cam *camera.Camera, services ...soap.Service) *Server {
+func Listen(t testing.TB, handler http.Handler) *http.Client {
 	t.Helper()
+	// Not that of the test, which is over before a Cleanup that still asks.
+	ctx, cancel := context.WithCancel(context.Background())
 	network := newListener()
 	server := &httptest.Server{Listener: network, Config: &http.Server{
-		Handler: soap.NewHandler(device.Guard(cam), false, services...),
+		Handler:     handler,
+		BaseContext: func(net.Listener) context.Context { return ctx },
 	}}
 	server.Start()
 	t.Cleanup(func() {
-		// Close waits for the requests that are being answered: PullMessages may take a
-		// minute, which nobody waits for any more.
+		// server.Close waits for the requests that are being answered: PullMessages may take
+		// a minute, which nobody waits for any more. They are told, for a handler that has
+		// not read its request does not see that its connection is closed; then no other may
+		// come in, or it would be waited for.
+		cancel()
+		if err := network.Close(); err != nil {
+			t.Errorf("close the listener: %v", err)
+		}
 		server.CloseClientConnections()
 		server.Close()
 	})
 	client := server.Client()
 	client.Transport.(*http.Transport).DialContext = network.dial
-	return &Server{URL: server.URL, cam: cam, client: client}
+	return client
 }
 
 // Client is the client of onvif/v2 for its Call_… functions on the device, media and

@@ -202,6 +202,13 @@ func TestReadRefuses(t *testing.T) {
 	}
 	longest, itsName := named(256)
 	tooLong, _ := named(257)
+	// They are bytes, and not characters: a letter of this alphabet is two of them.
+	greek := func(size int) (string, xml.Name) {
+		name := xml.Name{Local: strings.Repeat("λ", size/2)}
+		return `<` + name.Local + ` xmlns=""/>`, name
+	}
+	longestGreek, itsGreekName := greek(256)
+	tooLongGreek, _ := greek(258)
 	for name, test := range map[string]struct {
 		inside string
 		want   xml.Name
@@ -218,8 +225,17 @@ func TestReadRefuses(t *testing.T) {
 			xml.Name{Local: "TopicExpression"}, []string{`"TopicExpression"`, `""`}},
 		"a content of another namespace": {`<far:MessageContent>a</far:MessageContent>`,
 			xml.Name{Space: "urn:far", Local: "MessageContent"}, []string{`"MessageContent"`, "urn:far"}},
-		"the longest name":          {longest, itsName, []string{`"aaaa`}},
-		"a name that is longer":     {tooLong, xml.Name{}, []string{`"aaaa`}},
+		"the longest name":      {longest, itsName, []string{`"aaaa`}},
+		"a name that is longer": {tooLong, xml.Name{}, []string{`"aaaa`}},
+		"the longest in Greek":  {longestGreek, itsGreekName, []string{`"λλλλ`}},
+		"one letter more":       {tooLongGreek, xml.Name{}, []string{`"λλλλ`}},
+		// What has a colon in its local part, or a digit first, is the name of nothing: it
+		// cannot be said as a QName.
+		"a prefix alone":            {`<far:/>`, xml.Name{}, []string{`"far:"`}},
+		"a name without its prefix": {`<:a/>`, xml.Name{}, []string{`":a"`}},
+		"a digit after the prefix":  {`<far:0a/>`, xml.Name{}, []string{`"0a"`, "urn:far"}},
+		"a colon in an expression": {`<n:TopicExpression>tns1:a<far:/></n:TopicExpression>`,
+			xml.Name{}, []string{`"far:"`, "TopicExpression"}},
 		"a name of 200 KB":          {`<` + strings.Repeat("a", 200<<10) + `/>`, xml.Name{}, []string{`"aaaa`}},
 		"a namespace of 200 KB":     {`<a xmlns="` + strings.Repeat("n", 200<<10) + `"/>`, xml.Name{}, []string{`"a"`, `"nnnn`}},
 		"text before an expression": {`tns1:b` + good, xml.Name{Space: ns.Event, Local: "Filter"}, []string{"text"}},
@@ -287,6 +303,35 @@ func TestReadHoldsNothingOfTheRequest(t *testing.T) {
 	}
 	if after := inUse(); after > before+times*size/2 { // of the two that each came with
 		t.Errorf("%d filters of ten bytes hold %d bytes", times, after-before)
+	}
+	runtime.KeepAlive(kept)
+}
+
+// The name of what is refused is kept by who asks for the error, and alone: the prefix that
+// it came with may be as long as a request.
+func TestUnknownHoldsNothingOfTheRequest(t *testing.T) {
+	const size, times = 128 << 10, 8
+	inUse := func() uint64 {
+		var stats runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&stats)
+		return stats.HeapAlloc
+	}
+	before := inUse()
+	var kept []xml.Name
+	for range times {
+		prefix := strings.Repeat("p", size)
+		for _, inside := range []string{"%s", "<n:TopicExpression>%s</n:TopicExpression>"} {
+			_, err := filter.Read(element(t, around(fmt.Sprintf(inside, `<`+prefix+`:a xmlns:`+prefix+`="urn:p"/>`)), "Filter"))
+			var unknown *filter.Unknown
+			if !errors.As(err, &unknown) || unknown.Name != (xml.Name{Space: "urn:p", Local: "a"}) {
+				t.Fatalf("the error is %.300v", err)
+			}
+			kept = append(kept, unknown.Name)
+		}
+	}
+	if after := inUse(); after > before+times*size/2 {
+		t.Errorf("%d names of six bytes hold %d bytes", len(kept), after-before)
 	}
 	runtime.KeepAlive(kept)
 }

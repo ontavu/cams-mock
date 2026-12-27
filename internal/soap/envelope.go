@@ -263,16 +263,19 @@ func textOf(e *etree.Element) string {
 // reply is the envelope of what is sent. Its elements are named with the prefixes
 // that ns declares, as those of what is inside.
 type reply struct {
-	XMLName    xml.Name   `xml:"s:Envelope"`
-	Namespaces []xml.Attr `xml:",any,attr"`
-	Header     *addressed `xml:"s:Header"`
-	Body       raw        `xml:"s:Body"`
+	XMLName    xml.Name    `xml:"s:Envelope"`
+	Namespaces []xml.Attr  `xml:",any,attr"`
+	Header     *Addressing `xml:"s:Header"`
+	Body       raw         `xml:"s:Body"`
 }
 
-// addressed has the WS-Addressing properties of a reply, ONVIF Core section 9.
-type addressed struct {
+// Addressing has the WS-Addressing properties of a message that is sent, ONVIF Core section
+// 9. An empty one is left out.
+type Addressing struct {
 	Action    string `xml:"wsa:Action,omitempty"`
+	MessageID string `xml:"wsa:MessageID,omitempty"`
 	RelatesTo string `xml:"wsa:RelatesTo,omitempty"`
+	To        string `xml:"wsa:To,omitempty"`
 }
 
 // raw is what was marshalled already.
@@ -280,14 +283,16 @@ type raw struct {
 	XML []byte `xml:",innerxml"`
 }
 
-// writeMessage gives the document of a reply whose body is content.
-func writeMessage(header addressed, content any) ([]byte, error) {
+// WriteMessage gives the document of a message whose body is content, which is as what a
+// Handle returns. The handler writes its replies with it, and a service the messages that it
+// sends unasked, as a notification.
+func WriteMessage(header Addressing, content any) ([]byte, error) {
 	body, err := element(content)
 	if err != nil {
 		return nil, err
 	}
 	r := reply{Namespaces: ns.Declarations(), Body: body}
-	if header != (addressed{}) {
+	if header != (Addressing{}) {
 		r.Header = &header
 	}
 	document, err := xml.Marshal(r)

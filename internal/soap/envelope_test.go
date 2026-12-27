@@ -396,6 +396,33 @@ func TestAddressing(t *testing.T) {
 	})
 }
 
+// What a service sends unasked is written as a reply is, with the properties that it gives.
+func TestWriteMessage(t *testing.T) {
+	declarations := ""
+	for _, a := range ns.Declarations() {
+		declarations += fmt.Sprintf(" %s=%q", a.Name.Local, a.Value)
+	}
+	const start, end = `<?xml version="1.0" encoding="UTF-8"?>` + "\n<s:Envelope", "<s:Body><tds:Done></tds:Done></s:Body></s:Envelope>"
+	for name, tc := range map[string]struct {
+		header soap.Addressing
+		want   string
+	}{
+		"nothing": {soap.Addressing{}, ""},
+		"all": {soap.Addressing{Action: "urn:a", MessageID: "urn:b", RelatesTo: "urn:c", To: "http://d/?e&f"},
+			"<s:Header><wsa:Action>urn:a</wsa:Action><wsa:MessageID>urn:b</wsa:MessageID>" +
+				"<wsa:RelatesTo>urn:c</wsa:RelatesTo><wsa:To>http://d/?e&amp;f</wsa:To></s:Header>"},
+		"some": {soap.Addressing{MessageID: "urn:b"}, "<s:Header><wsa:MessageID>urn:b</wsa:MessageID></s:Header>"},
+	} {
+		document, err := soap.WriteMessage(tc.header, done{})
+		if want := start + declarations + ">" + tc.want + end; err != nil || string(document) != want {
+			t.Errorf("%s: wrote %v\n%s\nwant\n%s", name, err, document, want)
+		}
+	}
+	if document, err := soap.WriteMessage(soap.Addressing{Action: "urn:a"}, nil); err == nil {
+		t.Errorf("a body of nothing gives %s", document)
+	}
+}
+
 // Each element of a reply is read back in the namespace its prefix stands for in
 // the table of ns.
 func TestReply_Namespaces(t *testing.T) {

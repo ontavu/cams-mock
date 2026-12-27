@@ -51,8 +51,10 @@ const maxName = 256
 type Unknown struct {
 	// Name is that of the element that is refused, be it one inside an expression, or
 	// that of the filter for a text that is in no expression. Its Space is empty for a
-	// prefix that is declared nowhere, as for no namespace. Over 256 bytes, both parts
-	// together, there is no Name at all: a part of one would be the name of something else.
+	// prefix that is declared nowhere, as for no namespace. There is no Name at all over 256
+	// bytes, both parts together, for a part of one would be the name of something else; nor
+	// when the local part is no name, as in <far:/>, for that cannot be said as a QName. It
+	// is a copy, which keeps nothing of the document.
 	Name xml.Name
 
 	// Fault is the answer of a service that has none of its own for this: s:Sender and
@@ -129,9 +131,11 @@ func Read(e *etree.Element) (camera.FilterSpec, error) {
 
 // refuse is the error of a filter that has what it should not, under that name.
 func refuse(name xml.Name, format string, args ...any) *Unknown {
-	if len(name.Space)+len(name.Local) > maxName {
+	whole := !strings.Contains(name.Local, ":") && strings.IndexFunc(name.Local, startsName) == 0
+	if !whole || len(name.Space)+len(name.Local) > maxName {
 		name = xml.Name{}
 	}
+	name = xml.Name{Space: strings.Clone(name.Space), Local: strings.Clone(name.Local)}
 	return &Unknown{Name: name, Fault: &soap.Fault{Subcodes: []string{"ter:InvalidArgVal"}, Reason: fmt.Sprintf(
 		"the filter has "+format+": want TopicExpression and MessageContent of "+ns.WSNT+" alone", args...)}}
 }

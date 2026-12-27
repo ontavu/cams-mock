@@ -19,6 +19,8 @@ import (
 	"context"
 	"encoding/xml"
 	"errors"
+	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"strings"
@@ -175,6 +177,125 @@ func TestEndWhileARequestWaits(t *testing.T) {
 			over <- err
 		}()
 		<-waiting
+	})
+}
+
+// A client that asks again and again, as a real one does, does not hold the end of a test
+// either. The order in which Listen ends things is for one end in some thousands, of which
+// this is but one: a call would come in after the others were cut, and be waited for.
+func TestEndWhileAClientGoesOn(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var ended time.Time
+		t.Cleanup(func() { // after that of Listen
+			if took := time.Since(ended); took > time.Second {
+				t.Errorf("the end of the test took %v", took)
+			}
+		})
+		client := servicetest.Listen(t, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			t.Logf("the handler ends with %v", waitFor(3*time.Second)(r.Context()))
+		}))
+		go func() {
+			for {
+				response, err := client.Get("http://a.invalid")
+				if err == nil {
+					err = response.Body.Close()
+				}
+				if errors.Is(err, net.ErrClosed) {
+					return
+				}
+			}
+		}()
+		synctest.Wait()
+		ended = time.Now()
+	})
+}
+
+// A handler that has not read its request is not told that the connection is closed, but
+// that the test is over; and one that reads a request without end sees it cut.
+func TestEndWhileABodyIsLeft(t *testing.T) {
+	for name, wait := range map[string]func(*http.Request) error{
+		"not read": func(r *http.Request) error {
+			<-r.Context().Done()
+			return r.Context().Err()
+		},
+		"without end": func(r *http.Request) error {
+			_, err := io.Copy(io.Discard, r.Body)
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			bothWays(t, func(t *testing.T) {
+				over := make(chan struct{})
+				body, end := io.Pipe()
+				t.Cleanup(func() { // after that of Listen
+					if err := end.Close(); err != nil {
+						t.Error(err)
+					}
+					<-over
+				})
+				waiting := make(chan struct{})
+				client := servicetest.Listen(t, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+					close(waiting)
+					if err := wait(r); err == nil {
+						t.Error("the request came to its end")
+					}
+				}))
+				go func() {
+					defer close(over)
+					// It has an answer or an error, by what comes first.
+					response, err := client.Post("http://a.invalid", "text/plain", body)
+					if err == nil {
+						err = response.Body.Close()
+					}
+					t.Logf("the call ends with %v", err)
+				}()
+				<-waiting
+			})
+		})
+	}
+}
+
+// What calls the camera's clients back is served as a camera is, by the clock of a bubble,
+// and each client reaches its own server, whatever the address.
+func TestListen(t *testing.T) {
+	bothWays(t, func(t *testing.T) {
+		answering := func(name string) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Errorf("%s reads the request: %v", name, err)
+				}
+				time.Sleep(20 * time.Millisecond)
+				if _, err := fmt.Fprintf(w, "%s: %s http://%s%s %s", name, r.Method, r.Host, r.URL, body); err != nil {
+					t.Errorf("%s answers: %v", name, err)
+				}
+			})
+		}
+		one, other := servicetest.Listen(t, answering("one")), servicetest.Listen(t, answering("other"))
+		start := time.Now()
+		for _, tc := range []struct {
+			client       *http.Client
+			address, say string
+		}{
+			{one, "http://127.0.0.1:1/a?b=c", "one: POST http://127.0.0.1:1/a?b=c hello"},
+			{other, "http://127.0.0.1:1/a?b=c", "other: POST http://127.0.0.1:1/a?b=c hello"},
+			{one, "http://consumer.invalid/", "one: POST http://consumer.invalid/ hello"},
+		} {
+			response, err := tc.client.Post(tc.address, "text/plain", strings.NewReader("hello"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			said, err := io.ReadAll(response.Body)
+			if err := errors.Join(err, response.Body.Close()); err != nil {
+				t.Fatal(err)
+			}
+			if string(said) != tc.say {
+				t.Errorf("%s says %q, want %q", tc.address, said, tc.say)
+			}
+		}
+		if took := time.Since(start); took < 60*time.Millisecond || took > 5*time.Second {
+			t.Errorf("three answers of 20 ms took %v", took)
+		}
 	})
 }
 

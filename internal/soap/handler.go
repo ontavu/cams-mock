@@ -193,9 +193,9 @@ type handler struct {
 type exchange struct {
 	w          http.ResponseWriter
 	r          *http.Request
-	operation  string    // for the log
-	header     addressed // of the reply
-	body, tree place     // among those of the limits
+	operation  string     // for the log
+	header     Addressing // of the reply
+	body, tree place      // among those of the limits
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -375,7 +375,7 @@ func (x *exchange) refuse(status int, text string) {
 
 // send writes a reply, or gives an error and has sent nothing.
 func (x *exchange) send(status int, content any) error {
-	document, err := writeMessage(x.header, content)
+	document, err := WriteMessage(x.header, content)
 	if err != nil {
 		return err
 	}
