@@ -83,8 +83,8 @@ func NotSupported(operation string) *Fault {
 	return generic(true, "ter:ActionNotSupported", "Optional Action Not Implemented", operation)
 }
 
-// invalidArgs is the fault of a value that is not of its type.
-func invalidArgs(format string, args ...any) *Fault {
+// InvalidArgs is the fault of what is missing in a request, or is not of its type.
+func InvalidArgs(format string, args ...any) *Fault {
 	return generic(false, "ter:InvalidArgs", "Invalid Args", fmt.Sprintf(format, args...))
 }
 

@@ -68,6 +68,10 @@ func metadataOptions() any {
 func changeMetadata(c *camera.Metadata, in *sent) {
 	c.Name = in.text("Name")
 	c.SessionTimeout = in.duration("SessionTimeout")
+	// Not passed over, as what is unknown is: the client would go on to inflate the stream.
+	if by, _ := attributeOf(in.Element, "CompressionType"); by != "" && by != "None" {
+		in.refuse("the CompressionType %.64q is wanted, and the stream is plain", by)
+	}
 	analytics, _, err := soap.Bool(in.Element, "Analytics")
 	if err != nil {
 		in.fail(err)
@@ -92,7 +96,7 @@ func changeMetadata(c *camera.Metadata, in *sent) {
 		case err != nil:
 			in.fail(err)
 		case !present && name != "FieldOfView":
-			in.fail(invalidArgs("there is no PTZStatus/%s", name))
+			in.fail(soap.InvalidArgs("there is no PTZStatus/%s", name))
 		case wanted:
 			in.refuse("the %s of a PTZ is wanted, and there is none", name)
 		}

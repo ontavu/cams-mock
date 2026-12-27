@@ -46,7 +46,7 @@ func Bool(e *etree.Element, path string) (value, present bool, err error) {
 	}
 	value, ok := parseBool(found.Text())
 	if !ok {
-		return false, true, invalidArgs("%s is %.*q, want true or false", path, maxQuoted, found.Text())
+		return false, true, InvalidArgs("%s is %.*q, want true or false", path, maxQuoted, found.Text())
 	}
 	return value, true, nil
 }
@@ -75,11 +75,11 @@ var durationPattern = regexp.MustCompile(
 func Duration(s string) (time.Duration, error) {
 	parts := durationPattern.FindStringSubmatch(s)
 	if parts == nil || strings.HasSuffix(s, "P") || strings.HasSuffix(s, "T") {
-		return 0, invalidArgs("%.*q is not a duration, as PT1M30S", maxQuoted, s)
+		return 0, InvalidArgs("%.*q is not a duration, as PT1M30S", maxQuoted, s)
 	}
 	sign, years, months, fraction := parts[1], parts[2], parts[3], parts[8]
 	if strings.Trim(years+months, "0") != "" {
-		return 0, invalidArgs("the duration %.*q is in years or months: want days, hours, minutes and seconds", maxQuoted, s)
+		return 0, InvalidArgs("the duration %.*q is in years or months: want days, hours, minutes and seconds", maxQuoted, s)
 	}
 	// Without a sign up to the end: the shortest time.Duration has no opposite.
 	limit := uint64(math.MaxInt64)
@@ -102,7 +102,7 @@ func Duration(s string) (time.Duration, error) {
 		}
 		n, err := strconv.ParseUint(part.digits, 10, 64)
 		if err != nil || n > (limit-total)/uint64(part.unit) {
-			return 0, invalidArgs("the duration %.*q is too long: want at most 292 years", maxQuoted, s)
+			return 0, InvalidArgs("the duration %.*q is too long: want at most 292 years", maxQuoted, s)
 		}
 		total += n * uint64(part.unit)
 	}

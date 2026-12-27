@@ -24,7 +24,6 @@ import (
 	"context"
 	"encoding/xml"
 	"errors"
-	"fmt"
 	"maps"
 	"strconv"
 	"strings"
@@ -137,14 +136,16 @@ func Offered() device.Offered {
 		Capabilities: offered(),
 		Legacy: func(address string) any {
 			m := legacyCapabilities{Address: address, MaxProfiles: camera.MaxProfiles}
-			m.Streaming.OverTCP, m.Streaming.OverRTSP = true, true
+			m.Streaming.OverRTSP = true
 			return m
 		},
 	}
 }
 
 // capabilities are those of Media 5.21 that tell a client something: its schema has them all
-// optional, and what is left out is not offered.
+// optional, and what is left out is not offered. RTP_TCP is the mode of RFC 4571, which ONVIF
+// Streaming section 5.1.1.2 deprecates and which is not offered; that of RTSP, interleaved,
+// is RTP_RTSP_TCP, section 5.1.1.3.
 type capabilities struct {
 	XMLName     xml.Name `xml:"trt:Capabilities"`
 	SnapshotURI bool     `xml:"SnapshotUri,attr"`
@@ -162,7 +163,7 @@ type capabilities struct {
 func offered() capabilities {
 	var c capabilities
 	c.Profile.Max = camera.MaxProfiles
-	c.Streaming.OverTCP, c.Streaming.OverRTSP = true, true
+	c.Streaming.OverRTSP = true
 	return c
 }
 
@@ -185,18 +186,26 @@ func (s *service) getServiceCapabilities(*etree.Element) (any, error) {
 	}{Capabilities: offered()}, nil
 }
 
-// invalidArgs is the fault of what is missing, or is not of its type.
-func invalidArgs(format string, args ...any) error {
-	return &soap.Fault{Subcodes: []string{"ter:InvalidArgs"}, Reason: fmt.Sprintf(format, args...)}
-}
-
 // mandatory is the text of an element that has to be there, at a path below e as that of
 // soap.Text.
 func mandatory(e *etree.Element, path string) (string, error) {
 	if e.FindElement(path) == nil {
-		return "", invalidArgs("there is no %s", path)
+		return "", soap.InvalidArgs("there is no %s", path)
 	}
 	return soap.Text(e, path), nil
+}
+
+// attributeOf is an attribute of e, which is nil when there is no such element. One that has
+// a prefix is another.
+func attributeOf(e *etree.Element, name string) (value string, present bool) {
+	if e != nil {
+		for _, a := range e.Attr {
+			if a.Space == "" && a.Key == name {
+				return strings.TrimSpace(a.Value), true
+			}
+		}
+	}
+	return "", false
 }
 
 // sent is a configuration that a client sends. It is read whole, and err is the first thing
@@ -229,17 +238,13 @@ func (s *sent) text(path string) string {
 	return text
 }
 
-// attribute is one that has to be there, of e, which is nil when there is no such element.
+// attribute is one that has to be there, of e as attributeOf has it.
 func (s *sent) attribute(e *etree.Element, name string) string {
-	if e != nil {
-		for _, a := range e.Attr {
-			if a.Space == "" && a.Key == name {
-				return strings.TrimSpace(a.Value)
-			}
-		}
+	value, present := attributeOf(e, name)
+	if !present {
+		s.fail(soap.InvalidArgs("there is no attribute %s", name))
 	}
-	s.fail(invalidArgs("there is no attribute %s", name))
-	return ""
+	return value
 }
 
 func (s *sent) integer(path string) int { return s.parseInteger(path, s.text(path)) }
@@ -248,7 +253,7 @@ func (s *sent) integer(path string) int { return s.parseInteger(path, s.text(pat
 func (s *sent) parseInteger(what, text string) int {
 	n, err := strconv.ParseInt(text, 10, 32)
 	if err != nil {
-		s.fail(invalidArgs("%s is %.64q, want a whole number of 32 bits", what, text))
+		s.fail(soap.InvalidArgs("%s is %.64q, want a whole number of 32 bits", what, text))
 	}
 	return int(n)
 }
@@ -256,8 +261,10 @@ func (s *sent) parseInteger(what, text string) int {
 func (s *sent) number(path string) float64 {
 	text := s.text(path)
 	x, err := strconv.ParseFloat(text, 64)
-	if err != nil {
-		s.fail(invalidArgs("%s is %.64q, want a number", path, text))
+	// It reads the literals of Go too, as 0x1p1 and 1_0: XML Schema part 2 section 3.2.4 has
+	// none of these.
+	if err != nil || strings.ContainsAny(text, "xXpP_") {
+		s.fail(soap.InvalidArgs("%s is %.64q, want a number", path, text))
 	}
 	return x
 }

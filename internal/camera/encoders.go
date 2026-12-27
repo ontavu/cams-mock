@@ -53,12 +53,12 @@ const (
 	onlyInterval = 1
 )
 
-// The bounds of a metadata filter, which is kept as the client gave it.
+// The bounds of a filter, which is kept as the client gave it, and given back to whoever
+// asks: GetProfiles has that of the metadata once for each profile. A real one, of 16
+// expressions with their dialect and two prefixes each, has some 4 KB.
 const (
-	maxExpressions   = 16
-	maxExpressionLen = 4096 // bytes of a text, or of a dialect
-	maxPrefixes      = 32   // of one expression
-	maxNamespaceLen  = 1024 // bytes of a prefix, or of a namespace
+	maxExpressions = 16      // one may be empty, and so have no byte that counts
+	maxFilterLen   = 8 << 10 // bytes of its texts, dialects, prefixes and namespaces together
 )
 
 // VideoMode is one way the pictures of the clip are encoded.
@@ -272,20 +272,15 @@ func (f FilterSpec) Check() error {
 	if len(all) > maxExpressions {
 		return fmt.Errorf("%w: a filter of %d expressions: want at most %d", ErrBadSetting, len(all), maxExpressions)
 	}
+	size := 0
 	for _, e := range all {
-		if len(e.Text) > maxExpressionLen || len(e.Dialect) > maxExpressionLen {
-			return fmt.Errorf("%w: a filter with an expression or a dialect of over %d bytes",
-				ErrBadSetting, maxExpressionLen)
-		}
-		if len(e.Prefixes) > maxPrefixes {
-			return fmt.Errorf("%w: a filter with %d prefixes: want at most %d", ErrBadSetting, len(e.Prefixes), maxPrefixes)
-		}
+		size += len(e.Dialect) + len(e.Text)
 		for prefix, namespace := range e.Prefixes {
-			if len(prefix) > maxNamespaceLen || len(namespace) > maxNamespaceLen {
-				return fmt.Errorf("%w: a filter with a prefix or a namespace of over %d bytes",
-					ErrBadSetting, maxNamespaceLen)
-			}
+			size += len(prefix) + len(namespace)
 		}
+	}
+	if size > maxFilterLen {
+		return fmt.Errorf("%w: a filter of %d bytes: want at most %d", ErrBadSetting, size, maxFilterLen)
 	}
 	return nil
 }

@@ -23,6 +23,16 @@ import (
 	"github.com/ontavu/cams-mock/internal/soap"
 )
 
+// The words for a stream that is not multicast.
+const (
+	unicast = "RTP-Unicast" // of tt:StreamType
+
+	// unicastOfSDK is no word of the schema, but what FetchMediaProfiles and FetchStreamURI
+	// of github.com/ontavu/onvif/v2/sdk send, up to v2.0.2, and so cams-agent, which
+	// has no stream without it. It is to go once they send RTP-Unicast.
+	unicastOfSDK = "000"
+)
+
 // getStreamURI gives an address that is good for ever, Media 5.15.1.
 func (s *service) getStreamURI(e *etree.Element) (any, error) {
 	token, err := mandatory(e, "ProfileToken")
@@ -42,9 +52,9 @@ func (s *service) getStreamURI(e *etree.Element) (any, error) {
 		return nil, err
 	}
 	// The setups of Media table 69. TCP is not one, though the schema has the word.
-	if stream != "RTP-Unicast" || !slices.Contains([]string{"UDP", "RTSP", "HTTP"}, protocol) {
+	if stream != unicast && stream != unicastOfSDK || !slices.Contains([]string{"UDP", "RTSP", "HTTP"}, protocol) {
 		return nil, soap.Invalid("ter:InvalidStreamSetup",
-			"%.64q over %.64q: want RTP-Unicast over UDP, RTSP or HTTP", stream, protocol)
+			"%.64q over %.64q: want %s over UDP, RTSP or HTTP", stream, protocol, unicast)
 	}
 	pictures := profile.VideoSource != "" && profile.VideoEncoder != ""
 	sound := profile.AudioSource != "" && profile.AudioEncoder != ""

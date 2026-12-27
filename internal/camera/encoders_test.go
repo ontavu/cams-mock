@@ -16,7 +16,6 @@
 package camera_test
 
 import (
-	"fmt"
 	"math"
 	"reflect"
 	"slices"
@@ -192,21 +191,26 @@ func TestSetMetadata(t *testing.T) {
 		t.Errorf("MetadataConfigs() = %+v, want %+v", got, first)
 	}
 
-	// What is not an expression of any dialect is for others to refuse.
-	largest := metadata()
-	prefixes := func() map[string]string {
-		all := map[string]string{}
-		for i := range 32 {
-			all[fmt.Sprintf("%01024d", i)] = strings.Repeat("n", 1024)
+	// At both limits: 16 expressions, and 8192 bytes of all that is in them. What is not an
+	// expression of any dialect is for others to refuse.
+	largest := func() camera.Metadata {
+		m := metadata()
+		m.Filter = camera.FilterSpec{
+			Topics: []camera.Expression{{Dialect: strings.Repeat("d", 1000), Text: strings.Repeat("é", 1000),
+				Prefixes: map[string]string{strings.Repeat("p", 1000): strings.Repeat("n", 1000), "q": strings.Repeat("n", 999)}}},
+			Contents: append(make([]camera.Expression, 14), camera.Expression{Dialect: strings.Repeat("d", 500), Text: strings.Repeat("(", 1000),
+				Prefixes: map[string]string{"p": strings.Repeat("n", 691)}}),
 		}
-		return all
+		return m
 	}
-	for range 7 {
-		e := camera.Expression{Dialect: strings.Repeat("d", 4096), Text: strings.Repeat("(", 4096), Prefixes: prefixes()}
-		largest.Filter.Topics = append(largest.Filter.Topics, e)
-		largest.Filter.Contents = append(largest.Filter.Contents, e)
+	oneMore := func(change func(*camera.FilterSpec)) func(*camera.Metadata) {
+		return func(m *camera.Metadata) {
+			*m = largest()
+			change(&m.Filter)
+		}
 	}
-	for _, m := range []camera.Metadata{metadata(), largest, {Token: "metadata"}} {
+	const over = "a filter of 8193 bytes: want at most 8192"
+	for _, m := range []camera.Metadata{metadata(), largest(), {Token: "metadata"}} {
 		must(t, c.SetMetadata(m))
 		if got := c.MetadataConfigs(); len(got) != 1 || !reflect.DeepEqual(got[0], m) {
 			t.Errorf("MetadataConfigs() = %.500v, want %.500v", got, m)
@@ -223,21 +227,15 @@ func TestSetMetadata(t *testing.T) {
 		{"another token", func(m *camera.Metadata) { m.Token = "other" }, camera.ErrNoConfig, "other"},
 		{"a name too long", func(m *camera.Metadata) { m.Name = strings.Repeat("a", 65) }, camera.ErrBadSetting, "name"},
 		{"a negative timeout", func(m *camera.Metadata) { m.SessionTimeout = -1 }, camera.ErrBadSetting, "timeout"},
-		{"17 expressions", func(m *camera.Metadata) {
-			m.Filter.Topics = append(m.Filter.Topics, make([]camera.Expression, 15)...)
-		}, camera.ErrBadSetting, "17"},
-		{"a text too long", func(m *camera.Metadata) { m.Filter.Topics[0].Text = strings.Repeat("a", 4097) },
-			camera.ErrBadSetting, "4096"},
-		{"a dialect too long", func(m *camera.Metadata) { m.Filter.Contents[0].Dialect = strings.Repeat("a", 4097) },
-			camera.ErrBadSetting, "4096"},
-		{"33 prefixes", func(m *camera.Metadata) {
-			m.Filter.Contents[0].Prefixes = prefixes()
-			m.Filter.Contents[0].Prefixes["one more"] = "n"
-		}, camera.ErrBadSetting, "33"},
-		{"a prefix too long", func(m *camera.Metadata) { m.Filter.Topics[0].Prefixes[strings.Repeat("a", 1025)] = "n" },
-			camera.ErrBadSetting, "1024"},
-		{"a namespace too long", func(m *camera.Metadata) { m.Filter.Topics[0].Prefixes["a"] = strings.Repeat("a", 1025) },
-			camera.ErrBadSetting, "1024"},
+		{"17 expressions", oneMore(func(f *camera.FilterSpec) { f.Topics = append(f.Topics, camera.Expression{}) }),
+			camera.ErrBadSetting, "17 expressions: want at most 16"},
+		{"a byte more in a topic", oneMore(func(f *camera.FilterSpec) { f.Topics[0].Text += "a" }), camera.ErrBadSetting, over},
+		{"a byte more in a content", oneMore(func(f *camera.FilterSpec) { f.Contents[0].Text = "a" }), camera.ErrBadSetting, over},
+		{"a byte more in a dialect", oneMore(func(f *camera.FilterSpec) { f.Contents[0].Dialect = "d" }), camera.ErrBadSetting, over},
+		{"a byte more in a prefix", oneMore(func(f *camera.FilterSpec) { f.Contents[0].Prefixes = map[string]string{"p": ""} }),
+			camera.ErrBadSetting, over},
+		{"a byte more in a namespace", oneMore(func(f *camera.FilterSpec) { f.Topics[0].Prefixes["q"] += "n" }),
+			camera.ErrBadSetting, over},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := metadata()

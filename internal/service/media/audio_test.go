@@ -38,8 +38,12 @@ func TestSetAudioEncoder(t *testing.T) {
 	} {
 		l := start(t, func(spec *camera.Spec) { spec.Audio = test.mode })
 		tree := put(t, put(t, put(t, audioEncoder, `"AAC"`, `"`+test.encoding+`"`), `"128"`, `"`+test.bitrate+`"`), `"44"`, `"`+test.rate+`"`)
-		l.answers(t, element("GetAudioEncoderConfiguration", "ConfigurationToken", "audio-encoder"),
-			nest("trt:GetAudioEncoderConfigurationResponse", "trt:Configuration"+tree))
+		has := func(tree string) {
+			t.Helper()
+			l.answers(t, element("GetAudioEncoderConfiguration", "ConfigurationToken", "audio-encoder"),
+				nest("trt:GetAudioEncoderConfigurationResponse", "trt:Configuration"+tree))
+		}
+		has(tree)
 		l.answers(t, "<trt:GetAudioEncoderConfigurationOptions/>", `trt:GetAudioEncoderConfigurationOptionsResponse
   trt:Options
     tt:Options
@@ -53,7 +57,9 @@ func TestSetAudioEncoder(t *testing.T) {
 		request := put(t, put(t, put(t, setAudioEncoder, "AAC", test.encoding), "<tt:Bitrate>128", "<tt:Bitrate>"+test.bitrate),
 			"<tt:SampleRate>44", "<tt:SampleRate>"+test.rate)
 		l.accepts(t, request)
+		has(tree)
 		l.accepts(t, put(t, put(t, request, "<tt:Name>audio-encoder", "<tt:Name>é"), "PT1M", "PT5S"))
+		has(put(t, put(t, tree, nameTree("audio-encoder"), nameTree("é")), "PT1M", "PT5S"))
 		want := camera.AudioEncoder{Token: "audio-encoder", Name: "é", Mode: test.mode, SessionTimeout: 5 * time.Second}
 		if got := l.cam.AudioEncoders()[0]; got != want {
 			t.Errorf("the encoder is %+v, want %+v", got, want)

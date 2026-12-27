@@ -308,9 +308,9 @@ func nested(depth int) string {
 
 func TestParseFilter_Refused(t *testing.T) {
 	const good = `boolean(//tt:SimpleItem[@Name="Rule"])`
-	long := strings.Repeat("a", 5000)
+	long := strings.Repeat("a", 8<<10) // the most that a whole filter may have
 	many := map[string]string{}
-	for i := range 33 {
+	for i := range 300 {
 		many[fmt.Sprint("p", i)] = topicSpace
 	}
 	withPrefixes := func(spec camera.FilterSpec, scope map[string]string) camera.FilterSpec {
@@ -487,7 +487,7 @@ func TestParseFilter_LimitsOfAllContents(t *testing.T) {
 				t.Fatalf("one beyond: ParseFilter() = %v, %v, want %v and %v", filter, err,
 					events.ErrContentExpression, camera.ErrBadSetting)
 			}
-			if !strings.Contains(err.Error(), "want at most") && !strings.Contains(err.Error(), "of over 4096 bytes") {
+			if !strings.Contains(err.Error(), "want at most") {
 				t.Errorf("error %v, want one that says what is wanted", err)
 			}
 		})

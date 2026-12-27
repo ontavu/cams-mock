@@ -90,6 +90,9 @@ func TestOptions(t *testing.T) {
 		name := "Get" + kind + "ConfigurationOptions"
 		l.answers(t, "<trt:"+name+"/>", all[name].tree)
 		l.answers(t, element(name, "ProfileToken", "mine"), all[name].tree)
+		// A token that is empty is none: some clients send all that the schema has.
+		l.answers(t, element(name, "ConfigurationToken", "", "ProfileToken", " "), all[name].tree)
+		l.answers(t, element(name, "ConfigurationToken", " ", "ProfileToken", "mine"), all[name].tree)
 		for _, token := range tokens {
 			l.answers(t, element(name, "ConfigurationToken", token), all[name].tree)
 			l.answers(t, element(name, "ConfigurationToken", token, "ProfileToken", "mjpeg"), all[name].tree)

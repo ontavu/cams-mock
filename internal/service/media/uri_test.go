@@ -16,10 +16,13 @@
 package media_test
 
 import (
+	"fmt"
+	"maps"
 	"slices"
 	"testing"
 
 	"github.com/ontavu/cams-mock/internal/camera"
+	"github.com/ontavu/onvif/v2/sdk"
 )
 
 func TestStreamURI(t *testing.T) {
@@ -39,6 +42,7 @@ func TestStreamURI(t *testing.T) {
 	at("mjpeg", "HTTP", "http://[2001:db8::7]:8554/lab-1/mjpeg")
 
 	for _, setup := range [][]string{
+		{"000", "TCP"}, {"00", "UDP"}, {"0000", "UDP"}, {"0", "UDP"},
 		{"RTP-Multicast", "UDP"}, {"RTP-Unicast", "TCP"}, {"RTP-Unicast", "udp"}, {"RTP-Unicast", ""}, {"", "UDP"}, {"RTP_unicast", "UDP"},
 	} {
 		l.refuses(t, streamURI(setup[0], setup[1], "main"), badSetup)
@@ -77,6 +81,33 @@ func TestStreamURI(t *testing.T) {
 	at("mine", "UDP", "rtsp://[2001:db8::7]:8554/lab-1/mine")
 	remove("AudioEncoder")
 	none()
+}
+
+// cams-agent has its streams from these functions of onvif/v2, whose requests are not what
+// the schema says, and plays the profiles that have an address.
+func TestStreamsOfTheAgent(t *testing.T) {
+	for name, change := range map[string]func(*camera.Spec){"with sound": withAAC, "without": func(*camera.Spec) {}} {
+		t.Run(name, func(t *testing.T) {
+			l := start(t, change)
+			l.accepts(t, element("DeleteProfile", "ProfileToken", "mine")) // it is empty, and has no stream
+			profiles, ok := sdk.NewProfileS(l.server.Client(t, "viewer"))
+			if !ok {
+				t.Fatal("the client finds no Profile S")
+			}
+			got := map[string]string{}
+			for token, p := range profiles.FetchMediaProfiles(t.Context()).Profiles {
+				v := p.Profile.VideoEncoderConfiguration
+				got[string(token)] = fmt.Sprintf("%s %dx%d %d %s", v.Encoding, v.Resolution.Width, v.Resolution.Height, v.H264.GovLength, p.Uris.Stream.Uri)
+			}
+			if want := map[string]string{
+				"main":  "H264 1280x720 25 rtsp://127.0.0.1:8554/lab-1/main",
+				"sub":   "H264 640x360 25 rtsp://127.0.0.1:8554/lab-1/sub",
+				"mjpeg": "JPEG 640x360 0 rtsp://127.0.0.1:8554/lab-1/mjpeg",
+			}; !maps.Equal(got, want) {
+				t.Errorf("the agent has the profiles\n%q, want\n%q", got, want)
+			}
+		})
+	}
 }
 
 func TestSynchronizationPoint(t *testing.T) {

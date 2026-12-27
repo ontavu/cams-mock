@@ -25,6 +25,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/beevik/etree"
 	"github.com/ontavu/cams-mock/internal/camera"
@@ -101,8 +102,13 @@ func (l *lab) refuses(t testing.TB, operation, want string) {
 	if got := strings.Join(append([]string{role}, subcodes...), " "); got != want {
 		t.Errorf("%s\nis answered %q, want %q: %s", operation, got, want, reply.Raw)
 	}
-	if soap.Text(reply.Body, "Reason/Text") == "" {
+	reason := soap.Text(reply.Body, "Reason/Text")
+	if reason == "" {
 		t.Errorf("%s\nis refused without a reason", operation)
+	}
+	// The words of ONVIF Core table 5.
+	if want == invalidArgs && !strings.HasPrefix(reason, "Invalid Args: ") {
+		t.Errorf("%s\nis refused for the reason %q", operation, reason)
 	}
 	if after := l.state(); after != before {
 		t.Errorf("%s\nis refused, and changed\n%s\ninto\n%s", operation, before, after)
@@ -174,26 +180,42 @@ const (
 
 // videoEncoder is the configuration of the n-th profile.
 func videoEncoder(n int, encoding string, width, height, rate int) string {
+	token := fmt.Sprintf("video-encoder-%d", n)
+	return encoderTree(camera.VideoEncoder{Token: token, Name: token, Quality: 3, FrameRate: rate, Interval: 1, Bitrate: 2048, SessionTimeout: time.Minute,
+		Mode: camera.VideoMode{Codec: camera.Codec(encoding), Profile: "Main", Width: width, Height: height, GOP: 25}})
+}
+
+// encoderTree is any configuration of a video encoder that one profile uses.
+func encoderTree(v camera.VideoEncoder) string {
 	h264 := ""
-	if encoding == "H264" {
-		h264 = `  tt:H264
-    tt:GovLength "25"
-    tt:H264Profile "Main"
-`
+	if v.Mode.Codec == camera.H264 {
+		h264 = fmt.Sprintf("  tt:H264\n    tt:GovLength \"%d\"\n    tt:H264Profile \"%s\"\n", v.Mode.GOP, v.Mode.Profile)
 	}
-	return fmt.Sprintf(` token="video-encoder-%d"
-  tt:Name "video-encoder-%[1]d"
-  tt:UseCount "1"
+	return fmt.Sprintf(` token="%s"
+  %s  tt:UseCount "1"
   tt:Encoding "%s"
   tt:Resolution
     tt:Width "%d"
     tt:Height "%d"
-  tt:Quality "3"
+  tt:Quality "%v"
   tt:RateControl
     tt:FrameRateLimit "%d"
-    tt:EncodingInterval "1"
-    tt:BitrateLimit "2048"
-`, n, encoding, width, height, rate) + h264 + ends
+    tt:EncodingInterval "%d"
+    tt:BitrateLimit "%d"
+`, v.Token, nameTree(v.Name), v.Mode.Codec, v.Mode.Width, v.Mode.Height, v.Quality, v.FrameRate, v.Interval, v.Bitrate) + h264 + endsAfter(v.SessionTimeout)
+}
+
+// nameTree is a tt:Name, which may be empty.
+func nameTree(name string) string {
+	if name == "" {
+		return "tt:Name\n"
+	}
+	return fmt.Sprintf("tt:Name %q\n", name)
+}
+
+// endsAfter is ends with another timeout.
+func endsAfter(timeout time.Duration) string {
+	return strings.Replace(ends, "PT1M", soap.FormatDuration(timeout), 1)
 }
 
 var (
@@ -219,7 +241,7 @@ const mine = ` fixed="false" token="mine"
 
 const capabilities = `trt:Capabilities SnapshotUri="false"
   trt:ProfileCapabilities MaximumNumberOfProfiles="16"
-  trt:StreamingCapabilities NonAggregateControl="false" RTPMulticast="false" RTP_RTSP_TCP="true" RTP_TCP="true"
+  trt:StreamingCapabilities NonAggregateControl="false" RTPMulticast="false" RTP_RTSP_TCP="true" RTP_TCP="false"
 `
 
 const videoSourceOptions = `trt:Options
@@ -306,7 +328,7 @@ const (
 		`<tt:Name>audio-encoder</tt:Name><tt:UseCount>3</tt:UseCount><tt:Encoding>AAC</tt:Encoding>` +
 		`<tt:Bitrate>128</tt:Bitrate><tt:SampleRate>44</tt:SampleRate>` +
 		endSent + `</trt:SetAudioEncoderConfiguration>`
-	setMetadata = `<trt:SetMetadataConfiguration><trt:Configuration token="metadata">` +
+	setMetadata = `<trt:SetMetadataConfiguration><trt:Configuration token="metadata" CompressionType="None">` +
 		`<tt:Name>metadata</tt:Name><tt:UseCount>3</tt:UseCount>` +
 		`<tt:PTZStatus><tt:Status>false</tt:Status><tt:Position>false</tt:Position><tt:FieldOfView>false</tt:FieldOfView></tt:PTZStatus>` +
 		`<tt:Events><tt:Filter><wsnt:TopicExpression Dialect="` + concreteSet + `">tns1:Device//.</wsnt:TopicExpression></tt:Filter>` +
@@ -378,7 +400,7 @@ func exchanges() map[string]exchange {
 			call(client.Call_GetServiceCapabilities, client.GetServiceCapabilities{}, func(r client.GetServiceCapabilitiesResponse) bool {
 				return r.Capabilities == client.Capabilities{
 					ProfileCapabilities:   client.ProfileCapabilities{MaximumNumberOfProfiles: 16},
-					StreamingCapabilities: client.StreamingCapabilities{RTP_TCP: true, RTP_RTSP_TCP: true},
+					StreamingCapabilities: client.StreamingCapabilities{RTP_RTSP_TCP: true},
 				}
 			})},
 
@@ -670,7 +692,12 @@ func TestMandatoryFunctions(t *testing.T) {
 
 // Who may ask for what, by the access class that Media gives each operation.
 func TestAccess(t *testing.T) {
-	l := start(t, withAAC)
+	t.Run("with sound", func(t *testing.T) { access(t, start(t, withAAC)) })
+	// The operations about sound are then refused, but still want a login first.
+	t.Run("without", func(t *testing.T) { access(t, start(t)) })
+}
+
+func access(t *testing.T, l *lab) {
 	open := []string{"GetServiceCapabilities"}
 	actuate := []string{
 		"CreateProfile", "DeleteProfile", "SetSynchronizationPoint", // Media 5.2.1, 5.2.22 and 5.18.1
@@ -751,7 +778,7 @@ func TestOffered(t *testing.T) {
       tt:XAddr "http://127.0.0.1:8081/onvif/media_service"
       tt:StreamingCapabilities
         tt:RTPMulticast "false"
-        tt:RTP_TCP "true"
+        tt:RTP_TCP "false"
         tt:RTP_RTSP_TCP "true"
       tt:Extension
         tt:ProfileCapabilities
@@ -815,6 +842,7 @@ func TestMissing(t *testing.T) {
 		"Configuration/PTZStatus/FieldOfView": true, "Configuration/Events": true, "Configuration/Analytics": true,
 		"Configuration/Events/Filter": true, "Configuration/Events/SubscriptionPolicy": true,
 		"Configuration/Events/Filter/TopicExpression": true, "Configuration/Events/Filter/TopicExpression@Dialect": true,
+		"Configuration@CompressionType": true,
 	}
 	for name, x := range exchanges() {
 		for what, request := range missing(t, x.request) {
@@ -857,6 +885,10 @@ func TestUnreadable(t *testing.T) {
 			}
 		}
 	}
+	// Go reads these, and XML Schema part 2 section 3.2.4 does not.
+	for _, bad := range []string{"0x1p1", "0X1P1", "1_0"} {
+		l.refuses(t, put(t, setVideoEncoder, "<tt:Quality>3", "<tt:Quality>"+bad), invalidArgs)
+	}
 	// An xs:int has 32 bits.
 	l.refuses(t, put(t, setVideoEncoder, "<tt:BitrateLimit>2048", "<tt:BitrateLimit>2147483648"), invalidArgs)
 }
@@ -877,6 +909,10 @@ func TestFaults(t *testing.T) {
 		}
 		l.refuses(t, element("Add"+kind+"Configuration", "ProfileToken", "none", "ConfigurationToken", token), noProfile)
 		l.refuses(t, element("Add"+kind+"Configuration", "ProfileToken", "main", "ConfigurationToken", ""), noConfig)
+		l.refuses(t, element("Add"+kind+"Configuration", "ProfileToken", "", "ConfigurationToken", token), noProfile)
+		l.refuses(t, element("Get"+kind+"Configuration", "ConfigurationToken", ""), noConfig)
+		l.refuses(t, element("GetCompatible"+kind+"Configurations", "ProfileToken", ""), noProfile)
+		l.refuses(t, element("Remove"+kind+"Configuration", "ProfileToken", ""), noProfile)
 		l.refuses(t, element("Remove"+kind+"Configuration", "ProfileToken", "none"), noProfile)
 		l.refuses(t, element("GetCompatible"+kind+"Configurations", "ProfileToken", "none"), noProfile)
 		options := "Get" + kind + "ConfigurationOptions"
@@ -884,7 +920,6 @@ func TestFaults(t *testing.T) {
 		l.refuses(t, element(options, "ProfileToken", "none"), noProfile)
 		l.refuses(t, element(options, "ConfigurationToken", token, "ProfileToken", "none"), noProfile)
 		l.refuses(t, element(options, "ConfigurationToken", "none", "ProfileToken", "main"), noConfig)
-		l.refuses(t, element(options, "ConfigurationToken", ""), noConfig)
 	}
 	for kind, request := range map[string]string{
 		"VideoSource": setVideoSource, "VideoEncoder": setVideoEncoder, "AudioSource": setAudioSource,

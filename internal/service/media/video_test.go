@@ -33,20 +33,32 @@ import (
 // Of a source configuration, the name alone can change.
 func TestSetSource(t *testing.T) {
 	l := start(t, withAAC)
-	for request, slot := range map[string]camera.Slot{setVideoSource: camera.SlotVideoSource, setAudioSource: camera.SlotAudioSource} {
+	for _, test := range []struct {
+		request, kind, tree string
+		slot                camera.Slot
+	}{
+		{setVideoSource, "VideoSource", videoSource, camera.SlotVideoSource},
+		{setAudioSource, "AudioSource", audioSource, camera.SlotAudioSource},
+	} {
+		request, slot := test.request, test.slot
 		want := l.cam.SourceConfigs(slot)
-		l.accepts(t, request)
-		if got := l.cam.SourceConfigs(slot); !slices.Equal(got, want) {
-			t.Errorf("the configuration is %+v, want %+v", got, want)
-		}
-		for _, name := range []string{"Côté rue", ""} {
-			want[0].Name = name
-			l.accepts(t, put(t, request, "<tt:Name>"+want[0].Token, "<tt:Name>"+name))
+		has := func() {
+			t.Helper()
 			if got := l.cam.SourceConfigs(slot); !slices.Equal(got, want) {
 				t.Errorf("the configuration is %+v, want %+v", got, want)
 			}
+			l.answers(t, element("Get"+test.kind+"Configuration", "ConfigurationToken", want[0].Token),
+				nest("trt:Get"+test.kind+"ConfigurationResponse", "trt:Configuration"+put(t, test.tree, nameTree(want[0].Token), nameTree(want[0].Name))))
+		}
+		l.accepts(t, request)
+		has()
+		for _, name := range []string{"Côté rue", ""} {
+			want[0].Name = name
+			l.accepts(t, put(t, request, "<tt:Name>"+want[0].Token, "<tt:Name>"+name))
+			has()
 		}
 	}
+	l.accepts(t, put(t, setVideoSource, `width="1280"`, `width=" 1280 "`))
 	l.refuses(t, put(t, setAudioSource, "<tt:SourceToken>audio", "<tt:SourceToken>video"), configModify)
 	for old, new := range map[string]string{
 		"<tt:SourceToken>video": "<tt:SourceToken>other", `x="0"`: `x="1"`, `y="0"`: `y="-1"`,
@@ -77,6 +89,14 @@ func TestSetVideoEncoder(t *testing.T) {
 	withoutRate := between(setVideoEncoder, "<tt:RateControl>", "</tt:RateControl>")
 	without264 := between(setVideoEncoder, "<tt:H264>", "</tt:H264>")
 
+	const get = "<trt:GetVideoEncoderConfiguration><trt:ConfigurationToken>video-encoder-1</trt:ConfigurationToken></trt:GetVideoEncoderConfiguration>"
+	has := func(t *testing.T, l *lab, want camera.VideoEncoder) {
+		t.Helper()
+		if got := l.encoder(); got != want {
+			t.Errorf("the encoder is %+v, want %+v", got, want)
+		}
+		l.answers(t, get, nest("trt:GetVideoEncoderConfigurationResponse", "trt:Configuration"+encoderTree(want)))
+	}
 	first := camera.VideoEncoder{Token: "video-encoder-1", Name: "video-encoder-1", Mode: large, Quality: 3, FrameRate: 25,
 		Interval: 1, Bitrate: 2048, SessionTimeout: time.Minute}
 	for name, test := range map[string]struct {
@@ -112,9 +132,7 @@ func TestSetVideoEncoder(t *testing.T) {
 			l.accepts(t, test.request)
 			want := first
 			test.change(&want)
-			if got := l.encoder(); got != want {
-				t.Errorf("the encoder is %+v, want %+v", got, want)
-			}
+			has(t, l, want)
 		})
 	}
 
@@ -128,14 +146,45 @@ func TestSetVideoEncoder(t *testing.T) {
 		}
 		for _, request := range []string{withoutRate, between(withoutRate, "<tt:H264>", "</tt:H264>")} {
 			l.accepts(t, request)
-			if got := l.encoder(); got != want {
-				t.Errorf("the encoder is %+v, want %+v", got, want)
-			}
+			has(t, l, want)
 		}
 		l.accepts(t, without264)
-		if got := l.encoder(); got != first {
-			t.Errorf("the encoder is %+v, want %+v", got, first)
-		}
+		has(t, l, first)
+	})
+
+	// The whole of it differs from what it was, but for the token and what cannot change.
+	t.Run("all", func(t *testing.T) {
+		l := start(t, mixed)
+		l.accepts(t, `<trt:SetVideoEncoderConfiguration><trt:Configuration token="video-encoder-1"><tt:Name>é</tt:Name><tt:UseCount>9</tt:UseCount>`+
+			`<tt:Encoding>H264</tt:Encoding><tt:Resolution><tt:Width>640</tt:Width><tt:Height>360</tt:Height></tt:Resolution><tt:Quality>4.5</tt:Quality>`+
+			`<tt:RateControl><tt:FrameRateLimit>4</tt:FrameRateLimit><tt:EncodingInterval>1</tt:EncodingInterval><tt:BitrateLimit>512</tt:BitrateLimit></tt:RateControl>`+
+			`<tt:H264><tt:GovLength>14</tt:GovLength><tt:H264Profile>High</tt:H264Profile></tt:H264>`+multicastSent+
+			`<tt:SessionTimeout>PT10S</tt:SessionTimeout></trt:Configuration></trt:SetVideoEncoderConfiguration>`)
+		l.answers(t, get, `trt:GetVideoEncoderConfigurationResponse
+  trt:Configuration token="video-encoder-1"
+    tt:Name "é"
+    tt:UseCount "1"
+    tt:Encoding "H264"
+    tt:Resolution
+      tt:Width "640"
+      tt:Height "360"
+    tt:Quality "4.5"
+    tt:RateControl
+      tt:FrameRateLimit "4"
+      tt:EncodingInterval "1"
+      tt:BitrateLimit "512"
+    tt:H264
+      tt:GovLength "14"
+      tt:H264Profile "High"
+    tt:Multicast
+      tt:Address
+        tt:Type "IPv4"
+        tt:IPv4Address "0.0.0.0"
+      tt:Port "0"
+      tt:TTL "0"
+      tt:AutoStart "false"
+    tt:SessionTimeout "PT10S"
+`)
 	})
 
 	t.Run("refused", func(t *testing.T) {
@@ -161,19 +210,23 @@ func TestSetVideoEncoder(t *testing.T) {
 	})
 }
 
-// mixed gives a camera modes that differ in all: two of one size, by their GOP, among those
-// of H.264.
+// mixed gives a camera modes that differ in all, for three encoders: two of H.264 have one
+// size, and H.265 has it too. The first of a codec has neither the largest size, nor the
+// highest rate, nor a GOP at an end of their range.
 func mixed(spec *camera.Spec) {
 	spec.Modes = []camera.VideoMode{
-		{Codec: camera.H264, Profile: "Main", Width: 1280, Height: 720, FPS: 15, GOP: 12},
-		{Codec: camera.H264, Profile: "Baseline", Width: 640, Height: 360, FPS: 29.97, GOP: 15},
 		{Codec: camera.H264, Profile: "High", Width: 640, Height: 360, FPS: 5, GOP: 14},
-		{Codec: camera.JPEG, Width: 640, Height: 360, FPS: 10, GOP: 1},
 		{Codec: camera.JPEG, Width: 320, Height: 180, FPS: 2, GOP: 1},
+		{Codec: camera.H264, Profile: "Baseline", Width: 640, Height: 360, FPS: 29.97, GOP: 15},
+		{Codec: camera.H265, Width: 640, Height: 360, FPS: 50, GOP: 100},
+		{Codec: camera.JPEG, Width: 640, Height: 360, FPS: 10, GOP: 1},
+		{Codec: camera.H264, Profile: "Main", Width: 1280, Height: 720, FPS: 15, GOP: 12},
 	}
 }
 
-// Media 5.5.4 and 5.5.5: whatever the options allow is accepted, in any combination.
+// Media 5.5.4 and 5.5.5: whatever the options allow is accepted, in any combination. What
+// depends on the mode is tried in all of them, and the rest, at both ends and in the middle,
+// with one of each size.
 func TestAnyCombinationOfOptions(t *testing.T) {
 	l := start(t, mixed)
 	reply := l.server.Post(t, "viewer", path, "<trt:GetVideoEncoderConfigurationOptions/>")
@@ -198,7 +251,7 @@ func TestAnyCombinationOfOptions(t *testing.T) {
 		if _, err := fmt.Sscan(texts(e, path+"/Min")[0]+" "+texts(e, path+"/Max")[0], &least, &most); err != nil {
 			t.Fatal(err)
 		}
-		return []int{least, (least + most) / 2, most}
+		return slices.Compact([]int{least, (least + most) / 2, most})
 	}
 	count := 0
 	ask := func(encoding string, resolution *etree.Element, h264 string, rate, interval, bitrate, quality int) {
@@ -221,28 +274,32 @@ func TestAnyCombinationOfOptions(t *testing.T) {
 		h264 := []string{""}
 		if encoding == "H264" {
 			lengths := between(of, "GovLengthRange")
-			for length := lengths[0]; length <= lengths[2]; length++ {
+			for length := lengths[0]; length <= lengths[len(lengths)-1]; length++ {
 				for _, profile := range texts(of, "H264ProfilesSupported") {
 					h264 = append(h264, fmt.Sprintf("<tt:H264><tt:GovLength>%d</tt:GovLength><tt:H264Profile>%s</tt:H264Profile></tt:H264>", length, profile))
 				}
 			}
 		}
+		rates, intervals := between(of, "FrameRateRange"), between(of, "EncodingIntervalRange")
+		bitrates, qualities := between(more, "BitrateRange"), between(options, "QualityRange")
 		for _, resolution := range of.FindElements("ResolutionsAvailable") {
 			for _, specifics := range h264 {
-				for _, rate := range between(of, "FrameRateRange") {
-					for _, interval := range between(of, "EncodingIntervalRange") {
-						for _, bitrate := range between(more, "BitrateRange") {
-							for _, quality := range between(options, "QualityRange") {
-								ask(encoding, resolution, specifics, rate, interval, bitrate, quality)
-							}
-						}
+				for _, rate := range rates {
+					ask(encoding, resolution, specifics, rate, intervals[0], bitrates[0], qualities[0])
+				}
+			}
+			for _, interval := range intervals {
+				for _, bitrate := range bitrates {
+					for _, quality := range qualities {
+						ask(encoding, resolution, h264[len(h264)-1], rates[0], interval, bitrate, quality)
 					}
 				}
 			}
 		}
 	}
-	// 2 sizes, 1 + 4 lengths x 3 profiles, or none for JPEG, and 3 of each of the 4 others.
-	if want := (2*13 + 2) * 81; count != want {
+	// 2 sizes; 1 + 4 lengths x 3 profiles, or none for JPEG, at 3 rates; and 3 bitrates at 3
+	// qualities, with the one interval.
+	if want := 2*(13*3+9) + 2*(3+9); count != want {
 		t.Errorf("%d combinations were asked, want %d", count, want)
 	}
 }
@@ -255,10 +312,10 @@ func TestVideoEncoderOptionsOfManyModes(t *testing.T) {
 	size := func(width, height int) string {
 		return fmt.Sprintf("tt:ResolutionsAvailable\n  tt:Width \"%d\"\n  tt:Height \"%d\"\n", width, height)
 	}
-	jpeg := nest("tt:JPEG", size(640, 360), size(320, 180), ranges("FrameRateRange", 1, 10), ranges("EncodingIntervalRange", 1, 1))
-	h264 := nest("tt:H264", size(1280, 720), size(640, 360), ranges("GovLengthRange", 12, 15), ranges("FrameRateRange", 1, 30),
+	jpeg := nest("tt:JPEG", size(320, 180), size(640, 360), ranges("FrameRateRange", 1, 10), ranges("EncodingIntervalRange", 1, 1))
+	h264 := nest("tt:H264", size(640, 360), size(1280, 720), ranges("GovLengthRange", 12, 15), ranges("FrameRateRange", 1, 30),
 		ranges("EncodingIntervalRange", 1, 1),
-		"tt:H264ProfilesSupported \"Main\"\ntt:H264ProfilesSupported \"Baseline\"\ntt:H264ProfilesSupported \"High\"\n")
+		"tt:H264ProfilesSupported \"High\"\ntt:H264ProfilesSupported \"Baseline\"\ntt:H264ProfilesSupported \"Main\"\n")
 	l.answers(t, "<trt:GetVideoEncoderConfigurationOptions/>", nest("trt:GetVideoEncoderConfigurationOptionsResponse",
 		nest("trt:Options", qualityRange, jpeg, h264, nest("tt:Extension", jpeg+bitrateRange, h264+bitrateRange))))
 }
@@ -279,10 +336,10 @@ func TestModeAmongSeveral(t *testing.T) {
 	}{
 		{"video-encoder-1", "14", 14},
 		{"video-encoder-1", "15", 15},
-		{"video-encoder-1", "13", 15},
-		{"video-encoder-1", "", 15},
-		{"video-encoder-2", "14", 15}, // it has the other
-		{"video-encoder-2", "13", 15},
+		{"video-encoder-1", "13", 14},
+		{"video-encoder-1", "", 14},
+		{"video-encoder-2", "15", 14}, // it has the other
+		{"video-encoder-2", "13", 14},
 	} {
 		l := start(t, mixed)
 		l.accepts(t, put(t, request(test.length), "video-encoder-1", test.token))
@@ -293,14 +350,14 @@ func TestModeAmongSeveral(t *testing.T) {
 	}
 	// Once it has the second of the two, it keeps it.
 	l := start(t, mixed)
-	for _, length := range []string{"14", "15", ""} {
+	for _, length := range []string{"15", "14", ""} {
 		l.accepts(t, request(length))
-		if got := l.encoder().Mode.GOP; got != 14 {
-			t.Errorf("with a GOP of %q, the encoder has the mode of %d, want 14", length, got)
+		if got := l.encoder().Mode.GOP; got != 15 {
+			t.Errorf("with a GOP of %q, the encoder has the mode of %d, want 15", length, got)
 		}
 	}
 	// It is the profile of the mode that stays, like its GOP.
-	if got := l.encoder().Mode.Profile; got != "High" {
+	if got := l.encoder().Mode.Profile; got != "Baseline" {
 		t.Errorf("the profile is %q", got)
 	}
 }
@@ -327,6 +384,11 @@ func TestH265(t *testing.T) {
 	small := "<tt:Width>640</tt:Width><tt:Height>360"
 	l.refuses(t, put(t, h265, "<tt:Width>1280</tt:Width><tt:Height>720", small), configModify)
 	l.refuses(t, put(t, h265, "video-encoder-1", "video-encoder-3"), configModify)
+	// Nor in the size that an encoder has in H.264, or in JPEG.
+	several := start(t, mixed)
+	for _, token := range []string{"video-encoder-2", "video-encoder-3"} {
+		several.refuses(t, put(t, put(t, h265, "video-encoder-1", token), "<tt:Width>1280</tt:Width><tt:Height>720", small), configModify)
+	}
 	// Nor to be had back once it is left.
 	l.accepts(t, put(t, put(t, setVideoEncoder, "H264", "JPEG"), "<tt:Width>1280</tt:Width><tt:Height>720", small))
 	if got := l.encoder().Mode; got != jpeg {
@@ -335,8 +397,13 @@ func TestH265(t *testing.T) {
 	l.refuses(t, h265, configModify)
 }
 
-func TestSourceOfALowRate(t *testing.T) {
+// The source is as the largest mode, wherever that is among them, and each encoder counts
+// once, whatever the number of modes.
+func TestSourceOfManyModes(t *testing.T) {
 	l := start(t, mixed)
+	l.answers(t, "<trt:GetVideoSourceConfigurationOptions/>", nest("trt:GetVideoSourceConfigurationOptionsResponse", videoSourceOptions))
+	l.answers(t, element("GetGuaranteedNumberOfVideoEncoderInstances", "ConfigurationToken", "video-source"),
+		"trt:GetGuaranteedNumberOfVideoEncoderInstancesResponse\n  trt:TotalNumber \"3\"\n")
 	l.answers(t, "<trt:GetVideoSources/>", `trt:GetVideoSourcesResponse
   trt:VideoSources token="video"
     tt:Framerate "15"

@@ -192,15 +192,16 @@ func (k kind[C]) getCompatible(e *etree.Element) (any, error) {
 	return k.getAll(e)
 }
 
-// getOptions is asked for a configuration, for a profile, for both or for none.
+// getOptions is asked for a configuration, for a profile, for both or for none. A token that
+// is empty is none: some clients fill a template, and send it whole.
 func (k kind[C]) getOptions(e *etree.Element) (any, error) {
-	if e.FindElement("ConfigurationToken") != nil {
-		if _, err := k.find(soap.Text(e, "ConfigurationToken")); err != nil {
+	if token := soap.Text(e, "ConfigurationToken"); token != "" {
+		if _, err := k.find(token); err != nil {
 			return nil, err
 		}
 	}
-	if e.FindElement("ProfileToken") != nil {
-		if _, err := k.cam.Profile(soap.Text(e, "ProfileToken")); err != nil {
+	if token := soap.Text(e, "ProfileToken"); token != "" {
+		if _, err := k.cam.Profile(token); err != nil {
 			return nil, err
 		}
 	}
@@ -214,7 +215,7 @@ func (k kind[C]) getOptions(e *etree.Element) (any, error) {
 func (k kind[C]) set(e *etree.Element) (any, error) {
 	in := &sent{Element: e.FindElement("Configuration")}
 	if in.Element == nil {
-		return nil, invalidArgs("there is no Configuration")
+		return nil, soap.InvalidArgs("there is no Configuration")
 	}
 	token := in.attribute(in.Element, "token")
 	if in.err != nil {
