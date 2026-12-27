@@ -95,6 +95,7 @@ func TestDocumentLimits(t *testing.T) {
 		"viewers of a camera":                     stream.MaxSessionsPerCamera,
 		"viewers in all":                          stream.MaxSessions,
 		"RTSP connections in all":                 stream.MaxConnections,
+		"RTSP connections without a login":        stream.MaxNewcomers,
 		"web connections to a camera":             web.MaxConnectionsPerServer,
 		"web connections in all":                  web.MaxConnections,
 		"subscriptions to the events of a camera": events.MaxSubscriptions,

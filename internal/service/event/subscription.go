@@ -49,9 +49,7 @@ const (
 
 // date is what the camera's clock shows at an instant of the host's: the camera tells of
 // its own time alone.
-func (s *service) date(host time.Time) string {
-	return s.cam.At(host).UTC().Format("2006-01-02T15:04:05.000Z")
-}
+func (s *service) date(host time.Time) string { return events.Time(s.cam.At(host)) }
 
 // find is the subscription that a request is for, by its address, Core section 9.1.1: the
 // path of the request or, when that is of no subscription, the path of its wsa:To. Some

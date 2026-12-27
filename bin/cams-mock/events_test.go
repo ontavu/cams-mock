@@ -491,15 +491,19 @@ func TestPoliciesZone(t *testing.T) {
 		"noon":       {cfg.Zone, 12, 13},
 		"japan":      {time.FixedZone("UTC+9", 9*3600), 12, 13},
 	} {
-		all := policies[name].Starting("a", week, week.AddDate(0, 0, 7))
-		if len(all) == 0 {
-			t.Errorf("%s: nothing happens in a week", name)
-		}
-		for _, a := range all {
-			if at := a.Start.In(tc.zone); at.Hour() < tc.from || at.Hour() >= tc.to {
-				t.Errorf("%s: something starts at %v, want between %d and %d h", name, at, tc.from, tc.to)
-				break
+		policy, seen := policies[name], 0
+	days:
+		for at := week; at.Before(week.AddDate(0, 0, 7)); at = policy.Next("a", at) {
+			for _, a := range policy.Active("a", at) {
+				seen++
+				if start := a.Start.In(tc.zone); start.Hour() < tc.from || start.Hour() >= tc.to {
+					t.Errorf("%s: something starts at %v, want between %d and %d h", name, start, tc.from, tc.to)
+					break days
+				}
 			}
+		}
+		if seen == 0 {
+			t.Errorf("%s: nothing happens in a week", name)
 		}
 	}
 }

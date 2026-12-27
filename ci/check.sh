@@ -110,6 +110,7 @@ fi
 report() {
     awk -v skipped="$1" '
         /^=== / { test = $3; next }
+        /^ *--- (PASS|SKIP): / { ended[$3] }
         /^ *--- PASS: / || /^PASS$/ { next }
         /^ *--- SKIP: / { left[++skips] = $3; next }
         /^ *--- FAIL: / { kept[++lines] = $0; next }
@@ -117,21 +118,26 @@ report() {
         /^    [^ ]+\.go:[0-9]+: / { logs[test] = logs[test] $0 "\n"; sub(/^ +/, ""); reason[test] = $0; next }
         /^        / { logs[test] = logs[test] $0 "\n"; sub(/^ +/, ""); reason[test] = reason[test] " " $0; next }
         # The end of a package. Of one that fails, all that is left is shown: what was printed,
-        # and the tests that fail, each with its logs under it.
+        # and the tests that fail, each with its logs under it. When none says that it fails, as
+        # by os.Exit, the logs of those that have not ended.
         /^(ok  |FAIL|\?   )\t/ {
+            failed = 0
             for (i = 1; i <= lines && /^FAIL/; i++) {
                 print kept[i]
                 if (kept[i] !~ /^ *--- FAIL: /) continue
+                failed = 1
                 split(kept[i], words, " ")
                 match(kept[i], /^ */)
                 margin = substr(kept[i], 1, RLENGTH)
                 many = split(logs[words[3]], said, "\n")
                 for (j = 1; j < many; j++) print margin said[j]
             }
+            if (/^FAIL/ && !failed) for (name in logs) if (!(name in ended)) printf "%s", logs[name]
             for (i = 1; i <= skips; i++) print left[i] " of " $2 ": " reason[left[i]] >>skipped
             print
+            fflush() # else a CI job shows nothing until the end; mawk still reads by large blocks
             lines = skips = 0; test = ""
-            split("", logs); split("", reason)
+            split("", logs); split("", reason); split("", ended)
             next
         }
         { kept[++lines] = $0 }

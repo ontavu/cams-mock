@@ -70,14 +70,17 @@ type notification struct {
 	} `xml:"wsnt:Message>tt:Message"`
 }
 
+// Time is an instant as a message writes it, in UTC and to the millisecond. All that tells of
+// events writes theirs so, for a client to compare them.
+func Time(at time.Time) string { return at.UTC().Format("2006-01-02T15:04:05.000Z") }
+
 // Message is e as encoding/xml writes it, a wsnt:NotificationMessage. Its names have the
 // prefixes of ns, and so has the text of its topic: the root around it holds
 // ns.Declarations.
 func Message(e *Event) any {
-	const utc = "2006-01-02T15:04:05.000Z"
 	var n notification
 	n.Topic.Dialect, n.Topic.Path = DialectConcrete, e.Topic
-	n.Message.Time, n.Message.Operation = e.At.UTC().Format(utc), e.Operation
+	n.Message.Time, n.Message.Operation = Time(e.At), e.Operation
 	n.Message.Source, n.Message.Data = e.Source, e.Data
 	return n
 }

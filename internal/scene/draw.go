@@ -29,17 +29,12 @@ import (
 // 1970 no longer fits an int64, and drawing would go on for ever.
 var endOfTime = time.Date(10000, time.January, 1, 0, 0, 0, 0, time.UTC)
 
-// Starting gives the activities that start at from or later, and before to, in the
-// order they start. Those that start together come in the order of the policy. A to
-// after endOfTime is taken as endOfTime.
+// draw gives the activities that start at from or later, which each pattern has its own of,
+// and before to, in the order they start. Those that start together come in the order of the
+// policy. A to after endOfTime is taken as endOfTime.
 //
 // Nothing is kept from one call to the next: every hour that the two instants touch
 // is drawn again, so the cost grows with the hours. Callers ask for a few.
-func (p *Policy) Starting(camera string, from, to time.Time) []Activity {
-	return p.draw(camera, func(pattern) time.Time { return from }, to)
-}
-
-// draw is Starting, with a from for each pattern.
 func (p *Policy) draw(camera string, from func(pattern) time.Time, to time.Time) []Activity {
 	if to.After(endOfTime) {
 		to = endOfTime
@@ -67,7 +62,7 @@ func (p *Policy) draw(camera string, from func(pattern) time.Time, to time.Time)
 	return d.found
 }
 
-// Active gives the activities under way at an instant, in the order of Starting.
+// Active gives the activities under way at an instant, in the order they start.
 // The end of an activity is no part of it. It looks back by the longest that each
 // pattern lasts, see lookBack.
 func (p *Policy) Active(camera string, at time.Time) []Activity {

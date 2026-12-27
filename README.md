@@ -20,6 +20,9 @@ been tried on them.
 One process plays up to 32 cameras. [`ci/image.sh`](ci/image.sh) builds its image,
 `cams-mock:local`, and tries it. Without Docker, `go build ./bin/cams-mock` builds the program.
 
+32 cameras with a viewer each take some 35 MB, and 64 MB hold them with all the clients that the
+limits allow. `GOGC`, the variable of Go, is 50 unless it is set: more is faster, and takes more.
+
 An illustration, not to be run:
 
 ```text

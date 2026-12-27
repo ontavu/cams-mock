@@ -48,6 +48,10 @@ type function struct {
 	does          func(*testing.T, *lab)
 }
 
+// seldom is between two requests to a camera that is down: it closes the connection of each, which
+// the kernel keeps for minutes.
+const seldom = 50 * time.Millisecond
+
 // lab is the camera of a group of functions, which no other group sees nor changes, and a
 // client that has logged in to it.
 type lab struct {
@@ -97,9 +101,8 @@ var profileS = []struct {
 				t.Skip(l.silent)
 			}
 			l.link.hears(t, l.UUID, hello("1", l.address))
-			probe := wsd.ProbeOptions{Attempts: 1, Timeout: wsd.MatchTimeout, Scopes: []string{"onvif://www.onvif.org/name/" + l.Name}}
 			eventually(t, "a Probe finds the camera, alone", func() bool {
-				found, err := wsd.Discover(t.Context(), l.link.lo.Name, probe)
+				found, err := l.probe(t)
 				return err == nil && len(found) == 1 && found[0].DeviceServiceURL == l.address
 			})
 		}},
@@ -109,23 +112,32 @@ var profileS = []struct {
 		{"7.3", "SetDiscoveryMode", func(t *testing.T, l *lab) {
 			ask(t, l, device.Call_SetDiscoveryMode, device.SetDiscoveryMode{DiscoveryMode: "NonDiscoverable"})
 			is(t, ask(t, l, device.Call_GetDiscoveryMode, device.GetDiscoveryMode{}).DiscoveryMode, "NonDiscoverable")
+			if l.silent == nil {
+				found, err := l.probe(t) // which finds it in the row before
+				is(t, err, nil)
+				is(t, len(found), 0)
+			}
 		}},
 		{"7.3", "GetScopes", func(t *testing.T, l *lab) {
 			is(t, l.hasScope(t, "onvif://www.onvif.org/Profile/Streaming"), true)
 		}},
 		{"7.3", "SetScopes", func(t *testing.T, l *lab) {
+			ask(t, l, device.Call_AddScopes, device.AddScopes{ScopeItem: "onvif://www.onvif.org/location/attic"})
 			ask(t, l, device.Call_SetScopes, device.SetScopes{Scopes: "onvif://www.onvif.org/location/hall"})
 			is(t, l.hasScope(t, "onvif://www.onvif.org/location/hall"), true)
+			is(t, l.hasScope(t, "onvif://www.onvif.org/location/attic"), false)
 		}},
 		{"7.3", "AddScopes", func(t *testing.T, l *lab) {
 			ask(t, l, device.Call_AddScopes, device.AddScopes{ScopeItem: "onvif://www.onvif.org/location/porch"})
 			is(t, l.hasScope(t, "onvif://www.onvif.org/location/porch"), true)
+			is(t, l.hasScope(t, "onvif://www.onvif.org/location/hall"), true) // of the row before
 		}},
 		{"7.3", "RemoveScopes", func(t *testing.T, l *lab) {
 			const gone = "onvif://www.onvif.org/location/gone"
 			ask(t, l, device.Call_AddScopes, device.AddScopes{ScopeItem: gone})
 			is(t, ask(t, l, device.Call_RemoveScopes, device.RemoveScopes{ScopeItem: gone}).ScopeItem, gone)
 			is(t, l.hasScope(t, gone), false)
+			is(t, l.hasScope(t, "onvif://www.onvif.org/location/porch"), true)
 		}},
 	}},
 	{"network", "audio=aac", []function{
@@ -167,7 +179,7 @@ var profileS = []struct {
 			is(t, l.portOf(t, "RTSP"), 9554)
 		}},
 		{"7.4", "GetNetworkDefaultGateway", func(t *testing.T, l *lab) { // there is none yet
-			is(t, l.says(t, device.GetNetworkDefaultGateway{}, "NetworkGateway"), "")
+			is(t, len(l.element(t, device.GetNetworkDefaultGateway{}, "NetworkGateway").ChildElements()), 0)
 		}},
 		{"7.4", "SetNetworkDefaultGateway", func(t *testing.T, l *lab) {
 			ask(t, l, device.Call_SetNetworkDefaultGateway, device.SetNetworkDefaultGateway{IPv4Address: "192.0.2.1"})
@@ -202,6 +214,7 @@ var profileS = []struct {
 			ask(t, l, device.Call_SetHostname, device.SetHostname{Name: "porch"})
 			ask(t, l, device.Call_SetSystemFactoryDefault, device.SetSystemFactoryDefault{FactoryDefault: "Hard"})
 			eventually(t, "the camera answers again, by the name that it had", func() bool {
+				time.Sleep(seldom)
 				reply, err := device.Call_GetHostname(t.Context(), l.calls, device.GetHostname{})
 				return err == nil && reply.HostnameInformation.Name == xsd.Token(l.Name)
 			})
@@ -217,6 +230,7 @@ var profileS = []struct {
 			// No subscription outlives it. While the camera is down there is no fault, but a
 			// status of HTTP.
 			eventually(t, "the camera answers again, and has forgotten the subscription", func() bool {
+				time.Sleep(seldom)
 				_, err := event.Call_PullMessages(t.Context(), l.calls, event.PullMessages{To: manager, Timeout: "PT0S", MessageLimit: 1})
 				return errors.Is(err, clienterr.ErrSOAPFault)
 			})
@@ -235,11 +249,13 @@ var profileS = []struct {
 			l.createUser(t, "gone")
 			ask(t, l, device.Call_DeleteUsers, device.DeleteUsers{Username: []xsd.String{"gone"}})
 			is(t, l.level(t, "gone"), "")
+			is(t, l.level(t, "guest"), "User")
 		}},
 		{"7.6", "SetUser", func(t *testing.T, l *lab) {
 			l.createUser(t, "promoted")
-			ask(t, l, device.Call_SetUser, device.SetUser{User: onvif.User{Username: "promoted", Password: password, UserLevel: "Operator"}})
+			ask(t, l, device.Call_SetUser, device.SetUser{User: onvif.User{Username: "promoted", Password: password + "!", UserLevel: "Operator"}})
 			is(t, l.level(t, "promoted"), "Operator")
+			is(t, digest(t, l.HTTPPort, "promoted", password+"!"), http.StatusOK)
 		}},
 	}},
 	{"events", "audio=aac,events=gate", []function{
@@ -249,12 +265,21 @@ var profileS = []struct {
 			is(t, first(t, happenings(t, parse(t, next(t, c.notifies, "notification")))).operation, "Initialized")
 		}},
 		{"7.7", "Subscribe", func(t *testing.T, l *lab) {
-			is(t, strings.HasPrefix(string(l.subscribe(t, consume(t, nil)).SubscriptionReference.Address), l.service("subscription")), true)
+			c := consume(t, nil)
+			is(t, strings.HasPrefix(string(l.subscribe(t, c).SubscriptionReference.Address), l.service("subscription")), true)
+			next(t, c.notifies, "notification")
 		}},
 		{"7.7", "Renew", func(t *testing.T, l *lab) {
-			had := l.subscribe(t, consume(t, nil)) // for a minute
-			has := ask(t, l, event.Call_Renew, event.Renew{To: string(had.SubscriptionReference.Address), TerminationTime: "PT30M"})
-			is(t, has.TerminationTime > had.TerminationTime, true)
+			const life = time.Second
+			manager := l.pullPoint(t, nil) // for a minute
+			begun := time.Now()
+			ask(t, l, event.Call_Renew, event.Renew{To: manager, TerminationTime: "PT1S"})
+			eventually(t, "the end of the subscription", func() bool {
+				time.Sleep(10 * time.Millisecond)
+				_, err := event.Call_PullMessages(t.Context(), l.calls, event.PullMessages{To: manager, Timeout: "PT0S", MessageLimit: 1})
+				return errors.Is(err, clienterr.ErrSOAPFault)
+			})
+			is(t, time.Since(begun) >= life, true)
 		}},
 		{"7.7", "Unsubscribe", func(t *testing.T, l *lab) {
 			manager := l.pullPoint(t, nil)
@@ -269,7 +294,9 @@ var profileS = []struct {
 			is(t, l.states(t, manager), alarm+" "+input) // again
 		}},
 		{"7.7", "CreatePullPointSubscription", func(t *testing.T, l *lab) {
-			is(t, strings.HasPrefix(l.pullPoint(t, nil), l.service("subscription")), true)
+			manager := l.pullPoint(t, nil)
+			is(t, strings.HasPrefix(manager, l.service("subscription")), true)
+			ask(t, l, event.Call_PullMessages, event.PullMessages{To: manager, Timeout: "PT0S", MessageLimit: 1})
 		}},
 		{"7.7", "PullMessages", func(t *testing.T, l *lab) {
 			is(t, l.states(t, l.pullPoint(t, nil)), alarm+" "+input)
@@ -383,6 +410,7 @@ var profileS = []struct {
 			ask(t, l, media.Call_DeleteProfile, media.DeleteProfile{ProfileToken: gone})
 			_, err := media.Call_GetProfile(t.Context(), l.calls, media.GetProfile{ProfileToken: gone})
 			fails(t, err, clienterr.ErrSOAPFault)
+			is(t, l.profile(t, "porch").Name, "Porch")
 		}},
 	}},
 	{"video source", "audio=aac", []function{
@@ -705,6 +733,12 @@ func (l *lab) service(name string) string {
 func (l *lab) capabilities(t testing.TB) onvif.Capabilities {
 	t.Helper()
 	return ask(t, l, device.Call_GetCapabilities, device.GetCapabilities{Category: "All"}).Capabilities
+}
+
+// probe is what a Probe for the name of the camera finds.
+func (l *lab) probe(t testing.TB) ([]wsd.Device, error) {
+	return wsd.Discover(t.Context(), l.link.lo.Name,
+		wsd.ProbeOptions{Attempts: 1, Timeout: wsd.MatchTimeout, Scopes: []string{"onvif://www.onvif.org/name/" + l.Name}})
 }
 
 func (l *lab) hasScope(t testing.TB, scope xsd.AnyURI) bool {

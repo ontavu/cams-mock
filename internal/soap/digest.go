@@ -22,12 +22,13 @@ import (
 	"crypto/subtle"
 	"encoding/binary"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/ontavu/cams-go-utils/utils"
 )
 
 const (
@@ -155,7 +156,7 @@ func md5Hex(parts ...string) string {
 }
 
 // errBadHeader is an Authorization that is not of its form.
-var errBadHeader = errors.New("the header is not of the form of RFC 2617")
+const errBadHeader = utils.ConstError("the header is not of the form of RFC 2617")
 
 // parseParameters reads name=value, name="value", … as RFC 2617 section 1.2 has
 // them. The names are given in lower case, and none may come twice.

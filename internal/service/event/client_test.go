@@ -27,6 +27,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -322,6 +323,9 @@ func TestConsumerOverTLS(t *testing.T) {
 // The certificate has to be that of the consumer, by its name: that of another server is no
 // proof. The name is looked at before who has signed.
 func TestConsumerOfAnotherName(t *testing.T) {
+	if runtime.GOOS == "darwin" {
+		t.Skip("macOS checks the certificate itself, and may first say something else of it")
+	}
 	var asked atomic.Int64
 	consumer := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { asked.Add(1) }))
 	consumer.Config.ErrorLog = stdlog.New(io.Discard, "", 0) // which tells of the handshake refused

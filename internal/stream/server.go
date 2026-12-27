@@ -59,11 +59,14 @@ const (
 	// MaxConnections bounds the connections of TCP, whichever port they come by. Its terms
 	// are two for each viewer there may be and two for each newcomer, as each takes two
 	// through HTTP, and those of the web that wait for the library. One that waits has a
-	// place, and is no newcomer yet, for which another would be closed: it is one when the
-	// library takes it. With a smaller sum, viewers, tunnels without a login and those that
-	// wait can fill the places, and whoever comes next is refused, with none closed for it.
-	// Not in the sum are those who have logged in and do not play: they have the password,
-	// unless none is asked for.
+	// place, and is no newcomer yet, for which another would be closed: it is one once
+	// OnConnOpen has run, a little after the library has taken it. With a smaller sum, viewers,
+	// tunnels without a login and those that wait can fill the places, and whoever comes next
+	// is refused, with none closed for it.
+	//
+	// Not in the sum are those between the two, taken and no newcomers yet, which nothing else
+	// bounds; the one that the port of RTSP holds for the library; and those who have logged in
+	// and do not play: they have the password, unless none is asked for.
 	MaxConnections = 2*MaxSessions + 2*MaxNewcomers + maxHanded
 
 	// MaxNewcomers bounds those that have not logged in, since each costs goroutines

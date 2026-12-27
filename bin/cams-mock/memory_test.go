@@ -104,10 +104,12 @@ func TestMemorySubscriptions(t *testing.T) {
 	none := alive()
 	ask := newCaller(t)
 	var clients sync.WaitGroup
+	var last string // of the subscriptions
 	for _, c := range cfg.Cameras {
 		at := fmt.Sprintf("http://127.0.0.1:%d/onvif/event_service", c.HTTPPort)
 		for range events.MaxSubscriptions {
 			manager := ask.subscribe(t, at, createPullPoint) // with an event
+			last = manager
 			clients.Go(func() {
 				for range events.MaxQueued - 1 {
 					reply, err := ask.call(t.Context(), manager, "<tev:SetSynchronizationPoint/>")
@@ -128,6 +130,9 @@ func TestMemorySubscriptions(t *testing.T) {
 		taken = alive() - none
 		return taken < most
 	})
+	if n := len(happenings(t, ask.ask(t, last, pull("PT0S")))); n != events.MaxQueued {
+		t.Errorf("a subscription has kept %d events, want %d", n, events.MaxQueued)
+	}
 }
 
 // The viewers are in this process too, and their part is counted.
@@ -200,6 +205,7 @@ func TestMemoryViewers(t *testing.T) {
 	const (
 		most  = 64 << 10 // KB
 		plays = 5 * time.Second
+		asks  = 1100 // requests of an agent, at least
 	)
 	p := launchSelf(t, fmt.Sprintf("lab,count=%d,events=steady", config.MaxCameras))
 	rest := peak(t, p)
@@ -225,7 +231,13 @@ func TestMemoryViewers(t *testing.T) {
 			t.Errorf("%d requests to camera %d fail, as by: %v", n, i+1, requests[i].failed[0])
 		}
 	}
+	if asked < asks {
+		t.Errorf("the agent has sent %d requests, want %d at least", asked, asks)
+	}
 	for i, v := range viewers {
+		// What came before says nothing of whether the viewer still plays.
+		empty(v.packets)
+		empty(v.documents)
 		v.next(t)
 		next(t, v.documents, "metadata")
 		if n := v.lost.Load(); n > 0 {
@@ -239,6 +251,13 @@ func TestMemoryViewers(t *testing.T) {
 		t.Errorf("the program takes %d KB, want under %d", all, most)
 	}
 	p.stop(t)
+}
+
+// empty takes all that waits on a channel.
+func empty[T any](from <-chan T) {
+	for len(from) > 0 {
+		<-from
+	}
 }
 
 // fetches asks a camera for all of its profiles, at the same time.

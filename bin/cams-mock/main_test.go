@@ -146,6 +146,11 @@ func TestServeCredentials(t *testing.T) {
 // The help says how the command ends. A signal is no failure of it, as it is of a client:
 // TestProcess sees that.
 func TestHelp(t *testing.T) {
+	const login = "The login of the cameras is read from the environment: the name of their user from CAMS_ONVIF_USER, " +
+		"admin without it, and the password from CAMS_ONVIF_PASSWORD, which is needed unless --insecure-no-auth is given."
+	if _, printed, _ := runArgs(t, "serve", "--help"); !strings.Contains(printed, login) {
+		t.Errorf("serve --help does not say %q:\n%s", login, printed)
+	}
 	for _, args := range [][]string{{"--help"}, {"serve", "--help"}} {
 		status, printed, said := runArgs(t, args...)
 		if status != 0 || said != "" {

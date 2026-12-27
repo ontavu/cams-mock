@@ -57,7 +57,8 @@ var namePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$`)
 const nameRule = "want 1 to 63 characters among the letters, digits, '.', '_' and '-' of ASCII, " +
 	"the first a letter or a digit"
 
-// Spec is what a camera is made from, and what FactoryDefault restores.
+// Spec is what a camera is made from, and what FactoryDefault restores: a soft one keeps the
+// network.
 type Spec struct {
 	Name, Host         string // Host is a name, or an address without brackets
 	UUID               uuid.UUID

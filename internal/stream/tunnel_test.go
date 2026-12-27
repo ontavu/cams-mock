@@ -443,6 +443,7 @@ func TestTunnelThatNobodyTakes(t *testing.T) {
 		if n := s.Connections(); n != taken+stream.MaxSessions {
 			t.Fatalf("%d connections, want %d that are taken and %d that wait", n, taken, stream.MaxSessions)
 		}
+		accept(t, ln) // one that waited: there is room to wait, and it is for the bound to refuse
 		hand().closed()
 		if n := s.Connections(); n != taken+stream.MaxSessions {
 			t.Errorf("%d connections once one more has come, want %d", n, taken+stream.MaxSessions)

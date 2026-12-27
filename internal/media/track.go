@@ -20,7 +20,6 @@ package media
 
 import (
 	"fmt"
-	"sort"
 	"time"
 
 	"github.com/bluenviron/mediacommon/v2/pkg/codecs/mpeg4audio"
@@ -73,16 +72,6 @@ func (t *Track) Payload(i int) []byte {
 	// Without room left, so that an append copies it rather than writing over
 	// the next frame.
 	return t.data[f.Offset:end:end]
-}
-
-// FrameAt is the frame that shows at d from the start of the loop, which d may
-// be many times over, or before.
-func (t *Track) FrameAt(d time.Duration) int {
-	d %= t.Length
-	if d < 0 {
-		d += t.Length
-	}
-	return sort.Search(len(t.Frames), func(i int) bool { return t.Frames[i].At > d }) - 1
 }
 
 // NextKey is the first key frame after frame i, in the next loop when there is

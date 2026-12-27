@@ -174,6 +174,7 @@ window and its longest `lasts`.
 | viewers of a camera | 16 | RTSP status 453 |
 | viewers in all | 128 | RTSP status 453 |
 | RTSP connections in all | 640 | closed at once |
+| RTSP connections without a login | 128 | the one that has waited longest is closed |
 | web connections to a camera | 32 | wait, as below |
 | web connections in all | 256 | wait, as below |
 | subscriptions to the events of a camera | 10 | a fault |

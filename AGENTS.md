@@ -213,8 +213,9 @@ What being a server on an untrusted network adds to the rules above.
 * Tests need no camera, no Internet and no fixed port: listen on `127.0.0.1:0`. One that
   needs multicast skips, saying why, where there is none.
 * Protocol code cites its source in a comment: `ONVIF Core section 7.3.6`.
-* A test waits for what it wants to see, never for a time, and passes on a busy machine and on
-  one processor (`GOMAXPROCS=1`). A bound on memory is on what the load does not move.
+* A test waits for what it wants to see, never for a time, unless it shows that nothing comes
+  or measures while something lasts. It passes on a busy machine and on one processor
+  (`GOMAXPROCS=1`). A bound on memory is on what the load does not move.
 * A test of what works already is seen to fail once: break the code in a copy.
 * A test opens few connections: the kernel keeps each for minutes, in a table for the machine.
 * No real camera's credentials, serial number or address in the code or the fixtures.

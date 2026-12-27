@@ -1344,8 +1344,39 @@ func TestNewcomersAllAtOnce(t *testing.T) {
 	idle := runtime.NumGoroutine()
 	address := s.url(source, sd)
 	known := watch(t, address, byTCP)
-	// Four viewers come at a time, and beside each, goroutines that open connections.
-	const floods, viewers = 4, 3
+	// Four viewers come at a time, beside goroutines that open connections until the last has
+	// come. What these hold is few files for the system, and more than may be newcomers.
+	const floods, held, viewers = 16, 16, 3
+	done := make(chan struct{})
+	var flood sync.WaitGroup
+	for range floods {
+		flood.Go(func() {
+			var last []*raw
+			defer func() {
+				for _, r := range last {
+					closeIt(t, r.Conn)
+				}
+			}()
+			for {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				runtime.Gosched() // for the logins to go on, on few processors too
+				// It waits for no answer: some are dropped, and none is needed.
+				r, err := pair(t, s)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				if last = append(last, r); len(last) > held {
+					closeIt(t, last[0].Conn)
+					last = last[1:]
+				}
+			}
+		})
+	}
 	var in, out atomic.Int32
 	t.Run("viewers", func(t *testing.T) {
 		for name, by := range map[string]struct {
@@ -1358,34 +1389,7 @@ func TestNewcomersAllAtOnce(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				t.Parallel()
 				for i := range viewers {
-					var flood sync.WaitGroup
-					logged := make(chan struct{})
-					for range floods {
-						flood.Go(func() {
-							var held []*raw // the last ones, for the system to have no more open
-							for {
-								select {
-								case <-logged:
-									return
-								default:
-								}
-								runtime.Gosched() // for the login to go on, on few processors too
-								// It waits for no answer: some are dropped, and none is needed.
-								r, err := pair(t, s)
-								if err != nil {
-									t.Error(err)
-									return
-								}
-								if held = append(held, r); len(held) > stream.MaxNewcomers {
-									closeIt(t, held[0].Conn)
-									held = held[1:]
-								}
-							}
-						})
-					}
 					v, err := tryWatch(t, by.address, by.transport)
-					close(logged)
-					flood.Wait()
 					if err != nil {
 						out.Add(1)
 						continue
@@ -1399,6 +1403,8 @@ func TestNewcomersAllAtOnce(t *testing.T) {
 			})
 		}
 	})
+	close(done)
+	flood.Wait()
 	t.Logf("%d viewers were let in, %d were not", in.Load(), out.Load())
 	for range len(known.packets[0]) + 1 {
 		known.next(0)

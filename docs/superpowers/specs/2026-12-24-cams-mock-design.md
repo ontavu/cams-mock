@@ -79,7 +79,7 @@ cams-mock serve --interface eth0 --timezone Europe/Paris \
 |---|---|---|
 | `--camera NAME[,key=value...]` | A camera, or `count` alike; repeated. Keys: `uuid`, `clip`, `events`, `audio`, `count`. | at least one is required |
 | `--interface NAME` | The interface to serve and announce on. | `lo` |
-| `--advertise HOST` | The host written in every address the cameras give. | the address of the interface, IPv4 first, a link-local one last |
+| `--advertise HOST` | The host written in every address the cameras give. | the first address of the interface that is of IPv4 and not link-local, else the first of IPv4, else the first of IPv6 that is not link-local |
 | `--http-port N` | The first camera's ONVIF port; the others follow, in order: 8081 to 8112 for 32 cameras. | 8081 |
 | `--rtsp-port N` | RTSP, for all cameras. | 8554 |
 | `--rtp-port N` | RTP, an even number, for all cameras; RTCP is the next one. | 8000 |

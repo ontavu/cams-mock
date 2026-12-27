@@ -167,7 +167,7 @@ func (m *metadata) take() ([]*rtp.Packet, error) {
 // look gives the frame of an instant of the host. When there are too many objects, those
 // that started last are in it: a client has not seen them yet.
 func (m *metadata) look(at time.Time) *frame {
-	f := &frame{Time: m.src.Camera.At(at).UTC().Format("2006-01-02T15:04:05.000Z")}
+	f := &frame{Time: events.Time(m.src.Camera.At(at))}
 	for _, a := range m.src.Policy.Active(m.src.Camera.Name(), at) {
 		candidate, class := classOf(a.Kind)
 		if class == "" {

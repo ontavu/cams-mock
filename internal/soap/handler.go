@@ -284,7 +284,7 @@ func (h *handler) receive(x *exchange) (data []byte, status int, problem string)
 }
 
 // errNoPlace is a large body when there are too many already.
-var errNoPlace = errors.New(tooMany)
+const errNoPlace = utils.ConstError(tooMany)
 
 // read gives the body, which has to have a place for more than freeBody.
 func (x *exchange) read() ([]byte, error) {
