@@ -65,15 +65,16 @@ func New(cam *camera.Camera, broker *events.Broker, client *http.Client) []soap.
 	s.client.Timeout = 0
 	pull := operation(soap.ReadMedia, pullPoint+"PullMessagesResponse", s.pullMessages)
 	pull.Waits = true
+	paths := []string{camera.ServicePath(eventPath), camera.ServicePath(subscriptionPath)}
 	return []soap.Service{
-		{Namespace: ns.Event, Operations: map[string]soap.Operation{
+		{Namespace: ns.Event, Paths: paths, Operations: map[string]soap.Operation{
 			"GetServiceCapabilities":      operation(soap.PreAuth, eventPort+"GetServiceCapabilitiesResponse", s.getServiceCapabilities),
 			"GetEventProperties":          operation(soap.ReadMedia, eventPort+"GetEventPropertiesResponse", s.getEventProperties),
 			"CreatePullPointSubscription": operation(soap.ReadMedia, eventPort+"CreatePullPointSubscriptionResponse", s.createPullPoint),
 			"PullMessages":                pull,
 			"SetSynchronizationPoint":     operation(soap.ReadMedia, pullPoint+"SetSynchronizationPointResponse", s.synchronize),
 		}},
-		{Namespace: ns.WSNT, Operations: map[string]soap.Operation{
+		{Namespace: ns.WSNT, Paths: paths, Operations: map[string]soap.Operation{
 			"Subscribe":         operation(soap.ReadMedia, producer+"SubscribeResponse", s.subscribe),
 			"GetCurrentMessage": operation(soap.ReadMedia, producer+"GetCurrentMessageResponse", s.getCurrentMessage),
 			"Renew":             operation(soap.ReadMedia, manager+"RenewResponse", s.renew),
@@ -100,7 +101,7 @@ func operation(access soap.Access, action string, handle func(context.Context, *
 func Offered() device.Offered {
 	return device.Offered{
 		Namespace:    ns.Event,
-		Path:         "event_service",
+		Path:         eventPath,
 		Category:     "Events",
 		Capabilities: offered(),
 		Legacy:       func(address string) any { return legacyCapabilities{Address: address, PullPoint: true} },

@@ -196,7 +196,7 @@ func lines(sources []stream.Source) string {
 	var b strings.Builder
 	for _, s := range sources {
 		cam := s.Camera
-		fmt.Fprintln(&b, cam.Name(), cam.UUID(), cam.ServiceURL("device_service"), cam.StreamURL(cam.Profiles()[0].Token, false))
+		fmt.Fprintln(&b, cam.Name(), cam.UUID(), cam.ServiceURL(device.Path), cam.StreamURL(cam.Profiles()[0].Token, false))
 	}
 	return b.String()
 }

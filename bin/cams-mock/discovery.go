@@ -20,13 +20,14 @@ import (
 
 	"github.com/ontavu/cams-mock/internal/camera"
 	"github.com/ontavu/cams-mock/internal/discovery"
+	"github.com/ontavu/cams-mock/internal/service/device"
 	"github.com/ontavu/cams-mock/internal/stream"
 )
 
 // target is a camera, as discovery sees it.
 type target struct{ *camera.Camera }
 
-func (t target) XAddr() string { return t.ServiceURL("device_service") }
+func (t target) XAddr() string { return t.ServiceURL(device.Path) }
 
 func (t target) ScopeURIs() []string {
 	var all []string

@@ -30,7 +30,9 @@ import (
 // the request was sent to, which section 8.1.2.2 would have.
 
 const (
-	devicePath = "device_service"
+	// Path is that of the device service, as camera.ServiceURL takes it. ONVIF Core section
+	// 5.1.1 fixes it: it is where a client begins.
+	Path = "device_service"
 
 	wsdlURL = "https://www.onvif.org/ver10/device/wsdl/devicemgmt.wsdl"
 
@@ -137,7 +139,7 @@ func (s *service) getServices(request *etree.Element) (any, error) {
 		}
 		reply.Services = append(reply.Services, entry)
 	}
-	add(ns.Device, devicePath, deviceCapabilities())
+	add(ns.Device, Path, deviceCapabilities())
 	for _, o := range s.offered {
 		add(o.Namespace, o.Path, o.Capabilities)
 	}
@@ -182,7 +184,7 @@ type legacyDevice struct {
 // legacyDevice says of the device service what deviceCapabilities does, in the older
 // form.
 func (s *service) legacyDevice() *legacyDevice {
-	d := &legacyDevice{XAddr: s.cam.ServiceURL(devicePath)}
+	d := &legacyDevice{XAddr: s.cam.ServiceURL(Path)}
 	of := deviceCapabilities()
 	d.Network.IPVersion6 = of.Network.IPVersion6
 	d.System.DiscoveryResolve, d.System.DiscoveryBye = of.System.DiscoveryResolve, of.System.DiscoveryBye

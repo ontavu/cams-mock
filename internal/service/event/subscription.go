@@ -36,8 +36,10 @@ import (
 )
 
 const (
-	// The address of a subscription is this path of the camera's services, with its
-	// identifier after it.
+	// eventPath is that of the service, as camera.ServiceURL takes it.
+	eventPath = "event_service"
+
+	// subscriptionPath is that of a subscription, but for its identifier, which comes after.
 	subscriptionPath = "subscription/"
 
 	// defaultLife is for a client that does not say how long it wants a subscription for.
@@ -53,9 +55,10 @@ func (s *service) date(host time.Time) string { return events.Time(s.cam.At(host
 
 // find is the subscription that a request is for, by its address, Core section 9.1.1: the
 // path of the request or, when that is of no subscription, the path of its wsa:To. Some
-// clients send all that they have to one address, and count on the latter.
+// clients send all that is about events to the address of the service, and count on the
+// latter.
 func (s *service) find(r *soap.Request) (*events.Subscription, error) {
-	const path = "/onvif/" + subscriptionPath
+	path := camera.ServicePath(subscriptionPath)
 	id, ok := strings.CutPrefix(r.Path, path)
 	if !ok && len(r.To) <= maxAddress {
 		if to, err := url.Parse(r.To); err == nil { // else it is the address of nothing here

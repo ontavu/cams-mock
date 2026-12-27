@@ -413,7 +413,8 @@ rate of the local hour.
 
 * A client's mistake is answered with the SOAP fault ONVIF names, and logged at debug. A
   failure of ours is a `Receiver` fault, and logged as an error. An operation that is not
-  offered gets `ter:ActionNotSupported`.
+  offered gets `ter:ActionNotSupported`, and one sent to the address of another service
+  `ter:UnknownAction`.
 * If one of the servers fails while running, the process stops with an error: half a set
   of cameras is worse than none.
 * What a client can hold is limited: [the table](../../configuration.md#limits) has the

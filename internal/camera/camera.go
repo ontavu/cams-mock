@@ -210,8 +210,11 @@ func (c *Camera) GoString() string { return c.String() }
 
 // ServiceURL is the address of an ONVIF service: http://host:port/onvif/service.
 func (c *Camera) ServiceURL(service string) string {
-	return c.address("http", c.spec.HTTPPort, "/onvif/"+service)
+	return c.address("http", c.spec.HTTPPort, ServicePath(service))
 }
+
+// ServicePath is the path of a ServiceURL, which is the same for every camera.
+func ServicePath(service string) string { return "/onvif/" + service }
 
 // StreamURL is the address of a profile's stream: rtsp://host:port/camera/profile,
 // or the same under http for RTSP tunnelled through HTTP, on the port of the web

@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -44,6 +45,7 @@ import (
 	"github.com/bluenviron/gortsplib/v5/pkg/liberrors"
 	"github.com/ontavu/cams-go-utils/utils"
 	"github.com/ontavu/cams-mock/internal/config"
+	"github.com/ontavu/cams-mock/internal/ns"
 	"github.com/ontavu/onvif/v2/device"
 	"github.com/ontavu/onvif/v2/event"
 	"github.com/ontavu/onvif/v2/media"
@@ -167,6 +169,78 @@ func TestNoAuth(t *testing.T) {
 		t.Errorf("the answer is %v, %v", reply, err)
 	}
 	view(t, streamURL(cfg, "front", "main")).next(t)
+}
+
+// Each service is at its own address alone, the one that GetServices gives, as with a camera
+// that is strict: a client that asks elsewhere is told so here too. The addresses of the
+// subscriptions are of the events.
+func TestAddresses(t *testing.T) {
+	const deviceAt, mediaAt, eventAt = "/onvif/device_service", "/onvif/media_service", "/onvif/event_service"
+	cfg := withoutLogin(t, "", "front")
+	root := strings.TrimSuffix(start(t, cfg)[0], deviceAt)
+	ask := newCaller(t)
+	told := map[string]string{}
+	for _, s := range ask.ask(t, root+deviceAt, "<tds:GetServices><tds:IncludeCapability>false</tds:IncludeCapability></tds:GetServices>").FindElements("Service") {
+		told[s.FindElement("Namespace").Text()] = s.FindElement("XAddr").Text()
+	}
+	if want := map[string]string{ns.Device: root + deviceAt, ns.Media: root + mediaAt, ns.Event: root + eventAt}; !maps.Equal(told, want) {
+		t.Errorf("GetServices tells of %v, want %v", told, want)
+	}
+	subscription := strings.TrimPrefix(ask.subscribe(t, root+eventAt, createPullPoint), root)
+	if !strings.HasPrefix(subscription, "/onvif/subscription/") {
+		t.Errorf("a subscription is at %s", subscription)
+	}
+
+	// answer is the status, and of a message its element, or the subcodes and the reason of a fault.
+	answer := func(address, operation string) string {
+		t.Helper()
+		reply, err := ask.Post(root+address, "application/soap+xml", strings.NewReader(envelope(operation)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		document := etree.NewDocument()
+		if strings.HasPrefix(reply.Header.Get("Content-Type"), "application/soap+xml") {
+			_, err = document.ReadFrom(reply.Body)
+		}
+		if err := errors.Join(err, reply.Body.Close()); err != nil {
+			t.Fatal(err)
+		}
+		body := document.FindElement("Envelope/Body/*")
+		switch {
+		case body == nil:
+			return strconv.Itoa(reply.StatusCode)
+		case body.Tag == "Fault":
+			return fmt.Sprintf("%d %s, %s", reply.StatusCode, strings.Join(subcodes(body), " "), body.FindElement("Reason/Text").Text())
+		}
+		return fmt.Sprint(reply.StatusCode, " ", body.FullTag())
+	}
+	const capabilities = "GetServiceCapabilities"
+	for _, s := range []struct {
+		prefix, operation, done string
+		addresses               []string // the first is the one that a client is told
+	}{
+		{"tds", capabilities, "200 tds:GetServiceCapabilitiesResponse", []string{deviceAt}},
+		{"trt", capabilities, "200 trt:GetServiceCapabilitiesResponse", []string{mediaAt}},
+		{"tev", capabilities, "200 tev:GetServiceCapabilitiesResponse", []string{eventAt, subscription}},
+		// The one of WS-BaseNotification that is the same at both. It has nothing to give, and says so.
+		{"wsnt", "GetCurrentMessage", "500 wsnt:NoCurrentMessageOnTopicFault, no current message is kept of any topic", []string{eventAt, subscription}},
+	} {
+		for _, address := range []string{deviceAt, mediaAt, eventAt, subscription} {
+			want := s.done
+			if !slices.Contains(s.addresses, address) {
+				want = "400 ter:UnknownAction, Unknown Action: " + s.operation + " is at " + s.addresses[0]
+			}
+			if got := answer(address, "<"+s.prefix+":"+s.operation+"/>"); got != want {
+				t.Errorf("%s:%s at %s is answered %q, want %q", s.prefix, s.operation, address, got, want)
+			}
+		}
+		// The last is that of a stream, which only RTSP is for.
+		for _, address := range []string{"/", "/onvif/", "/onvif/ptz_service", deviceAt + "/", "/front/main"} {
+			if got := answer(address, "<"+s.prefix+":"+s.operation+"/>"); got != "404" {
+				t.Errorf("%s:%s at %s is answered %q, want 404", s.prefix, s.operation, address, got)
+			}
+		}
+	}
 }
 
 // A profile has an address exactly when there is a stream there: the pictures of a source that
@@ -797,7 +871,7 @@ func TestLargeRequestsOfTheProcess(t *testing.T) {
 	const most = 8
 	cfg := configure(t, "", "lab,count=3")
 	start(t, cfg)
-	const large = "POST / HTTP/1.1\r\nHost: a\r\nContent-Type: text/xml\r\nExpect: 100-continue\r\nContent-Length: 100000\r\n\r\n"
+	const large = "POST /onvif/device_service HTTP/1.1\r\nHost: a\r\nContent-Type: text/xml\r\nExpect: 100-continue\r\nContent-Length: 100000\r\n\r\n"
 	for i := range most + 1 {
 		reply, err := said(t, dial(t, cfg.Cameras[i%3].HTTPPort), large)
 		if err != nil {
@@ -964,7 +1038,7 @@ func TestProcess(t *testing.T) {
 		}
 	}
 	// What a client does wrong is for debug, which is not shown.
-	if reply, err := said(t, dial(t, first), "GET / HTTP/1.1\r\nHost: a\r\n\r\n"); err != nil || reply.StatusCode != http.StatusMethodNotAllowed {
+	if reply, err := said(t, dial(t, first), "GET / HTTP/1.1\r\nHost: a\r\n\r\n"); err != nil || reply.StatusCode != http.StatusNotFound {
 		t.Errorf("a camera answers %v, %v", reply, err)
 	}
 	notifyTalker(t, fmt.Sprintf("http://127.0.0.1:%d/onvif/device_service", first))

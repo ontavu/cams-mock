@@ -136,8 +136,12 @@ func (w *watched) Account(name string) (string, soap.Level, bool) {
 // answer to the first is the same with a token of any sort, or without one: a client
 // whose clock is wrong has to get the time. The log says nothing of it.
 func TestTokenNotAskedFor(t *testing.T) {
-	services := soap.Service{Namespace: ns.Device, Operations: map[string]soap.Operation{
-		"GetSystemDateAndTime": operation(soap.PreAuth), "Set": operation(soap.WriteSystem)}}
+	services := []soap.Service{
+		{Namespace: ns.Device, Paths: []string{service}, Operations: map[string]soap.Operation{
+			"GetSystemDateAndTime": operation(soap.PreAuth), "Set": operation(soap.WriteSystem)}},
+		{Namespace: ns.Media, Paths: []string{"/onvif/media_service"}, Operations: map[string]soap.Operation{
+			"DeleteProfile": operation(soap.Actuate)}},
+	}
 	const set = "<d:Set/>"
 	for name, tc := range map[string]struct {
 		header, body string
@@ -146,6 +150,7 @@ func TestTokenNotAskedFor(t *testing.T) {
 		"an operation for anybody":              {"", "<d:GetSystemDateAndTime/>", 200},
 		"an operation that is not offered":      {"", "<d:Other/>", 500},
 		"an operation that is unknown":          {"", "<x/>", 400},
+		"an operation of another address":       {"", `<DeleteProfile xmlns="` + ns.Media + `"/>`, 400},
 		"no operation":                          {"", "", 400},
 		"a header block that is not understood": {`<x e:mustUnderstand="1"/>`, set, 500},
 	} {
@@ -153,7 +158,7 @@ func TestTokenNotAskedFor(t *testing.T) {
 			d := &watched{device: device{accounts: map[string]account{"admin": {"s3cr3t", soap.LevelAdministrator}}}}
 			now := noon
 			clock := func() time.Time { return now }
-			h := soap.NewHandlerAt(d, false, clock, func() string { return "drawn" }, services)
+			h := soap.NewHandlerAt(d, false, clock, func() string { return "drawn" }, services...)
 			// send gives the answer, and what the log has of it.
 			send := func(h http.Handler, token string) (answer, says string) {
 				logged.take()
@@ -193,7 +198,7 @@ func TestTokenNotAskedFor(t *testing.T) {
 
 			// With noAuth none is looked at.
 			d.asked = nil
-			send(soap.NewHandlerAt(d, true, clock, func() string { return "drawn" }, services), newToken("admin", "s3cr3t", now).String())
+			send(soap.NewHandlerAt(d, true, clock, func() string { return "drawn" }, services...), newToken("admin", "s3cr3t", now).String())
 			if len(d.asked) != 0 {
 				t.Errorf("the camera is asked for the accounts of %q", d.asked)
 			}

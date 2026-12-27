@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -112,10 +113,22 @@ type Then struct {
 	Do func()
 }
 
-// Service is the operations of a namespace, by their name.
+// Service is the operations of a namespace, by their name, and where they are.
 type Service struct {
 	Namespace  string
 	Operations map[string]Operation
+
+	// Paths are those of the URLs that the service is at, compared as they are. The first is
+	// the one that a client is told when it asks elsewhere. One that ends with a slash is for
+	// all that is below it. A Service without any is on every path.
+	Paths []string
+}
+
+// at tells whether the service is on a path.
+func (s Service) at(path string) bool {
+	return len(s.Paths) == 0 || slices.ContainsFunc(s.Paths, func(p string) bool {
+		return path == p || strings.HasSuffix(p, "/") && strings.HasPrefix(path, p)
+	})
 }
 
 // Device is what is needed of a camera.
@@ -133,10 +146,10 @@ type Device interface {
 	Down() bool
 }
 
-// NewHandler answers the requests of a camera, on any path. With noAuth, which
-// has to be asked for by name, no credential is looked at, and everybody may do
-// everything. It has limits of its own: the cameras of a process share theirs, by the
-// NewHandler of Limits.
+// NewHandler answers the requests of a camera, each operation on the paths of its service
+// alone. With noAuth, which has to be asked for by name, no credential is looked at, and
+// everybody may do everything. It has limits of its own: the cameras of a process share
+// theirs, by the NewHandler of Limits.
 //
 // It panics, as http.ServeMux does for a pattern given twice, when two operations
 // have the same namespace and name, be it in two services, when one has no Handle,
@@ -149,7 +162,7 @@ func NewHandler(d Device, noAuth bool, services ...Service) http.Handler {
 // newHandler is given the clock of the host, and what draws a secret.
 func newHandler(l *Limits, d Device, noAuth bool, now func() time.Time, draw func() string, services ...Service) http.Handler {
 	h := &handler{
-		limits: l, device: d, noAuth: noAuth, operations: map[xml.Name]Operation{},
+		limits: l, device: d, noAuth: noAuth, services: services, operations: map[xml.Name]offered{},
 		now: now, key: []byte(draw()), decoy: draw(),
 	}
 	for _, service := range services {
@@ -158,7 +171,7 @@ func newHandler(l *Limits, d Device, noAuth bool, now func() time.Time, draw fun
 			if problem := h.problem(name, operation); problem != "" {
 				panic(fmt.Sprintf("soap: the operation %s in %s %s", name.Local, name.Space, problem))
 			}
-			h.operations[name] = operation
+			h.operations[name] = offered{operation, service}
 		}
 	}
 	return h
@@ -180,13 +193,20 @@ func (h *handler) problem(name xml.Name, o Operation) string {
 	}
 }
 
+// offered is an operation, and the service that it is of.
+type offered struct {
+	Operation
+	service Service
+}
+
 // handler has all its state to itself: the cameras of a process share their limits
 // alone.
 type handler struct {
 	limits     *Limits
 	device     Device
 	noAuth     bool
-	operations map[xml.Name]Operation
+	services   []Service
+	operations map[xml.Name]offered
 	now        func() time.Time
 	key        []byte // of the nonces of HTTP Digest
 	decoy      string // stands for the password of an unknown user
@@ -251,6 +271,9 @@ func (h *handler) receive(x *exchange) (data []byte, status int, problem string)
 		return nil, http.StatusServiceUnavailable, restarting
 	}
 	r := x.r
+	if !slices.ContainsFunc(h.services, func(s Service) bool { return s.at(r.URL.Path) }) {
+		return nil, http.StatusNotFound, fmt.Sprintf("there is no service at %.*q", maxQuoted, r.URL.Path)
+	}
 	if r.Method != http.MethodPost {
 		x.w.Header().Set("Allow", http.MethodPost)
 		return nil, http.StatusMethodNotAllowed, "want POST"
@@ -314,8 +337,9 @@ func (x *exchange) read() ([]byte, error) {
 	return data.Bytes(), err
 }
 
-// serve gives the content of the reply. An operation that is not offered is said
-// to be so to anybody: it has no access class.
+// serve gives the content of the reply. An operation that is not offered is said to be so
+// to anybody: it has no access class. So is one that is at another address, which GetServices
+// tells to anybody too.
 //
 // Nothing of the message is used once Handle is called, which may wait for minutes: what
 // no variable leads to is freed.
@@ -335,15 +359,19 @@ func (h *handler) serve(x *exchange, data []byte) (any, error) {
 	name := nameOf(m.body)
 	x.operation = cut(name.Local)
 	operation, ok := h.operations[name]
-	if !ok {
+	if !ok || !operation.service.at(x.r.URL.Path) {
 		h.remember(m.security)
 		if name.Space == ns.Event || name.Space == ns.WSNT { // every fault of theirs, ONVIF Core section 9.9
 			x.header.Action = faultAction
 		}
-		if strings.HasPrefix(name.Space, onvifNamespaces) || name.Space == ns.WSNT {
+		detail := x.operation
+		switch {
+		case ok:
+			detail += " is at " + operation.service.Paths[0]
+		case strings.HasPrefix(name.Space, onvifNamespaces) || name.Space == ns.WSNT:
 			return nil, NotSupported(x.operation)
 		}
-		return nil, generic(false, "ter:UnknownAction", "Unknown Action", x.operation)
+		return nil, generic(false, "ter:UnknownAction", "Unknown Action", detail)
 	}
 	x.header.Action = operation.ReplyAction
 	if err := h.authorize(x.r, m.security, operation.Access); err != nil {

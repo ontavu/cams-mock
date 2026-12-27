@@ -78,7 +78,7 @@ func New(cam *camera.Camera, offered ...Offered) soap.Service {
 			return reply, nil
 		}}
 	}
-	return soap.Service{Namespace: ns.Device, Operations: operations}
+	return soap.Service{Namespace: ns.Device, Operations: operations, Paths: []string{camera.ServicePath(Path)}}
 }
 
 // operations has each operation with its access class, ONVIF Core section 5.12.2.3.

@@ -38,6 +38,11 @@ func contentType(value string) func(*http.Request) {
 
 func method(value string) func(*http.Request) { return func(r *http.Request) { r.Method = value } }
 
+// to sends a request to another path than post does, with a query or not.
+func to(target string) func(*http.Request) {
+	return func(r *http.Request) { r.URL = httptest.NewRequest(http.MethodPost, target, nil).URL }
+}
+
 // plain fails the test unless w is an answer of HTTP alone.
 func plain(t testing.TB, w *httptest.ResponseRecorder, status int) {
 	t.Helper()
@@ -112,7 +117,7 @@ func (cutShort) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
 func TestOrder(t *testing.T) {
 	d := &device{accounts: map[string]account{"u": {"p", soap.LevelUser}}}
 	called := false
-	h := soap.NewHandler(d, false, soap.Service{Namespace: ns.Device, Operations: map[string]soap.Operation{
+	h := soap.NewHandler(d, false, soap.Service{Namespace: ns.Device, Paths: []string{service}, Operations: map[string]soap.Operation{
 		"Get": {Access: soap.WriteSystem, Handle: func(context.Context, *soap.Request) (any, error) {
 			called = true
 			return done{}, nil
@@ -122,9 +127,10 @@ func TestOrder(t *testing.T) {
 	wrongToken := token("u", "wrong")
 
 	d.down = true
-	plain(t, post(h, tooLong, method(http.MethodGet), contentType("text/html")), http.StatusServiceUnavailable)
+	plain(t, post(h, tooLong, to("/"), method(http.MethodGet), contentType("text/html")), http.StatusServiceUnavailable)
 	d.down = false
 
+	plain(t, post(h, tooLong, to("/"), method(http.MethodGet), contentType("text/html")), http.StatusNotFound)
 	w := post(h, tooLong, method(http.MethodGet), contentType("text/html"))
 	plain(t, w, http.StatusMethodNotAllowed)
 	if got := w.Header().Get("Allow"); got != http.MethodPost {
@@ -264,6 +270,70 @@ func TestDispatch(t *testing.T) {
 	}
 	// A prefix that is bound to nothing is of no namespace.
 	fault(t, post(h, envelope("", "<zz:Get/>")), http.StatusBadRequest, "s:Sender", "ter:UnknownAction")
+}
+
+// An operation is at the paths of its service alone, and who sends it to another service is
+// told where it is. What the camera has not, it has on none of them. A path that is of no
+// service is for HTTP to refuse.
+func TestPaths(t *testing.T) {
+	const faultAction = "http://www.w3.org/2005/08/addressing/soap/fault"
+	d := &device{accounts: map[string]account{"u": {"p", soap.LevelUser}}}
+	operations := []struct{ namespace, name, first string }{
+		{ns.Device, "Get", "/device"}, {ns.Media, "Read", "/media"}, {ns.Event, "Pull", "/event"}, {ns.WSNT, "Renew", "/event"},
+	}
+	var services []soap.Service
+	for _, o := range operations {
+		s := soap.Service{Namespace: o.namespace, Paths: []string{o.first}, Operations: map[string]soap.Operation{o.name: operation(soap.ReadMedia)}}
+		if o.first == "/event" {
+			s.Paths = append(s.Paths, "/events/")
+		}
+		services = append(services, s)
+	}
+	h := soap.NewHandler(d, false, services...)
+	events := []string{ns.Event, ns.WSNT}
+	for target, there := range map[string][]string{ // the namespaces that are there
+		"/device": {ns.Device}, "/device?a=/media": {ns.Device}, "/media": {ns.Media},
+		"/event": events, "/events/": events, "/events/1": events, "/events/1/2?a": events,
+		"/": nil, "/events": nil, "/event/1": nil, "/device/": nil, "/devic": nil, "/devices": nil,
+		"/Device": nil, "//device": nil, "/a/../device": nil, "/?/device": nil,
+	} {
+		t.Run(target, func(t *testing.T) {
+			send := func(header, namespace, name string) *httptest.ResponseRecorder {
+				return post(h, envelope(header, fmt.Sprintf("<%s xmlns=%q/>", name, namespace)), to(target))
+			}
+			for _, o := range operations {
+				if there == nil {
+					w := send(token("u", "p"), o.namespace, o.name)
+					plain(t, w, http.StatusNotFound)
+					path, _, _ := strings.Cut(target, "?")
+					if want := fmt.Sprintf("there is no service at %q\n", path); w.Body.String() != want {
+						t.Errorf("it says %q, want %q", w.Body, want)
+					}
+					continue
+				}
+				fault(t, send("", o.namespace, "Other"), http.StatusInternalServerError, "s:Receiver", "ter:ActionNotSupported")
+				if slices.Contains(there, o.namespace) {
+					ok(t, send(token("u", "p"), o.namespace, o.name), in(ns.Device, "Done"))
+					challenged(t, send("", o.namespace, o.name))
+					continue
+				}
+				w := send("", o.namespace, o.name)
+				if got, want := fault(t, w, http.StatusBadRequest, "s:Sender", "ter:UnknownAction"), "Unknown Action: "+o.name+" is at "+o.first; got != want {
+					t.Errorf("the reason is %q, want %q", got, want)
+				}
+				action := ""
+				if e := find(t, w, in(ns.SOAP, "Header"), in(ns.WSA, "Action")); e != nil {
+					action = e.Text()
+				}
+				if want := map[bool]string{true: faultAction}[slices.Contains(events, o.namespace)]; action != want {
+					t.Errorf("the action of the fault of %s is %q, want %q", o.name, action, want)
+				}
+			}
+			if there != nil {
+				fault(t, send("", "", "x"), http.StatusBadRequest, "s:Sender", "ter:UnknownAction")
+			}
+		})
+	}
 }
 
 // What an operation gives beside a reply, and what of it is sent and logged.

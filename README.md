@@ -62,6 +62,11 @@ Every camera has one account, an Administrator, for ONVIF and RTSP alike:
 | 8000 and 8001/udp | RTP and RTCP, all cameras | `--rtp-port`, RTP |
 | 3702/udp | WS-Discovery, all cameras | none, the standard sets it |
 
+The ONVIF services of a camera are at `/onvif/device_service`, `/onvif/media_service` and
+`/onvif/event_service` on its port. Each answers its own operations alone, as on a camera that is
+strict: what is sent to another gets the fault `ter:UnknownAction`, which says where to send it,
+and a path that is of none of them, nor of a subscription, the HTTP status 404.
+
 `GetStreamUri` gives an `http://` address for RTSP through HTTP, as ONVIF has it. GStreamer
 wants the same address with `rtsph://` in its place.
 

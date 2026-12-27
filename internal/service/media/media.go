@@ -40,6 +40,9 @@ import (
 // configModify is the last subcode of a configuration that cannot be set, Media 5.24.
 const configModify = "ter:ConfigModify"
 
+// mediaPath is that of the service, as camera.ServiceURL takes it.
+const mediaPath = "media_service"
+
 // Synchronizer is what is asked of the streams: a key frame as soon as may be, and the
 // state of the scene again, for those who watch a profile, Media 5.18.1.
 type Synchronizer interface {
@@ -95,7 +98,7 @@ func New(cam *camera.Camera, streams Synchronizer, checkFilter func(camera.Filte
 		}
 		all[name] = o
 	}
-	return soap.Service{Namespace: ns.Media, Operations: all}
+	return soap.Service{Namespace: ns.Media, Operations: all, Paths: []string{camera.ServicePath(mediaPath)}}
 }
 
 // operation is one of the table. Its handler is given the element of the operation, and may
@@ -139,7 +142,7 @@ func fault(err error, badSetting ...string) error {
 func Offered() device.Offered {
 	return device.Offered{
 		Namespace:    ns.Media,
-		Path:         "media_service",
+		Path:         mediaPath,
 		Category:     "Media",
 		Capabilities: offered(),
 		Legacy: func(address string) any {
