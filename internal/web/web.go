@@ -63,9 +63,9 @@ const (
 	// told to end. The whole program has five seconds.
 	drainTime = 3 * time.Second
 
-	// patience is how long who finds no place waits for one that is given back, before it has
-	// that of another. A client that asks many things at once gives them back all along.
-	patience = 100 * time.Millisecond
+	// patience is how long a connection on which nothing is asked is sure of its place. A slow
+	// client needs some of it: to ask on one that it has just opened, or to read an answer.
+	patience = 500 * time.Millisecond
 
 	// crowdPeriod is the least time between two lines of the log on who has to wait for a place.
 	crowdPeriod = 10 * time.Second
@@ -76,34 +76,25 @@ const (
 //
 // Nobody is refused. Who finds no place, at its server or in the process, is a newcomer until
 // it has one: the loop that accepts waits with it, and those behind it are in the queue of the
-// system. It has the first place given back that it can take, the first come first. An answer
-// that is about to begin, on a connection whose place it could have, says that the connection
-// ends with it: the place is given back at once, and the client does not ask there again.
+// system. The first that came is served first, as soon as there is a place that it can take:
+//   - One that is given back. An answer that begins while a newcomer could have its place says
+//     that the connection ends with it, and the client does not ask there again.
+//   - That of a connection on which nothing was asked for patience, since its last answer or
+//     since it came: the one that has waited longest. A client may leave one so for a minute,
+//     and those that it has left at other cameras would else keep it out.
 //
-// A connection waits when nothing has been said on it, or nothing since its last answer: a
-// client may leave one so for a minute, and take it again and again. Once a newcomer is late,
-// having waited for patience, one of these gives its place, even if it has not waited for as
-// long: who has waited longest of those on which nothing was ever said, or else of those that
-// were answered. Not before, for its client is not told: it may be about to ask, and the
-// request is lost.
-//
-// Those behind it in the queue of the system may have waited for as long, and nobody knows. So
-// they have the places of those on which nothing was ever said without being late themselves,
-// until one finds a place that is free: a crowd of silent connections goes all at once, and
-// not one in each patience.
-//
-// One on which a request has begun never gives its place: the times above are what ends it. Nor
-// does one that has not had it for patience: a place that is given back would else go through
-// all the newcomers that are late, each closed for the next before it is heard.
+// No other connection gives its place. The client of one that has waited for less may be about
+// to ask, and is not told: the request would be lost. One on which a request has begun is
+// ended by the times above.
 //
 // What holds, whenever mu is free:
-//   - No newcomer could have a place. So whatever may give it one calls settle before it frees
-//     mu: it comes, a place is given back, a connection waits, or its server is over. What the
-//     clock alone does has a timer, which calls looks: a newcomer is late, or a connection has
-//     had its place for patience.
-//   - A connection that is in waiting is there once, and has a place. It leaves when a request
-//     begins, and is back, behind the others, when that is answered. Its place is given back
-//     once: by longest, which takes it from waiting and marks it out, or else by leaves.
+//   - No newcomer could have a place. As long as there is one, the clock is set for when the
+//     next connection will have waited for patience. So whatever changes this calls settle
+//     before it frees mu: comes, waits, leaves, ends, and looks for the clock. Not begins: it
+//     takes a connection from waiting, and the clock looks once for nothing.
+//   - A connection is in waiting once at most, and has a place then. It leaves when a request
+//     begins, and is back, behind the others, when that is answered: they are in the order of
+//     until. Its place is given back once: by longest, which marks it out, or else by leaves.
 //
 // Nothing of net/http is called, and no connection is closed, with mu held.
 type Limits struct {
@@ -111,6 +102,7 @@ type Limits struct {
 	open      int         // the places taken, of all the servers
 	waiting   []*conn     // of all the servers, who has waited longest first
 	newcomers []*newcomer // one for a server at most, who came first first
+	clock     *time.Timer // calls looks, as long as there are newcomers
 	crowd     int         // newcomers that had to wait, since the last line of the log
 	next      time.Time   // no line before
 }
@@ -124,9 +116,8 @@ type Server struct {
 	running  sync.WaitGroup     // the connections, those that are out included until net/http has done
 
 	// Under the lock of the limits:
-	open  int  // the places taken
-	stuck bool // the last newcomer had the place of another: none was given back
-	over  bool // nobody waits here any more, nor has a place given
+	open int  // the places taken
+	over bool // nobody waits here any more, nor has a place given
 }
 
 // Listen opens a port for a handler. Until Serve, who connects waits.
@@ -172,7 +163,8 @@ func (s *Server) warning(handler http.Handler) http.Handler {
 }
 
 // answer is a ResponseWriter that looks for a newcomer when the answer begins, and not before:
-// a request may wait for minutes, and one come meanwhile.
+// a request may wait for minutes, and one come meanwhile. What else that of net/http can do, as
+// Flush and Hijack, a handler asks of http.ResponseController.
 type answer struct {
 	http.ResponseWriter
 	server *Server
@@ -182,7 +174,9 @@ type answer struct {
 func (a answer) Unwrap() http.ResponseWriter { return a.ResponseWriter }
 
 func (a answer) WriteHeader(status int) {
-	a.warns()
+	if status >= http.StatusOK { // or it is not the answer yet
+		a.warns()
+	}
 	a.ResponseWriter.WriteHeader(status)
 }
 
@@ -192,7 +186,9 @@ func (a answer) Write(p []byte) (int, error) {
 }
 
 // warns sets the header by which net/http, and the client, end the connection after the answer,
-// RFC 9112 section 9.6. Once the headers are written it changes nothing.
+// RFC 9112 section 9.6. Once the headers are written it changes nothing. A client that has sent
+// more meanwhile may find the connection reset, and lose the end of an answer of 100 KB or
+// more: none is as large here.
 func (a answer) warns() {
 	if a.server.limits.wants(a.server) {
 		a.Header().Set("Connection", "close")
@@ -267,7 +263,6 @@ func (b *bounded) Accept() (net.Conn, error) {
 // newcomer is a connection that has no place yet.
 type newcomer struct {
 	conn    *conn
-	came    time.Time
 	settled chan struct{} // closed once it has a place, or never will: its server is over
 
 	// Once it is settled:
@@ -282,10 +277,9 @@ type conn struct {
 	server *Server
 
 	// Under the lock of the limits:
-	placed   time.Time   // when it had its place
-	timer    *time.Timer // looks, once it has had it for patience
-	out      bool        // it has given its place, and is closed or about to be
-	answered bool        // it waits for another request, of which nothing has come
+	until    time.Time // when it waits: it is sure of its place until then
+	out      bool      // it has given its place, and is closed or about to be
+	answered bool      // it waits for another request, of which nothing has come
 }
 
 func (c *conn) Read(p []byte) (int, error) {
@@ -328,11 +322,9 @@ func (c *conn) drop() {
 // that gave its own, if any, for the caller to close. It is false when the server is over.
 func (c *conn) enters() (out *conn, ok bool) {
 	l := c.server.limits
-	n := &newcomer{conn: c, came: time.Now(), settled: make(chan struct{})}
+	n := &newcomer{conn: c, settled: make(chan struct{})}
 	if !l.comes(n) {
-		late := time.AfterFunc(patience, l.looks)
-		defer late.Stop()
-		l.tell(n.came)
+		l.tell(time.Now())
 		<-n.settled
 	}
 	return n.out, n.placed
@@ -347,18 +339,22 @@ func (l *Limits) comes(n *newcomer) bool {
 	return n.placed || n.conn.server.over
 }
 
-// looks is what the timers call: a newcomer may have a place by the clock alone.
+// looks is what the clock calls: a connection has waited for patience.
 func (l *Limits) looks() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.settle()
 }
 
-// settle lets go of the newcomers that have a place now, or never will. The lock is held.
+// settle lets go of the newcomers that have a place now, or never will, and sets the clock for
+// the others. The lock is held.
 func (l *Limits) settle() {
+	// Once for all: a connection whose time comes between two looks at it would be too early for
+	// place and too late for the clock, and who waits be forgotten.
+	now := time.Now()
 	left := l.newcomers[:0]
 	for _, n := range l.newcomers {
-		if n.placed = l.place(n); n.placed || n.conn.server.over {
+		if n.placed = l.place(n, now); n.placed || n.conn.server.over {
 			close(n.settled)
 		} else {
 			left = append(left, n)
@@ -366,35 +362,33 @@ func (l *Limits) settle() {
 	}
 	clear(l.newcomers[len(left):])
 	l.newcomers = left
+	if l.clock != nil {
+		l.clock.Stop()
+	}
+	next := slices.IndexFunc(l.waiting, func(c *conn) bool { return now.Before(c.until) })
+	if next >= 0 && len(left) > 0 {
+		l.clock = time.AfterFunc(l.waiting[next].until.Sub(now), l.looks)
+	}
 }
 
-// place gives a place to a newcomer, if it can have one. When it or who came before it is
-// late, and there is none, it has that of another: where the places of its server are taken,
-// of one of this server, for that of another would not do. The lock is held.
-func (l *Limits) place(n *newcomer) bool {
-	s, now := n.conn.server, time.Now()
+// place gives a place to a newcomer, if it can have one: when none is free, that of who has
+// waited longest, for patience at least. Where the places of its server are taken, this has to
+// be one of them: that of another server would not do. The lock is held.
+func (l *Limits) place(n *newcomer, now time.Time) bool {
+	s := n.conn.server
 	if s.over {
 		return false
 	}
 	full := s.open >= MaxConnectionsPerServer
 	if full || l.open >= MaxConnections {
-		late := now.Sub(n.came) >= patience
-		will := func(c *conn) bool { return (!full || c.server == s) && now.Sub(c.placed) >= patience }
-		if late || s.stuck {
-			n.out = l.longest(func(c *conn) bool { return will(c) && !c.answered })
-		}
-		if n.out == nil && late {
-			n.out = l.longest(will)
-		}
+		n.out = l.longest(func(c *conn) bool { return (!full || c.server == s) && !now.Before(c.until) })
 		if n.out == nil {
 			return false
 		}
 	}
-	s.stuck = n.out != nil
 	s.open++
 	l.open++
 	s.running.Add(1)
-	n.conn.placed, n.conn.timer = now, time.AfterFunc(patience, l.looks)
 	return true
 }
 
@@ -469,7 +463,7 @@ func (l *Limits) waits(c *conn, answered bool) bool {
 	if c.out || c.server.over {
 		return false
 	}
-	c.answered = answered
+	c.answered, c.until = answered, time.Now().Add(patience)
 	l.waiting = append(l.waiting, c)
 	l.settle()
 	return true
@@ -490,7 +484,6 @@ func (l *Limits) leaves(c *conn) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.waitsNoMore(c)
-	c.timer.Stop()
 	if !c.out {
 		c.server.open--
 		l.open--

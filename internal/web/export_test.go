@@ -40,5 +40,12 @@ func (l *Limits) Newcomers() int {
 	return len(l.newcomers)
 }
 
+// Looks tells whether the timer was to look again. It does not, from then on.
+func (l *Limits) Looks() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.clock != nil && l.clock.Stop()
+}
+
 // Protocols is what a server speaks.
 func (s *Server) Protocols() *http.Protocols { return s.http.Protocols }
