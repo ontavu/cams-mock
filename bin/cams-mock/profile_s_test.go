@@ -122,22 +122,24 @@ var profileS = []struct {
 			is(t, l.hasScope(t, "onvif://www.onvif.org/Profile/Streaming"), true)
 		}},
 		{"7.3", "SetScopes", func(t *testing.T, l *lab) {
-			ask(t, l, device.Call_AddScopes, device.AddScopes{ScopeItem: "onvif://www.onvif.org/location/attic"})
+			l.addScope(t, "onvif://www.onvif.org/location/attic")
 			ask(t, l, device.Call_SetScopes, device.SetScopes{Scopes: "onvif://www.onvif.org/location/hall"})
 			is(t, l.hasScope(t, "onvif://www.onvif.org/location/hall"), true)
 			is(t, l.hasScope(t, "onvif://www.onvif.org/location/attic"), false)
 		}},
 		{"7.3", "AddScopes", func(t *testing.T, l *lab) {
-			ask(t, l, device.Call_AddScopes, device.AddScopes{ScopeItem: "onvif://www.onvif.org/location/porch"})
+			l.addScope(t, "onvif://www.onvif.org/location/hall")
+			l.addScope(t, "onvif://www.onvif.org/location/porch")
 			is(t, l.hasScope(t, "onvif://www.onvif.org/location/porch"), true)
-			is(t, l.hasScope(t, "onvif://www.onvif.org/location/hall"), true) // of the row before
+			is(t, l.hasScope(t, "onvif://www.onvif.org/location/hall"), true)
 		}},
 		{"7.3", "RemoveScopes", func(t *testing.T, l *lab) {
-			const gone = "onvif://www.onvif.org/location/gone"
-			ask(t, l, device.Call_AddScopes, device.AddScopes{ScopeItem: gone})
+			const kept, gone = "onvif://www.onvif.org/location/kept", "onvif://www.onvif.org/location/gone"
+			l.addScope(t, kept)
+			l.addScope(t, gone)
 			is(t, ask(t, l, device.Call_RemoveScopes, device.RemoveScopes{ScopeItem: gone}).ScopeItem, gone)
 			is(t, l.hasScope(t, gone), false)
-			is(t, l.hasScope(t, "onvif://www.onvif.org/location/porch"), true)
+			is(t, l.hasScope(t, kept), true)
 		}},
 	}},
 	{"network", "audio=aac", []function{
@@ -246,10 +248,11 @@ var profileS = []struct {
 			is(t, l.level(t, "guest"), "User")
 		}},
 		{"7.6", "DeleteUsers", func(t *testing.T, l *lab) {
+			l.createUser(t, "kept")
 			l.createUser(t, "gone")
 			ask(t, l, device.Call_DeleteUsers, device.DeleteUsers{Username: []xsd.String{"gone"}})
 			is(t, l.level(t, "gone"), "")
-			is(t, l.level(t, "guest"), "User")
+			is(t, l.level(t, "kept"), "User")
 		}},
 		{"7.6", "SetUser", func(t *testing.T, l *lab) {
 			l.createUser(t, "promoted")
@@ -406,11 +409,13 @@ var profileS = []struct {
 			is(t, l.profile(t, "porch").Name, "Porch")
 		}},
 		{"7.11", "DeleteProfile", func(t *testing.T, l *lab) {
-			gone := l.created(t)
+			const gone = "gone"
+			kept := l.created(t)
+			ask(t, l, media.Call_CreateProfile, media.CreateProfile{Name: "Gone", Token: gone})
 			ask(t, l, media.Call_DeleteProfile, media.DeleteProfile{ProfileToken: gone})
 			_, err := media.Call_GetProfile(t.Context(), l.calls, media.GetProfile{ProfileToken: gone})
 			fails(t, err, clienterr.ErrSOAPFault)
-			is(t, l.profile(t, "porch").Name, "Porch")
+			is(t, l.profile(t, kept).Name, "Made")
 		}},
 	}},
 	{"video source", "audio=aac", []function{
@@ -739,6 +744,11 @@ func (l *lab) capabilities(t testing.TB) onvif.Capabilities {
 func (l *lab) probe(t testing.TB) ([]wsd.Device, error) {
 	return wsd.Discover(t.Context(), l.link.lo.Name,
 		wsd.ProbeOptions{Attempts: 1, Timeout: wsd.MatchTimeout, Scopes: []string{"onvif://www.onvif.org/name/" + l.Name}})
+}
+
+func (l *lab) addScope(t testing.TB, scope xsd.AnyURI) {
+	t.Helper()
+	ask(t, l, device.Call_AddScopes, device.AddScopes{ScopeItem: scope})
 }
 
 func (l *lab) hasScope(t testing.TB, scope xsd.AnyURI) bool {

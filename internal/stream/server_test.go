@@ -465,8 +465,7 @@ func dial(t testing.TB, s *server) *raw {
 	return rawOn(t, c)
 }
 
-// rawOn is a connection that a test has, until it ends. It ends no test itself: pair has
-// it from other goroutines.
+// rawOn is a connection that a test has, until it ends.
 func rawOn(t testing.TB, c net.Conn) *raw {
 	t.Helper()
 	t.Cleanup(func() {
@@ -488,15 +487,16 @@ func rawOn(t testing.TB, c net.Conn) *raw {
 // them, waits for an answer on each.
 func unseen(t testing.TB, s *server) *raw {
 	t.Helper()
-	r, err := pair(t, s)
+	c, err := pair(s)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return r
+	return rawOn(t, c)
 }
 
-// pair is unseen for a goroutine that is not that of the test.
-func pair(t testing.TB, s *server) (*raw, error) {
+// pair is unseen for whoever makes them without end, from any goroutine: the caller closes
+// the connection, and nothing else holds it.
+func pair(s *server) (net.Conn, error) {
 	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
 	if err != nil {
 		return nil, os.NewSyscallError("socketpair", err)
@@ -511,10 +511,15 @@ func pair(t testing.TB, s *server) (*raw, error) {
 		ends[i], err = end, errors.Join(err, failed, file.Close())
 	}
 	if err != nil {
+		for _, end := range ends {
+			if end != nil {
+				err = errors.Join(err, end.Close())
+			}
+		}
 		return nil, err
 	}
 	s.Hand(ofTCP(ends[1]))
-	return rawOn(t, ends[0]), nil
+	return ends[0], nil
 }
 
 // ofTCP has a connection say that it is of TCP, as one of a web does: the library takes no other.
@@ -1351,10 +1356,10 @@ func TestNewcomersAllAtOnce(t *testing.T) {
 	var flood sync.WaitGroup
 	for range floods {
 		flood.Go(func() {
-			var last []*raw
+			var last []net.Conn
 			defer func() {
-				for _, r := range last {
-					closeIt(t, r.Conn)
+				for _, c := range last {
+					closeIt(t, c)
 				}
 			}()
 			for {
@@ -1365,13 +1370,13 @@ func TestNewcomersAllAtOnce(t *testing.T) {
 				}
 				runtime.Gosched() // for the logins to go on, on few processors too
 				// It waits for no answer: some are dropped, and none is needed.
-				r, err := pair(t, s)
+				c, err := pair(s)
 				if err != nil {
 					t.Error(err)
 					return
 				}
-				if last = append(last, r); len(last) > held {
-					closeIt(t, last[0].Conn)
+				if last = append(last, c); len(last) > held {
+					closeIt(t, last[0])
 					last = last[1:]
 				}
 			}
