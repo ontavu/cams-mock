@@ -116,6 +116,30 @@ func TestUpdateNetwork(t *testing.T) {
 	seen.want(t)
 }
 
+// The function keeps the address of what it was given: what it writes there once it has
+// returned is not of the camera.
+func TestUpdateNetwork_Kept(t *testing.T) {
+	c := newCamera(t)
+	var kept *camera.Network
+	must(t, c.UpdateNetwork(func(n *camera.Network) error {
+		kept = n
+		return fillNetwork(n)
+	}))
+	want := c.Network()
+	kept.Hostname = "later"
+	kept.DNS.Search[0], kept.NTP.Servers[0] = "later", "later"
+	kept.DNS.Servers[0] = netip.MustParseAddr("192.0.2.200")
+	kept.Gateways[0] = netip.MustParseAddr("192.0.2.201")
+	kept.Interfaces[0].MTU = 1
+	kept.Interfaces[0].IPv4.Addresses[0] = netip.MustParsePrefix("192.0.2.202/32")
+	kept.Interfaces[0].IPv6.Addresses[0] = netip.MustParsePrefix("fd00::202/128")
+	kept.Protocols[0].Enabled = false
+	kept.Protocols[0].Ports[0] = 1
+	if got := c.Network(); !reflect.DeepEqual(got, want) {
+		t.Errorf("Network() = %+v, want %+v", got, want)
+	}
+}
+
 func TestUpdateNetwork_Hostname(t *testing.T) {
 	c := newCamera(t)
 	label := strings.Repeat("a", 63)

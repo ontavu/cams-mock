@@ -101,7 +101,9 @@ type Then struct {
 	//
 	// The reply is then given to the system, and not read by the client: a Do that breaks
 	// connections may lose it. And the request is not over: a Do that waits for the requests
-	// of the server to end, as http.Server.Shutdown does, waits for itself.
+	// of the server to end, as http.Server.Shutdown does, waits for itself. A client that
+	// does not read its reply holds Do back by as long as its writing may take, up to the
+	// writeTimeout of 10 s.
 	//
 	// It does not use the context of Handle, which ends when the client leaves, as many do
 	// once they have their reply. It may last: the request has no place of Limits any more.

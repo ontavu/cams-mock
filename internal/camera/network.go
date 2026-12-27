@@ -30,13 +30,20 @@ const (
 	ErrNTPInUse    = utils.ConstError("the clock follows NTP, which needs a server")
 )
 
+// The limits of the network, for a client to be told.
+const (
+	// MaxNTPServers is how many NTP servers a camera holds.
+	MaxNTPServers = maxEntries
+
+	MinMTU, MaxMTU = 68, 9000 // the least of IPv4, RFC 791 section 3.2; a jumbo frame
+	MinMTUv6       = 1280     // with IPv6, RFC 8200 section 5
+)
+
 const (
 	// maxEntries bounds each list of the network.
 	maxEntries = 8
 
-	minMTU, maxMTU = 68, 9000 // the least of IPv4, RFC 791 section 3.2; a jumbo frame
-	minMTUv6       = 1280     // RFC 8200 section 5
-	initialMTU     = 1500
+	initialMTU = 1500
 
 	maxHostnameLen = 253 // RFC 1035 section 2.3.4, written without the last dot
 	maxDNSLabelLen = 63  // RFC 1035 section 2.3.4
@@ -180,14 +187,16 @@ func (c *Camera) UpdateNetwork(f func(*Network) error) error {
 		if err := f(&n); err != nil {
 			return nil, err
 		}
-		n = n.clone() // f may have left something of its own in it
-		if err := n.check(s.network); err != nil {
+		// A copy of its own: f may have left something of its own in n, or keep the
+		// address of n, and write there later.
+		kept := n.clone()
+		if err := kept.check(s.network); err != nil {
 			return nil, err
 		}
-		if s.clock.ntp && !n.NTP.configured() { // ONVIF Core section 8.2.7
+		if s.clock.ntp && !kept.NTP.configured() { // ONVIF Core section 8.2.7
 			return nil, ErrNTPInUse
 		}
-		s.network = n
+		s.network = kept
 		return nil, nil
 	})
 }
@@ -257,11 +266,11 @@ func (n Network) check(have Network) error {
 }
 
 func (i Interface) check() error {
-	least := minMTU
+	least := MinMTU
 	if i.IPv6.Enabled {
-		least = minMTUv6
+		least = MinMTUv6
 	}
-	if err := checkRange("MTU", i.MTU, least, maxMTU); err != nil {
+	if err := checkRange("MTU", i.MTU, least, MaxMTU); err != nil {
 		return err
 	}
 	if !slices.Contains([]string{"Auto", "Stateful", "Stateless", dhcpOff}, i.IPv6.DHCP) {

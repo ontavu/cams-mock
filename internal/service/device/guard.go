@@ -13,8 +13,6 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-// Package device is the device service of a camera, and what the other services share
-// with it: the login of its users, and what it tells of each service.
 package device
 
 import (
