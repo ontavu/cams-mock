@@ -762,6 +762,93 @@ func TestNewcomer_AmongTalkers(t *testing.T) {
 	logged.take(t)
 }
 
+// Once a newcomer has waited for the place of a connection on which nothing was said, the next
+// ones have those of the others without a wait, if these have had them for as long. When one
+// finds a place that is free, it is as it was.
+func TestNewcomer_AmongSilent(t *testing.T) {
+	const each, all = 32, 256
+	for name, tc := range map[string]struct{ servers, at int }{ // which are full, and who comes is of this one
+		"the server is full":  {1, 0},
+		"the process is full": {all / each, all / each},
+	} {
+		// fill has silent connections take all the places.
+		fill := func(t *testing.T) (*pipes, []net.Conn) {
+			limits := new(web.Limits)
+			var servers []*pipes
+			for range tc.servers + 1 {
+				servers = append(servers, serve(t, limits, answers))
+			}
+			var silent []net.Conn
+			for i := range tc.servers * each {
+				silent = append(silent, servers[i%tc.servers].dial(t))
+				synctest.Wait()
+			}
+			return servers[tc.at], silent
+		}
+		// has tells of who comes when it had its place, which was that of a silent one.
+		has := func(t *testing.T, g guest, start time.Time, want time.Duration, silent []net.Conn, i int) {
+			t.Helper()
+			if !g.placed() {
+				t.Fatalf("newcomer %d has no place after %v", i, time.Since(start))
+			}
+			if took := (<-g.read).Sub(start); took != want {
+				t.Errorf("newcomer %d has a place after %v, want %v", i, took, want)
+			}
+			for j, c := range silent {
+				if closed(t, c) != (j <= i) {
+					t.Errorf("newcomer %d has a place: the silent connection %d is closed, or not", i, j)
+				}
+			}
+		}
+		t.Run(name+", for long", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p, silent := fill(t)
+				time.Sleep(time.Second)
+				start := time.Now()
+				g := comes(t, p)
+				time.Sleep(patience)
+				has(t, g, start, patience, silent, 0)
+				for i := range 9 {
+					has(t, comes(t, p), start, patience, silent, 1+i)
+				}
+				leave(t, silent[31])
+				if !comes(t, p).placed() {
+					t.Fatal("there is a place, and who comes does not have it")
+				}
+				g = comes(t, p)
+				time.Sleep(patience - 1)
+				if g.placed() {
+					t.Errorf("a place was given back, and the next is had before %v", patience)
+				}
+			})
+		})
+		t.Run(name+", a moment ago", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p, silent := fill(t)
+				start := time.Now()
+				var more []net.Conn
+				for range each + 1 { // all but the last have the places of the silent, at once
+					more = append(more, p.dial(t))
+				}
+				time.Sleep(patience)
+				if closed(t, more[0]) || !closed(t, silent[each-1]) {
+					t.Errorf("not all of the %d first go at once after %v", each, patience)
+				}
+				g := comes(t, p)
+				time.Sleep(patience - 1)
+				if closed(t, more[0]) || g.placed() {
+					t.Errorf("a connection gives its place before it has had it for %v", patience)
+				}
+				time.Sleep(1)
+				if !closed(t, more[0]) || !g.placed() {
+					t.Errorf("who comes behind %d has no place after %v", len(more), time.Since(start))
+				}
+			})
+		})
+	}
+	logged.take(t)
+}
+
 // The newcomers of 32 servers, when the process is full, have their places in the order in
 // which they came. None is closed for another: it has just come, and nobody has heard it.
 func TestNewcomersOfAll(t *testing.T) {

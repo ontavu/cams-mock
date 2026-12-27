@@ -87,6 +87,11 @@ const (
 // were answered. Not before, for its client is not told: it may be about to ask, and the
 // request is lost.
 //
+// Those behind it in the queue of the system may have waited for as long, and nobody knows. So
+// they have the places of those on which nothing was ever said without being late themselves,
+// until one finds a place that is free: a crowd of silent connections goes all at once, and
+// not one in each patience.
+//
 // One on which a request has begun never gives its place: the times above are what ends it. Nor
 // does one that has not had it for patience: a place that is given back would else go through
 // all the newcomers that are late, each closed for the next before it is heard.
@@ -119,8 +124,9 @@ type Server struct {
 	running  sync.WaitGroup     // the connections, those that are out included until net/http has done
 
 	// Under the lock of the limits:
-	open int  // the places taken
-	over bool // nobody waits here any more, nor has a place given
+	open  int  // the places taken
+	stuck bool // the last newcomer had the place of another: none was given back
+	over  bool // nobody waits here any more, nor has a place given
 }
 
 // Listen opens a port for a handler. Until Serve, who connects waits.
@@ -362,9 +368,9 @@ func (l *Limits) settle() {
 	l.newcomers = left
 }
 
-// place gives a place to a newcomer, if it can have one. When it is late and there is none,
-// it has that of another: where the places of its server are taken, of one of this server, for
-// that of another would not do. The lock is held.
+// place gives a place to a newcomer, if it can have one. When it or who came before it is
+// late, and there is none, it has that of another: where the places of its server are taken,
+// of one of this server, for that of another would not do. The lock is held.
 func (l *Limits) place(n *newcomer) bool {
 	s, now := n.conn.server, time.Now()
 	if s.over {
@@ -372,18 +378,19 @@ func (l *Limits) place(n *newcomer) bool {
 	}
 	full := s.open >= MaxConnectionsPerServer
 	if full || l.open >= MaxConnections {
-		if now.Sub(n.came) < patience {
-			return false
-		}
+		late := now.Sub(n.came) >= patience
 		will := func(c *conn) bool { return (!full || c.server == s) && now.Sub(c.placed) >= patience }
-		n.out = l.longest(func(c *conn) bool { return will(c) && !c.answered })
-		if n.out == nil {
+		if late || s.stuck {
+			n.out = l.longest(func(c *conn) bool { return will(c) && !c.answered })
+		}
+		if n.out == nil && late {
 			n.out = l.longest(will)
 		}
 		if n.out == nil {
 			return false
 		}
 	}
+	s.stuck = n.out != nil
 	s.open++
 	l.open++
 	s.running.Add(1)
