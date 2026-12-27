@@ -58,15 +58,33 @@ type writer interface {
 	WritePacketRTPWithNTP(media *description.Media, packet *rtp.Packet, ntp time.Time) error
 }
 
+// played is what a player asks of a track, from its own goroutine alone: that of a
+// clip, or that of the metadata.
+type played interface {
+	describe() *description.Media
+	String() string // what it is, for an error
+
+	begin(at time.Duration)       // goes to what is due at a time or after it, wherever it was
+	due() time.Duration           // when the next packets are
+	take() ([]*rtp.Packet, error) // gives them, if there are any then, and goes on
+	show(at time.Duration)        // goes to what is due at a time that is long after due
+
+	// synchronize is ONVIF Media section 5.18.1, for a viewer to begin with what comes
+	// next. The tracks are asked in the order of the player.
+	synchronize(now time.Duration)
+
+	close() // the player ends, and another may begin
+}
+
 // player writes the tracks of a stream, each when its frames are due. One
 // goroutine writes them all, since a track takes a single writer.
 type player struct {
 	clock  clock
 	out    writer
-	tracks []*track // the picture first
+	tracks []played // the picture first
 	losses *tally
 
-	jump  atomic.Bool // to the next key frame
+	jump  atomic.Bool // to a synchronization point
 	burst int         // packets written since the last pause
 
 	cancel context.CancelFunc
@@ -76,7 +94,7 @@ type player struct {
 // startPlayer starts the player of a stream, once the one before, if any, has
 // ended: the tracks are those of the stream, and go on from one player to the
 // next. It is told to end with stop. When it ends by itself it calls fail first.
-func startPlayer(after *player, c clock, out writer, tracks []*track, losses *tally, fail func(error)) *player {
+func startPlayer(after *player, c clock, out writer, tracks []played, losses *tally, fail func(error)) *player {
 	ctx, cancel := context.WithCancel(context.Background())
 	p := &player{clock: c, out: out, tracks: tracks, losses: losses, cancel: cancel, done: make(chan struct{})}
 	go func() {
@@ -98,17 +116,22 @@ func (p *player) stop() {
 	<-p.done
 }
 
-// synchronize makes the next picture a key frame. It never blocks.
+// synchronize makes what comes next in each track something to begin with. It never
+// blocks.
 func (p *player) synchronize() { p.jump.Store(true) }
 
 func (p *player) run(ctx context.Context) error {
 	begin := p.clock.at(time.Now())
 	for _, t := range p.tracks {
 		t.begin(begin)
+		defer t.close()
 	}
 	for {
 		if p.jump.Swap(false) {
-			p.jumpToKey()
+			now := p.clock.at(time.Now())
+			for _, t := range p.tracks {
+				t.synchronize(now)
+			}
 		}
 		t := p.tracks[0]
 		for _, other := range p.tracks[1:] {
@@ -146,7 +169,7 @@ func (p *player) run(ctx context.Context) error {
 }
 
 // write sends the next frame of a track.
-func (p *player) write(t *track, ntp time.Time) error {
+func (p *player) write(t played, ntp time.Time) error {
 	packets, err := t.take()
 	if err != nil {
 		return err
@@ -157,32 +180,11 @@ func (p *player) write(t *track, ntp time.Time) error {
 			p.burst = 0
 		}
 		p.burst++
-		if err := p.out.WritePacketRTPWithNTP(t.media, packet, ntp); err != nil {
-			return fmt.Errorf("write %s: %w", t.clip.Codec, err)
+		if err := p.out.WritePacketRTPWithNTP(t.describe(), packet, ntp); err != nil {
+			return fmt.Errorf("write %s: %w", t, err)
 		}
 	}
 	return nil
-}
-
-// jumpToKey puts the next key frame of the picture in the place of its next
-// frame, at the time that one was due, so that however many jumps are asked for,
-// nothing is sent faster. The sound of the clip jumps with the picture. The time
-// goes on for them all, and with it their timestamps.
-func (p *player) jumpToKey() {
-	picture := p.tracks[0]
-	if picture.frames[picture.next].Key {
-		return
-	}
-	due := picture.due()
-	picture.next = picture.clip.NextKey(picture.next)
-	picture.start = due - picture.frames[picture.next].At
-	for _, t := range p.tracks[1:] {
-		if t.follows {
-			due := t.due()
-			t.start = picture.start
-			t.seek(due)
-		}
-	}
 }
 
 // track is one media of a stream: the frames of a clip, played in a loop by the
@@ -197,7 +199,7 @@ type track struct {
 	frames  []media.Frame // of the clip, those that are played
 	length  time.Duration // of the loop
 	end     time.Duration // of the last frame: silence follows when it is before the length
-	follows bool          // it is the sound of the picture, and jumps with it
+	follows *track        // the picture that it is the sound of, and jumps with
 	offset  time.Duration // the position in the loop is the time plus this
 
 	start time.Duration // of the loop that the next frame is in
@@ -209,7 +211,7 @@ type track struct {
 // its loop. That is its own, but for the sound of a user's clip, which is given
 // its picture: it is cut at the end of the picture, or silent up to there, else
 // the two would drift apart.
-func newTrack(clip, picture *media.Track, offset func(length time.Duration) time.Duration) (*track, error) {
+func newTrack(clip *media.Track, picture *track, offset func(length time.Duration) time.Duration) (*track, error) {
 	f, pack, err := newPacker(clip)
 	if err != nil {
 		return nil, err
@@ -228,12 +230,19 @@ func newTrack(clip, picture *media.Track, offset func(length time.Duration) time
 		end:    clip.Length,
 	}
 	if picture != nil {
-		t.follows, t.length = true, picture.Length
+		t.follows, t.length = picture, picture.length
 		t.frames = t.frames[:sort.Search(len(t.frames), func(i int) bool { return t.frames[i].At >= t.length })]
 	}
 	t.offset = offset(t.length)
 	return t, nil
 }
+
+func (t *track) describe() *description.Media { return t.media }
+
+func (t *track) String() string { return string(t.clip.Codec) }
+
+// close does nothing: a clip has nothing to give back.
+func (t *track) close() {}
 
 // begin goes to the first frame due at a time or after it, wherever the track was.
 func (t *track) begin(at time.Duration) {
@@ -261,6 +270,22 @@ func (t *track) take() ([]*rtp.Packet, error) {
 	t.next++
 	t.wrap()
 	return packets, nil
+}
+
+// synchronize puts the next key frame of the picture in the place of its next
+// frame, at the time that one was due, so that however many jumps are asked for,
+// nothing is sent faster. The sound of the clip jumps with the picture, which comes
+// before it. The time goes on for them both, and with it their timestamps.
+func (t *track) synchronize(time.Duration) {
+	due := t.due()
+	switch {
+	case t.follows != nil:
+		t.start = t.follows.start
+		t.seek(due)
+	case !t.frames[t.next].Key: // every frame of a tone is one
+		t.next = t.clip.NextKey(t.next)
+		t.start = due - t.frames[t.next].At
+	}
 }
 
 // ticks is a time in units of a clock rate, rounded down, or to the nearest when

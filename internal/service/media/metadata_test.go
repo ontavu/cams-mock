@@ -23,7 +23,11 @@ import (
 	"time"
 
 	"github.com/ontavu/cams-mock/internal/camera"
+	"github.com/ontavu/cams-mock/internal/events"
 	"github.com/ontavu/cams-mock/internal/ns"
+	"github.com/ontavu/cams-mock/internal/scene"
+	"github.com/ontavu/cams-mock/internal/service/media"
+	"github.com/ontavu/cams-mock/internal/service/servicetest"
 	"github.com/ontavu/cams-mock/internal/soap"
 )
 
@@ -108,6 +112,47 @@ tt:SessionTimeout "`+timeout+"\"\n")))
 	has("", "", "false", "PT0S")
 	if got, want := l.cam.MetadataConfigs()[0], (camera.Metadata{Token: "metadata"}); !reflect.DeepEqual(got, want) {
 		t.Errorf("the configuration is %+v, want %+v", got, want)
+	}
+}
+
+// A filter that the stream could not honour is refused, by what the events say of it: here as
+// the program is wired.
+func TestMetadataFilterIsChecked(t *testing.T) {
+	policy, _ := scene.Builtin("steady", nil)
+	l := &lab{cam: servicetest.Camera(t), streams: &streams{}}
+	broker := events.New(l.cam, policy)
+	l.server = servicetest.Serve(t, l.cam, media.New(l.cam, l.streams, func(spec camera.FilterSpec) error {
+		_, err := events.ParseFilter(spec, broker.Topics())
+		return err
+	}))
+	set := func(inside string) string {
+		return `<trt:SetMetadataConfiguration><trt:Configuration token="metadata"><tt:Name>a</tt:Name>` + inside +
+			`<tt:SessionTimeout>PT1M</tt:SessionTimeout></trt:Configuration></trt:SetMetadataConfiguration>`
+	}
+	filter := func(name, dialect, text string) string {
+		return `<tt:Events><tt:Filter><wsnt:` + name + ` Dialect="` + dialect + `">` + text + `</wsnt:` + name + `></tt:Filter></tt:Events>`
+	}
+	good := filter("TopicExpression", events.DialectConcrete, "tns1:RuleEngine/LineDetector/Crossed")
+	l.accepts(t, set(good))
+	if got := l.cam.MetadataConfigs()[0].Filter.Topics; len(got) != 1 || got[0].Text != "tns1:RuleEngine/LineDetector/Crossed" {
+		t.Errorf("the filter is %+v, want the one that was sent", got)
+	}
+	for _, bad := range []struct{ filter, says string }{
+		{filter("TopicExpression", events.DialectConcrete, "tns1:Device/Trigger/DigitalInput"), `"tns1:Device/Trigger/DigitalInput"`}, // steady has none
+		{filter("TopicExpression", "urn:a%d", "tns1:VideoSource/MotionAlarm"), `"urn:a%d"`},
+		{filter("MessageContent", events.DialectItemFilter, "boolean(&lt;&amp;"), "message content"},
+	} {
+		l.refuses(t, set(bad.filter), configModify)
+		reply := l.server.Post(t, "operator", path, set(bad.filter))
+		if reason := soap.Text(reply.Body, "Reason/Text"); !strings.Contains(reason, bad.says) {
+			t.Errorf("the reason does not say %s: %s", bad.says, reason)
+		}
+	}
+	// What is wrong elsewhere is told first, and an empty filter is none.
+	l.refuses(t, strings.Replace(set(good), "<tt:Name>a</tt:Name>", "", 1), invalidArgs)
+	l.accepts(t, set("<tt:Events><tt:Filter/></tt:Events>"))
+	if got := l.cam.MetadataConfigs()[0]; !got.Events || len(got.Filter.Topics) != 0 {
+		t.Errorf("the configuration is %+v, want all the events", got)
 	}
 }
 

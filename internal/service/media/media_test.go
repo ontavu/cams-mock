@@ -67,9 +67,12 @@ func start(t testing.TB, change ...func(*camera.Spec)) *lab {
 	if _, err := l.cam.CreateProfile("Mine", "mine"); err != nil {
 		t.Fatal(err)
 	}
-	l.server = servicetest.Serve(t, l.cam, media.New(l.cam, l.streams))
+	l.server = servicetest.Serve(t, l.cam, media.New(l.cam, l.streams, anyFilter))
 	return l
 }
+
+// anyFilter is a check that refuses none.
+func anyFilter(camera.FilterSpec) error { return nil }
 
 // state is all that the operations can change.
 func (l *lab) state() string {
@@ -638,7 +641,7 @@ func TestReplies(t *testing.T) {
 
 // operations are those of the table, sorted.
 func operations(t testing.TB) []string {
-	return slices.Sorted(maps.Keys(media.New(servicetest.Camera(t), &streams{}).Operations))
+	return slices.Sorted(maps.Keys(media.New(servicetest.Camera(t), &streams{}, anyFilter).Operations))
 }
 
 // mandatory has the functions of the media service that Profile S v1.3 wants of a device,
@@ -1037,7 +1040,7 @@ func FuzzRequest(f *testing.F) {
 		cam := servicetest.Camera(t, withAAC, func(spec *camera.Spec) {
 			spec.Modes = append(spec.Modes, camera.VideoMode{Codec: camera.H265, Width: 1920, Height: 1080, FPS: 25, GOP: 25})
 		})
-		handler := soap.NewHandler(device.Guard(cam), true, media.New(cam, &streams{}))
+		handler := soap.NewHandler(device.Guard(cam), true, media.New(cam, &streams{}, anyFilter))
 		ask := func(operation string) *servicetest.Reply {
 			t.Helper()
 			envelope := `<s:Envelope`

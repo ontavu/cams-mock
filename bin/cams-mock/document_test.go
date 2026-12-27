@@ -52,7 +52,7 @@ func TestDocumentExamples(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := checkPolicies(cfg); err != nil {
+			if _, err := policiesOf(cfg); err != nil {
 				t.Fatal(err)
 			}
 			host, err := hostOf(cfg.Interface)

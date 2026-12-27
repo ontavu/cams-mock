@@ -17,9 +17,10 @@
 // one player for each profile that somebody watches.
 //
 // The lock of a Server guards what its handlers share. That of a camera is taken
-// under it, never the other way round. A player takes neither, so that nothing
-// holds it back, and nobody waits for a player with the lock held. The lock of the
-// listener is taken with none of them held.
+// under it, never the other way round. A player never takes the first, so that nothing
+// holds it back, and nobody waits for a player with that lock held. For the metadata it
+// takes that of the camera and that of its broker, each for an instant and with no other
+// held. The lock of the listener is taken with none of them held.
 package stream
 
 import (
@@ -44,7 +45,9 @@ import (
 	"github.com/bluenviron/gortsplib/v5/pkg/liberrors"
 	"github.com/ontavu/cams-go-utils/utils"
 	"github.com/ontavu/cams-mock/internal/camera"
+	"github.com/ontavu/cams-mock/internal/events"
 	"github.com/ontavu/cams-mock/internal/media"
+	"github.com/ontavu/cams-mock/internal/scene"
 )
 
 // The most viewers at a time.
@@ -82,6 +85,10 @@ type Source struct {
 	Camera *camera.Camera
 	Clip   *media.Clip  // with a track for each video mode of the camera
 	Tone   *media.Track // Clip.Audio, or a built-in tone; nil without audio
+
+	// What the metadata tell: both, for a camera that has a configuration of them.
+	Policy *scene.Policy
+	Events *events.Broker
 }
 
 // Options are the settings of a Server.
@@ -132,7 +139,7 @@ type source struct {
 // are numbered on from one player to the next.
 type stream struct {
 	rtsp   *gortsplib.ServerStream
-	tracks []*track // of the player, one player at a time
+	tracks []played // of the player, one player at a time
 
 	// Under the lock of the server:
 	viewers map[*viewer]bool // true for those who play
@@ -196,7 +203,7 @@ func New(opts Options, sources []Source) (*Server, error) {
 	return s, nil
 }
 
-// check refuses a camera that says what its clip or its tone does not do.
+// check refuses a camera that says what its clip, its tone or its metadata do not do.
 func (src Source) check() error {
 	for _, mode := range src.Camera.VideoModes() {
 		if variant(src.Clip, mode) == nil {
@@ -213,6 +220,9 @@ func (src Source) check() error {
 	}
 	if string(says) != string(plays) {
 		return fmt.Errorf("%w: its audio is %q, and it is given the sound %q", ErrBadSetting, says, plays)
+	}
+	if len(src.Camera.MetadataConfigs()) > 0 && (src.Policy == nil || src.Events == nil) {
+		return fmt.Errorf("%w: it has metadata, and is given no policy or no events", ErrBadSetting)
 	}
 	return nil
 }
@@ -270,8 +280,9 @@ func (s *Server) Close() {
 	}
 }
 
-// Synchronize makes the next picture of a stream a key frame. It never blocks,
-// and does nothing for a stream that nobody watches.
+// Synchronize makes the next picture of a stream a key frame, and has its metadata tell
+// the state of the camera again. It never blocks, and does nothing for a stream that
+// nobody watches.
 func (s *Server) Synchronize(camera, profile string) {
 	src := s.cameras[camera]
 	if src == nil {
@@ -314,14 +325,14 @@ func (s *Server) open(src *source, profile string) (*stream, base.StatusCode) {
 	if src.Camera.Down() {
 		return nil, base.StatusServiceUnavailable
 	}
-	video, sound := src.feed(profile)
+	video, sound, metadata := src.feed(profile)
 	if video == nil {
 		return nil, base.StatusNotFound
 	}
 	if st := src.streams[profile]; st != nil {
 		return st, base.StatusOK
 	}
-	st, err := s.newStream(src, video, sound)
+	st, err := s.newStream(src, video, sound, metadata)
 	if err != nil {
 		s.fail(fmt.Errorf("camera %s: profile %s: %w", src.Camera.Name(), profile, err))
 		return nil, base.StatusInternalServerError
@@ -331,21 +342,22 @@ func (s *Server) open(src *source, profile string) (*stream, base.StatusCode) {
 }
 
 // feed tells what a profile plays: no video when there is no such profile, or
-// when it has no video encoder.
-func (src *source) feed(profile string) (video *media.Track, sound bool) {
+// when it has no video encoder. The metadata are the token of their configuration,
+// empty without one.
+func (src *source) feed(profile string) (video *media.Track, sound bool, metadata string) {
 	p, err := src.Camera.Profile(profile)
 	if err != nil { // there is no such profile
-		return nil, false
+		return nil, false, ""
 	}
 	for _, encoder := range src.Camera.VideoEncoders() {
 		if encoder.Token == p.VideoEncoder {
-			return variant(src.Clip, encoder.Mode), p.AudioEncoder != ""
+			return variant(src.Clip, encoder.Mode), p.AudioEncoder != "", p.Metadata
 		}
 	}
-	return nil, false
+	return nil, false, ""
 }
 
-func (s *Server) newStream(src *source, video *media.Track, sound bool) (*stream, error) {
+func (s *Server) newStream(src *source, video *media.Track, sound bool, metadata string) (*stream, error) {
 	offset := func(length time.Duration) time.Duration {
 		if s.opts.Offset != nil {
 			return s.opts.Offset(src.Camera.Name())
@@ -358,11 +370,11 @@ func (s *Server) newStream(src *source, video *media.Track, sound bool) (*stream
 	if err != nil {
 		return nil, err
 	}
-	st := &stream{tracks: []*track{picture}, viewers: map[*viewer]bool{}}
+	st := &stream{tracks: []played{picture}, viewers: map[*viewer]bool{}}
 	if sound {
-		var follows *media.Track // the sound of a clip follows its picture, a tone does not
+		var follows *track // the sound of a clip follows its picture, a tone does not
 		if src.Tone == src.Clip.Audio {
-			follows = video
+			follows = picture
 		}
 		tone, err := newTrack(src.Tone, follows, offset)
 		if err != nil {
@@ -370,9 +382,16 @@ func (s *Server) newStream(src *source, video *media.Track, sound bool) (*stream
 		}
 		st.tracks = append(st.tracks, tone)
 	}
+	if metadata != "" {
+		told, err := newMetadata(src.Source, metadata, s.clock)
+		if err != nil {
+			return nil, err
+		}
+		st.tracks = append(st.tracks, told)
+	}
 	desc := &description.Session{}
 	for _, t := range st.tracks {
-		desc.Medias = append(desc.Medias, t.media)
+		desc.Medias = append(desc.Medias, t.describe())
 	}
 	st.rtsp = &gortsplib.ServerStream{Server: s.rtsp, Desc: desc}
 	if err := st.rtsp.Initialize(); err != nil {
@@ -413,11 +432,13 @@ func (s *Server) release(v *viewer) {
 	delete(v.stream.viewers, v)
 }
 
-// play has a viewer watch its stream, with a player from the first one on.
-func (s *Server) play(v *viewer) {
+// play has a viewer watch its stream, with a player from the first one on. It tells
+// whether the viewer did not already.
+func (s *Server) play(v *viewer) (comes bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	st := v.stream
+	comes = !st.viewers[v]
 	st.viewers[v] = true
 	if st.player == nil {
 		st.player = startPlayer(st.last, s.clock, st.rtsp, st.tracks, &v.source.losses, func(err error) {
@@ -425,6 +446,7 @@ func (s *Server) play(v *viewer) {
 		})
 		st.last = st.player
 	}
+	return comes
 }
 
 // leave takes the place of a viewer back, and gives the player to stop when
@@ -546,12 +568,30 @@ func (h handler) OnPlay(ctx *gortsplib.ServerHandlerOnPlayCtx) (*base.Response, 
 	if !ok { // the library wants a SETUP before, so this never happens
 		return answer(base.StatusMethodNotValidInThisState), nil
 	}
-	h.s.play(v)
+	if h.s.play(v) {
+		ctx.Conn.SetUserData(v) // for OnResponse
+	}
 	// Its reports come by the same connection, for as long as it plays.
 	if c := h.s.listener.of(ctx.Conn); c != nil {
 		c.plays.Store(true)
 	}
 	return answer(base.StatusOK), nil
+}
+
+// OnResponse is called for each answer, before it is sent. The one to the first PLAY of a
+// viewer is when a synchronization point is asked for, if the metadata have events: what
+// tells the state of the camera was sent to others, or before this viewer was there. In
+// OnPlay it would be too soon, for the library sends it nothing yet.
+func (h handler) OnResponse(conn *gortsplib.ServerConn, _ *base.Response) {
+	v, ok := conn.UserData().(*viewer)
+	if !ok {
+		return
+	}
+	conn.SetUserData(nil)
+	c := v.source.Camera
+	if _, _, metadata := v.source.feed(v.profile); metadataConfig(c, metadata).Events {
+		h.s.Synchronize(c.Name(), v.profile)
+	}
 }
 
 // OnSessionClose is called for every session, those that got no place too.

@@ -27,12 +27,13 @@ import (
 )
 
 // The payload types. JPEG, PCMU and PCMA have those of RFC 3551 section 6: 26,
-// 0 and 8. The others are dynamic, and 107 is kept for the metadata.
+// 0 and 8. The others are dynamic.
 const (
-	videoPayload = 96
-	aacPayload   = 97
-	pcmuPayload  = 0
-	pcmaPayload  = 8
+	videoPayload    = 96
+	aacPayload      = 97
+	metadataPayload = 107
+	pcmuPayload     = 0
+	pcmaPayload     = 8
 )
 
 // packer cuts a frame into packets, numbered on from those of the frame before.

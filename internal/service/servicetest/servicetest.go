@@ -17,7 +17,7 @@
 // of the packages beside it:
 //
 //	cam := servicetest.Camera(t)
-//	server := servicetest.Serve(t, cam, media.New(cam, streams))
+//	server := servicetest.Serve(t, cam, media.New(cam, streams, check))
 //	reply := server.Post(t, "viewer", "/onvif/media_service",
 //		`<trt:GetProfile><trt:ProfileToken>none</trt:ProfileToken></trt:GetProfile>`)
 //	role, subcodes := reply.Fault()

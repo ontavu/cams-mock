@@ -467,7 +467,7 @@ func TestSourceOfManyModes(t *testing.T) {
 // Two clients at once: neither undoes what the other sets, and that it does not name.
 func TestSetsAtOnce(t *testing.T) {
 	cam := servicetest.Camera(t)
-	set := media.New(cam, &streams{}).Operations["SetVideoEncoderConfiguration"].Handle
+	set := media.New(cam, &streams{}, anyFilter).Operations["SetVideoEncoderConfiguration"].Handle
 	send := func(rate string) error {
 		doc := etree.NewDocument()
 		if err := doc.ReadFromString(put(t, setVideoEncoder,

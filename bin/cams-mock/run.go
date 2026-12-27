@@ -27,7 +27,9 @@ import (
 	"sync"
 
 	"github.com/ontavu/cams-go-utils/utils"
+	"github.com/ontavu/cams-mock/internal/camera"
 	"github.com/ontavu/cams-mock/internal/config"
+	"github.com/ontavu/cams-mock/internal/events"
 	"github.com/ontavu/cams-mock/internal/media"
 	"github.com/ontavu/cams-mock/internal/scene"
 	"github.com/ontavu/cams-mock/internal/service/device"
@@ -51,7 +53,8 @@ func run(ctx context.Context, cfg *config.Config, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if err := checkPolicies(cfg); err != nil {
+	policies, err := policiesOf(cfg)
+	if err != nil {
 		return err
 	}
 	sources := make([]stream.Source, len(cfg.Cameras))
@@ -59,6 +62,8 @@ func run(ctx context.Context, cfg *config.Config, out io.Writer) error {
 		if sources[i], err = newSource(cfg, c, host, library); err != nil {
 			return err
 		}
+		sources[i].Policy = policies[c.Events]
+		sources[i].Events = events.New(sources[i].Camera, sources[i].Policy)
 	}
 	streams, err := stream.New(stream.Options{
 		Host: host, RTSPPort: cfg.RTSPPort, RTPPort: cfg.RTPPort, NoAuth: cfg.InsecureNoAuth,
@@ -72,8 +77,12 @@ func run(ctx context.Context, cfg *config.Config, out io.Writer) error {
 	requests, connections := soap.NewLimits(), new(web.Limits)
 	servers := make([]*web.Server, len(sources))
 	for i, s := range sources {
+		checkFilter := func(spec camera.FilterSpec) error {
+			_, err := events.ParseFilter(spec, s.Events.Topics())
+			return err
+		}
 		handler := requests.NewHandler(device.Guard(s.Camera), cfg.InsecureNoAuth,
-			device.New(s.Camera, mediaservice.Offered()), mediaservice.New(s.Camera, streams))
+			device.New(s.Camera, mediaservice.Offered()), mediaservice.New(s.Camera, streams, checkFilter))
 		address := net.JoinHostPort(host, strconv.Itoa(cfg.Cameras[i].HTTPPort))
 		if servers[i], err = connections.Listen(address, handler); err != nil {
 			return fmt.Errorf("camera %q: web server: %w: want a port that can be listened on: "+
@@ -99,6 +108,7 @@ func run(ctx context.Context, cfg *config.Config, out io.Writer) error {
 	}
 	for i, s := range sources {
 		parts.Run(s.Camera.Run)
+		parts.Run(s.Events.Run)
 		parts.Run(func(ctx context.Context) {
 			<-ctx.Done()
 			servers[i].Close()
@@ -127,22 +137,30 @@ func run(ctx context.Context, cfg *config.Config, out io.Writer) error {
 	return failure
 }
 
-// checkPolicies reads every policy of the file, so that a mistake is told of before anybody
-// waits for its events, and looks for that of each camera.
-func checkPolicies(cfg *config.Config) error {
+// policiesOf gives the policy of each name that a camera has. It reads every one of the file
+// too, so that a mistake is told of before anybody waits for its events.
+func policiesOf(cfg *config.Config) (map[string]*scene.Policy, error) {
+	all := map[string]*scene.Policy{}
 	own := slices.Sorted(maps.Keys(cfg.Policies)) // so that the same mistakes give the same error
 	for _, name := range own {
-		if _, err := scene.Parse(name, cfg.Policies[name], cfg.Zone); err != nil {
-			return err
+		policy, err := scene.Parse(name, cfg.Policies[name], cfg.Zone)
+		if err != nil {
+			return nil, err
 		}
+		all[name] = policy
 	}
-	there := slices.Concat(scene.Builtins(), own)
 	for _, c := range cfg.Cameras {
-		if !slices.Contains(there, c.Events) {
-			return fmt.Errorf("camera %q: there is no event policy %q: want one of %s", c.Name, c.Events, strings.Join(there, ", "))
+		if all[c.Events] != nil {
+			continue
 		}
+		policy, ok := scene.Builtin(c.Events, cfg.Zone)
+		if !ok {
+			return nil, fmt.Errorf("camera %q: there is no event policy %q: want one of %s",
+				c.Name, c.Events, strings.Join(slices.Concat(scene.Builtins(), own), ", "))
+		}
+		all[c.Events] = policy
 	}
-	return nil
+	return all, nil
 }
 
 // lines says where each camera is, in the order of their ports: its name, its UUID, its

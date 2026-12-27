@@ -48,17 +48,20 @@ type Synchronizer interface {
 
 // service answers for one camera.
 type service struct {
-	cam     *camera.Camera
-	streams Synchronizer
+	cam         *camera.Camera
+	streams     Synchronizer
+	checkFilter func(camera.FilterSpec) error
 
 	// setting is held by a Set…Configuration from what it reads to what it writes: of two
 	// at once, one would undo what the other sets and that it does not name.
 	setting sync.Mutex
 }
 
-// New is the media service of a camera, whose streams are those of the Synchronizer.
-func New(cam *camera.Camera, streams Synchronizer) soap.Service {
-	s := &service{cam: cam, streams: streams}
+// New is the media service of a camera, whose streams are those of the Synchronizer. The
+// check is what tells whether the events of the metadata can have a filter: what is wrong
+// with it, for the client to be told.
+func New(cam *camera.Camera, streams Synchronizer, checkFilter func(camera.FilterSpec) error) soap.Service {
+	s := &service{cam: cam, streams: streams, checkFilter: checkFilter}
 	all := map[string]soap.Operation{
 		"GetServiceCapabilities": operation(soap.PreAuth, s.getServiceCapabilities),
 

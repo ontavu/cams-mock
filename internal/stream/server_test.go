@@ -48,7 +48,9 @@ import (
 	"github.com/bluenviron/mediacommon/v2/pkg/codecs/h264"
 	"github.com/ontavu/cams-go-utils/utils"
 	"github.com/ontavu/cams-mock/internal/camera"
+	"github.com/ontavu/cams-mock/internal/events"
 	"github.com/ontavu/cams-mock/internal/media"
+	"github.com/ontavu/cams-mock/internal/ns"
 	"github.com/ontavu/cams-mock/internal/stream"
 	"github.com/ontavu/cams-mock/internal/uuid"
 	"github.com/pion/rtp"
@@ -107,8 +109,8 @@ var profiles = []string{hd, sd, hevc, mjpeg}
 var cameras atomic.Int64
 
 // newSource makes a camera that plays a clip, with a tone unless its codec is
-// empty.
-func newSource(t testing.TB, clip *media.Clip, tone media.Codec) stream.Source {
+// empty. The activities in front of it are those of stream.NewPolicy.
+func newSource(t testing.TB, clip *media.Clip, tone media.Codec, activities ...string) stream.Source {
 	t.Helper()
 	source := stream.Source{Clip: clip}
 	spec := camera.Spec{
@@ -133,8 +135,32 @@ func newSource(t testing.TB, clip *media.Clip, tone media.Codec) stream.Source {
 	if source.Camera, err = camera.New(spec); err != nil {
 		t.Fatal(err)
 	}
+	source.Policy = stream.NewPolicy(t, activities...)
+	source.Events = events.New(source.Camera, source.Policy)
 	return source
 }
+
+// run runs a camera, and its events, until the end of the test.
+func run(t testing.TB, source stream.Source) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	var running sync.WaitGroup
+	running.Go(func() { source.Camera.Run(ctx) })
+	running.Go(func() { source.Events.Run(ctx) })
+	t.Cleanup(func() { cancel(); running.Wait() })
+}
+
+// setMetadata changes the configuration of the metadata of a camera.
+func setMetadata(t testing.TB, source stream.Source, change func(*camera.Metadata)) {
+	t.Helper()
+	config := source.Camera.MetadataConfigs()[0]
+	change(&config)
+	if err := source.Camera.SetMetadata(config); err != nil {
+		t.Error(err)
+	}
+}
+
+func withEvents(m *camera.Metadata) { m.Events = true }
 
 func modeOf(track *media.Track) camera.VideoMode {
 	mode := camera.VideoMode{Codec: camera.Codec(track.Codec), Width: track.Width, Height: track.Height,
@@ -669,8 +695,8 @@ func TestSound(t *testing.T) {
 				Offset: func(string) time.Duration { return -now },
 			}}, source)
 			v := watch(t, s.url(source, sd), byTCP)
-			if len(v.desc.Medias) != 2 || v.desc.Medias[1].Type != description.MediaTypeAudio {
-				t.Fatalf("medias %v, want a video and an audio", v.desc.Medias)
+			if len(v.desc.Medias) != 3 || v.desc.Medias[1].Type != description.MediaTypeAudio {
+				t.Fatalf("medias %v, want a video, an audio and the metadata", v.desc.Medias)
 			}
 			f := v.desc.Medias[1].Formats[0]
 			if f.PayloadType() != test.payloadType || f.ClockRate() != test.clock {
@@ -696,16 +722,16 @@ func TestSound(t *testing.T) {
 			if err := source.Camera.Detach(hd, camera.SlotAudioEncoder); err != nil {
 				t.Fatal(err)
 			}
-			if v := watch(t, s.url(source, hd), byTCP); len(v.desc.Medias) != 1 {
-				t.Errorf("medias %v without an audio encoder, want the video", v.desc.Medias)
+			if v := watch(t, s.url(source, hd), byTCP); len(v.desc.Medias) != 2 {
+				t.Errorf("medias %v without an audio encoder, want the video and the metadata", v.desc.Medias)
 			}
 		})
 	}
 	t.Run("none", func(t *testing.T) {
 		t.Parallel()
 		source := newSource(t, builtin(t, "bars"), "")
-		if v := watch(t, serve(t, open, source).url(source, sd), byTCP); len(v.desc.Medias) != 1 {
-			t.Errorf("medias %v, want the video", v.desc.Medias)
+		if v := watch(t, serve(t, open, source).url(source, sd), byTCP); len(v.desc.Medias) != 2 {
+			t.Errorf("medias %v, want the video and the metadata", v.desc.Medias)
 		}
 	})
 }
@@ -1867,7 +1893,7 @@ func TestChangeBetweenTwoSetups(t *testing.T) {
 // player left behind.
 func TestAllAtOnce(t *testing.T) {
 	t.Parallel()
-	source := newSource(t, builtin(t, "test"), media.PCMU)
+	source := newSource(t, builtin(t, "test"), media.PCMU, "vehicle 2s 1s")
 	s := serve(t, open, source)
 	name, address := source.Camera.Name(), s.url(source, sd)
 	describe := func(t *testing.T) { dial(t, s).do(base.StatusOK, base.Describe, address, nil) }
@@ -1907,6 +1933,10 @@ func TestAllAtOnce(t *testing.T) {
 					t.Error(err)
 				}
 			},
+			func(t *testing.T, i int) {
+				play(t)
+				setMetadata(t, source, func(m *camera.Metadata) { m.Analytics, m.Events = i%3 == 0, i%2 == 0 })
+			},
 		} {
 			t.Run(strconv.Itoa(i), func(t *testing.T) {
 				t.Parallel()
@@ -1921,6 +1951,223 @@ func TestAllAtOnce(t *testing.T) {
 		t.Error("a player is left")
 	}
 	watch(t, address, byTCP).next(1)
+}
+
+// document is the next whole one of a media.
+func (v *viewer) document(media int) *stream.Document {
+	v.t.Helper()
+	for {
+		var text strings.Builder
+		for {
+			p := v.next(media)
+			text.Write(p.Payload)
+			if p.Marker {
+				break
+			}
+		}
+		if strings.HasPrefix(text.String(), "<?xml ") { // the session may begin in the middle of one
+			return stream.ReadDocument(v.t, text.String())
+		}
+	}
+}
+
+func TestMetadata(t *testing.T) {
+	t.Parallel()
+	// Two vehicles at any time, each two seconds long, and one of them crosses each second.
+	source := newSource(t, builtin(t, "test"), media.PCMU, "vehicle 2s 1s")
+	setMetadata(t, source, withEvents)
+	run(t, source)
+	s := serve(t, open, source)
+	address := s.url(source, sd)
+	const media, format = "m=application 0 RTP/AVP 107\r\n", "a=rtpmap:107 vnd.onvif.metadata/90000\r\n"
+	sdp := func() string {
+		return string(dial(t, s).do(base.StatusOK, base.Describe, address, nil).Body)
+	}
+	if text := sdp(); strings.Count(text, media) != 1 || strings.Count(text, format) != 1 {
+		t.Errorf("the SDP has not the metadata once:\n%s", text)
+	}
+
+	for name, transport := range map[string]func(*gortsplib.Client){"UDP": byUDP, "TCP": byTCP} {
+		v := watch(t, address, transport)
+		if n := len(v.desc.Medias); n != 3 || v.desc.Medias[2].Type != description.MediaTypeApplication {
+			t.Fatalf("%s: medias %v, want a video, an audio and the metadata", name, v.desc.Medias)
+		}
+		left, crossed := map[string]float64{}, false // by the identifier of the object
+		for n := 0; !crossed; n++ {
+			if n == 20 { // four seconds of them
+				t.Fatalf("%s: no crossing in %d documents", name, n)
+			}
+			d := v.document(2)
+			if len(d.Frames) != 1 || len(d.Frames[0].Objects) != 2 {
+				t.Fatalf("%s: the document %+v, want one frame of two objects", name, d)
+			}
+			for _, o := range d.Frames[0].Objects {
+				if before, seen := left[o.ID]; o.Class != "Vehicle" || seen && o.Shape.Box.Left <= before {
+					t.Errorf("%s: the %s %s is at %v, after %v", name, o.Class, o.ID, o.Shape.Box.Left, before)
+				}
+				left[o.ID] = o.Shape.Box.Left
+			}
+			for _, e := range d.Events {
+				if e.Topic != "tns1:RuleEngine/LineDetector/Crossed" {
+					continue
+				}
+				crossed = true
+				if _, seen := left[e.Message.Message.Data[0].Value]; !seen {
+					t.Errorf("%s: the object %s crosses the line, of those seen at %v", name, e.Message.Message.Data[0].Value, left)
+				}
+			}
+		}
+		v.next(0)
+		v.next(1)
+		if name == "TCP" {
+			if err := source.Camera.Detach(sd, camera.SlotMetadata); err != nil {
+				t.Fatal(err)
+			}
+			v.ended()
+			if text := sdp(); strings.Contains(text, "application") {
+				t.Errorf("without a configuration, the SDP has the metadata:\n%s", text)
+			}
+			if err := source.Camera.Attach(sd, camera.SlotMetadata, "metadata"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		v.Close()
+	}
+	if text := sdp(); strings.Count(text, media) != 1 {
+		t.Errorf("with a configuration again, the SDP has not the metadata once:\n%s", text)
+	}
+}
+
+// Whoever comes is told the state of the properties, which nothing tells again until it
+// changes: the first viewer of a stream, and those who find it playing.
+func TestStateForEachViewer(t *testing.T) {
+	t.Parallel()
+	source := newSource(t, builtin(t, "test"), "", "vehicle 1h 1h") // for documents to come at their fastest
+	setMetadata(t, source, func(m *camera.Metadata) {
+		m.Events, m.Filter.Topics = true, []camera.Expression{{Dialect: events.DialectConcrete,
+			Text: "tns1:VideoSource/MotionAlarm", Prefixes: map[string]string{"tns1": ns.Topics}}}
+	})
+	run(t, source)
+	s := serve(t, open, source)
+	const most = 10 // documents, two seconds of them, before the one that is waited for
+	state := func(v *viewer) {
+		t.Helper()
+		for range most {
+			for _, e := range v.document(1).Events {
+				if m := e.Message.Message; e.Topic != "tns1:VideoSource/MotionAlarm" || m.Operation != "Initialized" ||
+					!slices.Equal(m.Data, []stream.Item{{Name: "State", Value: "true"}}) {
+					t.Fatalf("the event %+v, want the state of the motion", e)
+				}
+				return
+			}
+		}
+		t.Fatalf("no state in %d documents", most)
+	}
+	for range 10 {
+		v := watch(t, s.url(source, sd), byTCP)
+		state(v)
+		v.Close()
+		eventually(t, "no player left", func() bool { return !s.Playing(source.Camera.Name(), sd) })
+	}
+	first := watch(t, s.url(source, sd), byTCP)
+	state(first)
+	for range 10 {
+		v := watch(t, s.url(source, sd), byUDP)
+		state(v)
+		v.Close()
+	}
+
+	// A PLAY again is that of nobody who comes: some clients send it for the session to live.
+	r := dial(t, s)
+	address := s.url(source, hd)
+	r.setup(base.StatusOK, address, 1)
+	document := func() *stream.Document {
+		var p rtp.Packet
+		var text strings.Builder
+		for !p.Marker {
+			p = rtp.Packet{}
+			if err := p.Unmarshal(r.frame(2)); err != nil {
+				t.Fatal(err)
+			}
+			text.Write(p.Payload)
+		}
+		return stream.ReadDocument(t, text.String())
+	}
+	r.do(base.StatusOK, base.Play, address, nil)
+	// The state comes with the player, then with the synchronization point.
+	for n := 0; len(document().Events) == 0; n++ {
+		if n == most {
+			t.Fatalf("no state in %d documents", n)
+		}
+	}
+	for n := 0; len(document().Events) > 0; n++ {
+		if n == most {
+			t.Fatalf("the state in %d documents", n)
+		}
+	}
+	r.do(base.StatusOK, base.Play, address, nil)
+	for range 5 {
+		if d := document(); len(d.Events) != 0 {
+			t.Errorf("a second PLAY makes the events %+v", d.Events)
+		}
+	}
+}
+
+// A reboot, a change of the metadata, a synchronization point and the end of the server, all
+// at the moment that documents are made: nobody waits for another for ever.
+func TestMetadataAtOnce(t *testing.T) {
+	t.Parallel()
+	for _, reboots := range []bool{true, false} {
+		source := newSource(t, builtin(t, "test"), "", "vehicle 2s 2s", "digital-input 1s 2s")
+		setMetadata(t, source, withEvents)
+		run(t, source)
+		s := serve(t, open, source)
+		name := source.Camera.Name()
+		var viewers []*viewer
+		for _, profile := range profiles {
+			viewers = append(viewers, watch(t, s.url(source, profile), byTCP))
+		}
+		for _, v := range viewers {
+			v.document(1)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		var busy sync.WaitGroup
+		for i, do := range []func(i int){
+			func(i int) { s.Synchronize(name, profiles[i%len(profiles)]) },
+			func(i int) {
+				setMetadata(t, source, func(m *camera.Metadata) { m.Events, m.Name = i%3 != 0, strconv.Itoa(i) })
+			},
+			func(int) { source.Events.Watch(nil).Close() },
+		} {
+			busy.Go(func() {
+				for ; ctx.Err() == nil; i++ {
+					do(i)
+					time.Sleep(ms / 10) // the machine is that of other tests too
+				}
+			})
+		}
+		for _, v := range viewers {
+			v.document(1)
+		}
+		if reboots {
+			source.Camera.Reboot()
+			for _, v := range viewers {
+				v.ended()
+			}
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			s.Close()
+			cancel()
+			busy.Wait()
+		}()
+		select {
+		case <-done:
+		case <-time.After(2 * patience):
+			t.Fatalf("reboot %v: somebody waits for another", reboots)
+		}
+	}
 }
 
 // RFC 2326 section 10.5: PLAY may come again while playing.
@@ -1999,21 +2246,23 @@ func TestSenderReport(t *testing.T) {
 	t.Parallel()
 	source := newSource(t, builtin(t, "test"), "")
 	s := serve(t, open, source)
-	r := dial(t, s)
-	r.setup(base.StatusOK, s.url(source, mjpeg), 0)
-	r.do(base.StatusOK, base.Play, s.url(source, mjpeg), nil)
-	report := r.frame(1)
-	if len(report) < 20 || report[1] != 200 {
-		t.Fatalf("% x is not a sender report", report)
-	}
-	const from1900 = 2208988800
-	seconds, rest := binary.BigEndian.Uint32(report[8:]), binary.BigEndian.Uint32(report[12:])
-	when := time.Unix(int64(seconds)-from1900, int64(uint64(rest)*uint64(time.Second)>>32))
-	if ago := time.Since(when); ago < 0 || ago > patience {
-		t.Errorf("the report is of %v ago", ago)
-	}
-	if off := int32(binary.BigEndian.Uint32(report[16:]) - ticks(sinceEpoch(when))); off < -90 || off > 90 {
-		t.Errorf("the report ties its time to a timestamp %d ticks off", off)
+	for track, name := range []string{"the picture", "the metadata"} {
+		r := dial(t, s)
+		r.setup(base.StatusOK, s.url(source, mjpeg), track)
+		r.do(base.StatusOK, base.Play, s.url(source, mjpeg), nil)
+		report := r.frame(2*track + 1)
+		if len(report) < 20 || report[1] != 200 {
+			t.Fatalf("%s: % x is not a sender report", name, report)
+		}
+		const from1900 = 2208988800
+		seconds, rest := binary.BigEndian.Uint32(report[8:]), binary.BigEndian.Uint32(report[12:])
+		when := time.Unix(int64(seconds)-from1900, int64(uint64(rest)*uint64(time.Second)>>32))
+		if ago := time.Since(when); ago < 0 || ago > patience {
+			t.Errorf("%s: the report is of %v ago", name, ago)
+		}
+		if off := int32(binary.BigEndian.Uint32(report[16:]) - ticks(sinceEpoch(when))); off < -90 || off > 90 {
+			t.Errorf("%s: the report ties its time to a timestamp %d ticks off", name, off)
+		}
 	}
 }
 
@@ -2115,8 +2364,10 @@ func TestNewRefuses(t *testing.T) {
 		{"another width", "127.0.0.1", []stream.Source{{Camera: silent.Camera, Clip: &narrow}}, "H264 1280x720"},
 		{"another height", "127.0.0.1", []stream.Source{{Camera: silent.Camera, Clip: &low}}, "H264 1280x720"},
 		{"no tone", "127.0.0.1", []stream.Source{{Camera: good.Camera, Clip: clip}}, "PCMU"},
-		{"a tone for a silent camera", "127.0.0.1", []stream.Source{{silent.Camera, clip, tone}}, "PCMA"},
-		{"another tone", "127.0.0.1", []stream.Source{{good.Camera, clip, tone}}, "PCMA"},
+		{"a tone for a silent camera", "127.0.0.1", []stream.Source{{Camera: silent.Camera, Clip: clip, Tone: tone}}, "PCMA"},
+		{"another tone", "127.0.0.1", []stream.Source{{Camera: good.Camera, Clip: clip, Tone: tone}}, "PCMA"},
+		{"no policy", "127.0.0.1", []stream.Source{{Camera: silent.Camera, Clip: clip, Events: silent.Events}}, "metadata"},
+		{"no events", "127.0.0.1", []stream.Source{{Camera: silent.Camera, Clip: clip, Policy: silent.Policy}}, "metadata"},
 	} {
 		_, err := stream.New(stream.Options{Host: test.host, RTSPPort: 8554, RTPPort: 8000}, test.sources)
 		if !errors.Is(err, stream.ErrBadSetting) || !strings.Contains(err.Error(), test.says) {

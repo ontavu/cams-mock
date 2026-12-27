@@ -41,10 +41,11 @@ type Activity struct {
 // Crossing is when the object is halfway, on the line in the middle of the frame.
 func (a Activity) Crossing() time.Time { return a.Start.Add(a.End.Sub(a.Start) / 2) }
 
-// Box is where the object is, in the frame of ONVIF: from -1 to 1, to the right
-// and upwards, so that top is over bottom. It goes from the left side to the right
-// one at an even speed, and is always whole within the frame. Out of the time of
-// the activity, it is where it was then. A kind without object has four zeros.
+// Box is where the object is, in the frame of ONVIF, Analytics section 5.1.2.2: from
+// -1 to 1, to the right and upwards, so that top is over bottom. It goes from the left
+// side to the right one at an even speed, and is always whole within the frame. Out of
+// the time of the activity, it is where it was then. A kind without object has four
+// zeros.
 func (a Activity) Box(at time.Time) (left, top, right, bottom float64) {
 	const ground = -0.5
 	var width, height float64

@@ -49,7 +49,7 @@ func (s *service) metadata() kind[camera.Metadata] {
 			return m
 		},
 		options: metadataOptions,
-		change:  changeMetadata,
+		change:  s.changeMetadata,
 		save:    s.cam.SetMetadata,
 	}
 }
@@ -63,9 +63,9 @@ func metadataOptions() any {
 }
 
 // changeMetadata wants the events when there is an element Events, those of its filter if it
-// has one, and none without, Media 5.23.31. Whether the filter means something is not
-// looked at here.
-func changeMetadata(c *camera.Metadata, in *sent) {
+// has one, and none without, Media 5.23.31. A filter that the stream could not honour is
+// refused.
+func (s *service) changeMetadata(c *camera.Metadata, in *sent) {
 	c.Name = in.text("Name")
 	c.SessionTimeout = in.duration("SessionTimeout")
 	// Not passed over, as what is unknown is: the client would go on to inflate the stream.
@@ -80,11 +80,14 @@ func changeMetadata(c *camera.Metadata, in *sent) {
 
 	c.Events = in.has("Events")
 	c.Filter, err = filter.Read(in.FindElement("Events/Filter"))
+	if err == nil {
+		err = s.checkFilter(c.Filter)
+	}
 	var unknown *filter.Unknown
 	if errors.As(err, &unknown) {
 		in.refuse("%s", unknown.Fault.Reason)
 	} else if err != nil {
-		in.fail(err)
+		in.refuse("the filter of the events: %v", err)
 	}
 
 	if !in.has("PTZStatus") {

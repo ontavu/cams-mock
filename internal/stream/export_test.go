@@ -18,13 +18,91 @@ package stream
 import (
 	"bytes"
 	"encoding/json"
+	"encoding/xml"
+	"fmt"
 	"net"
 	"slices"
+	"strings"
 	"sync"
+	"testing"
 	"time"
 
 	"github.com/bluenviron/gortsplib/v5/pkg/base"
+	"github.com/ontavu/cams-mock/internal/scene"
 )
+
+// NewPolicy makes one of activities that go by a beat, each written "kind lasts every".
+func NewPolicy(t testing.TB, activities ...string) *scene.Policy {
+	t.Helper()
+	all := []string{}
+	for _, a := range activities {
+		words := strings.Fields(a)
+		all = append(all, fmt.Sprintf(`{"kind":%q,"lasts":%q,"when":[{"every":%q}]}`, words[0], words[1], words[2]))
+	}
+	p, err := scene.Parse("lab", json.RawMessage(`{"activities":[`+strings.Join(all, ",")+`]}`), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// Document is a tt:MetadataStream as a client reads it, which goes by the namespaces and
+// not by their prefixes.
+type Document struct {
+	XMLName xml.Name `xml:"http://www.onvif.org/ver10/schema MetadataStream"`
+	Frames  []Frame  `xml:"http://www.onvif.org/ver10/schema VideoAnalytics>Frame"`
+	Event   struct {
+		Messages []Event `xml:"http://docs.oasis-open.org/wsn/b-2 NotificationMessage"`
+	} `xml:"http://www.onvif.org/ver10/schema Event"`
+
+	Events []Event `xml:"-"` // those of Event
+}
+
+// Frame is a tt:Frame.
+type Frame struct {
+	Time    string `xml:"UtcTime,attr"`
+	Objects []struct {
+		ID    string `xml:"ObjectId,attr"`
+		Shape struct {
+			Box struct {
+				Left   float64 `xml:"left,attr"`
+				Top    float64 `xml:"top,attr"`
+				Right  float64 `xml:"right,attr"`
+				Bottom float64 `xml:"bottom,attr"`
+			} `xml:"http://www.onvif.org/ver10/schema BoundingBox"`
+		} `xml:"http://www.onvif.org/ver10/schema Appearance>Shape"`
+		Class string `xml:"http://www.onvif.org/ver10/schema Appearance>Class>Type"`
+	} `xml:"http://www.onvif.org/ver10/schema Object"`
+}
+
+// Event is a wsnt:NotificationMessage.
+type Event struct {
+	Topic   string `xml:"http://docs.oasis-open.org/wsn/b-2 Topic"`
+	Message struct {
+		Message struct {
+			Time      time.Time `xml:"UtcTime,attr"`
+			Operation string    `xml:"PropertyOperation,attr"`
+			Data      []Item    `xml:"http://www.onvif.org/ver10/schema Data>SimpleItem"`
+		} `xml:"http://www.onvif.org/ver10/schema Message"`
+	} `xml:"http://docs.oasis-open.org/wsn/b-2 Message"`
+}
+
+// Item is a tt:SimpleItem.
+type Item struct {
+	Name  string `xml:"Name,attr"`
+	Value string `xml:"Value,attr"`
+}
+
+// ReadDocument reads a whole document.
+func ReadDocument(t testing.TB, text string) *Document {
+	t.Helper()
+	d := &Document{}
+	if err := xml.Unmarshal([]byte(text), d); err != nil {
+		t.Fatalf("%v, in %s", err, text)
+	}
+	d.Events = d.Event.Messages
+	return d
+}
 
 // Log is what utils.Logger writes, since TestMain.
 var Log Lines

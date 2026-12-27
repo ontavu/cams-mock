@@ -162,9 +162,9 @@ func at(position, when time.Duration) func(time.Duration) time.Duration {
 }
 
 // newTestTrack makes a track that is at a position of its loop at epoch.
-func newTestTrack(t testing.TB, clip, picture *media.Track, position time.Duration) *track {
+func newTestTrack(t testing.TB, clip *media.Track, position time.Duration) *track {
 	t.Helper()
-	track, err := newTrack(clip, picture, at(position, epoch))
+	track, err := newTrack(clip, nil, at(position, epoch))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -196,7 +196,7 @@ func each(interval time.Duration, n int) []time.Duration {
 func TestTimestampsWithinAFrame(t *testing.T) {
 	long := retimed(builtin(t, "", media.PCMU), time.Second, 0)
 	long.Frames[0].Size *= 20
-	track := newTestTrack(t, long, nil, 0)
+	track := newTestTrack(t, long, 0)
 	packets, err := track.take()
 	if err != nil {
 		t.Fatal(err)
@@ -224,7 +224,7 @@ func TestTimestampsAreWhole(t *testing.T) {
 	clip := retimed(builtin(t, "", media.AAC), 3*time.Second, times...)
 	config := *clip.AAC
 	config.SampleRate, clip.AAC = 44100, &config
-	track := newTestTrack(t, clip, nil, 0)
+	track := newTestTrack(t, clip, 0)
 	var last uint32
 	for i := range times {
 		packets, err := track.take()
@@ -254,7 +254,7 @@ func TestTimestamps(t *testing.T) {
 	} {
 		t.Run(string(test.codec), func(t *testing.T) {
 			clip := builtin(t, "test", test.codec)
-			track := newTestTrack(t, clip, nil, clip.Length-time.Second)
+			track := newTestTrack(t, clip, clip.Length-time.Second)
 			if int64(track.rate) != test.rate {
 				t.Fatalf("clock rate %d, want %d", track.rate, test.rate)
 			}
@@ -299,7 +299,7 @@ func TestTimestamps(t *testing.T) {
 func TestTimestampsNeverGoBack(t *testing.T) {
 	const tick = time.Second / 8000
 	clip := retimed(builtin(t, "", media.PCMU), 100*tick+tick*7/10, 0, 100*tick+tick*6/10)
-	track := newTestTrack(t, clip, nil, 0)
+	track := newTestTrack(t, clip, 0)
 	last := uint32(0)
 	for i := range 100 {
 		packets, err := track.take()
@@ -358,7 +358,11 @@ func TestPositions(t *testing.T) {
 		{"shows a silence", short, pictures, 50 * ms, show, []time.Duration{50 * ms, 70 * ms}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			track, err := newTrack(test.clip, test.picture, at(test.position, epoch))
+			var picture *track
+			if test.picture != nil {
+				picture = newTestTrack(t, test.picture, test.position)
+			}
+			track, err := newTrack(test.clip, picture, at(test.position, epoch))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -407,16 +411,25 @@ func (r *recorder) take() []written {
 	return all
 }
 
-// of gives the packets of one track.
-func of(all []written, t *track) []written {
-	return slices.DeleteFunc(slices.Clone(all), func(w written) bool { return w.media != t.media })
+// of gives the packets of one media, that of a track.
+func of(all []written, media *description.Media) []written {
+	return slices.DeleteFunc(slices.Clone(all), func(w written) bool { return w.media != media })
+}
+
+// asked is tracks as a player has them.
+func asked[T played](tracks []T) []played {
+	var all []played
+	for _, t := range tracks {
+		all = append(all, t)
+	}
+	return all
 }
 
 // play starts a player of tracks that are at a position of their loop now, in a
 // bubble of synctest, and stops it at the end of the test.
 func play(t testing.TB, out writer, tracks ...*track) *player {
 	t.Helper()
-	p := startPlayer(nil, clock{time.Now()}, out, tracks, &tally{}, func(err error) {
+	p := startPlayer(nil, clock{time.Now()}, out, asked(tracks), &tally{}, func(err error) {
 		t.Errorf("the player failed: %v", err)
 	})
 	t.Cleanup(p.stop)
@@ -479,7 +492,7 @@ func TestPlayerPace(t *testing.T) {
 		time.Sleep(2*time.Second + ms/2)
 		all := out.take()
 		for i, test := range []struct{ first, every time.Duration }{{25 * ms, 40 * ms}, {5 * ms, 20 * ms}} {
-			packets := of(all, tracks[i])
+			packets := of(all, tracks[i].media)
 			checkNumbers(t, packets)
 			var frames []time.Duration
 			for j, w := range packets {
@@ -521,7 +534,7 @@ func TestPlayerAfterPause(t *testing.T) {
 			all := out.take()
 			checkBursts(t, all)
 			for i, lasts := range []time.Duration{40 * ms, 20 * ms} {
-				packets := of(all, tracks[i])
+				packets := of(all, tracks[i].media)
 				checkNumbers(t, packets)
 				// The frames that were due after the pause began.
 				late := slices.DeleteFunc(packets, func(w written) bool { return !w.ntp.After(paused) })
@@ -557,7 +570,7 @@ func TestPlayerCatchesUp(t *testing.T) {
 		all := out.take()
 		checkBursts(t, all)
 		for i, step := range []uint32{3600, 160} {
-			packets := of(all, tracks[i])
+			packets := of(all, tracks[i].media)
 			checkNumbers(t, packets)
 			for j, w := range packets[1:] {
 				if d := w.Timestamp - packets[j].Timestamp; d != 0 && d != step {
@@ -647,7 +660,7 @@ func whole(t *track) *track {
 func frames(t testing.TB, all []written, track *track) []int {
 	t.Helper()
 	var numbers []int
-	for _, w := range of(all, track) {
+	for _, w := range of(all, track.media) {
 		i := slices.IndexFunc(track.frames, func(f media.Frame) bool {
 			return &track.clip.Payload(slices.Index(track.frames, f))[0] == &w.Payload[0]
 		})
@@ -666,7 +679,7 @@ func TestPlayerJumpsToAKeyFrame(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			own, err := newTrack(tone, pictures, at(position, now)) // as if it came with the clip
+			own, err := newTrack(tone, picture, at(position, now)) // as if it came with the clip
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -708,9 +721,9 @@ func TestPlayerJumpsToAKeyFrame(t *testing.T) {
 				if got := frames(t, all, tracks[i]); !slices.Equal(got, want) {
 					t.Errorf("%s: track %d wrote the frames %v, want %v", test.name, i, got, want)
 				}
-				checkNumbers(t, of(all, tracks[i]))
+				checkNumbers(t, of(all, tracks[i].media))
 			}
-			if first := of(all, tracks[0])[0].at.Sub(began); first != 30*ms {
+			if first := of(all, tracks[0].media)[0].at.Sub(began); first != 30*ms {
 				t.Errorf("%s: the first picture came after %v, want %v", test.name, first, 30*ms)
 			}
 		}
@@ -727,7 +740,7 @@ func TestPlayersOfOneStream(t *testing.T) {
 		clock := clock{time.Now()}
 		var last *player
 		for range 50 {
-			next := startPlayer(last, clock, out, tracks, &tally{}, func(err error) { t.Error(err) })
+			next := startPlayer(last, clock, out, asked(tracks), &tally{}, func(err error) { t.Error(err) })
 			time.Sleep(33 * ms)
 			// The next one is started while this one ends.
 			go next.stop()
@@ -749,7 +762,7 @@ func TestPlayerOfTheNextViewer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := &Server{clock: clock{time.Now()}, cameras: map[string]*source{}}
 		src := &source{losses: tally{camera: "next"}}
-		st := &stream{tracks: tracksAt(t, ms, picture), viewers: map[*viewer]bool{}}
+		st := &stream{tracks: asked(tracksAt(t, ms, picture)), viewers: map[*viewer]bool{}}
 		var spec camera.Spec // the camera is there for its name in the log
 		spec.Name, spec.Host, spec.HTTPPort, spec.RTSPPort = "next", "127.0.0.1", 8081, 8554
 		spec.UUID = "0f0e0d0c-0b0a-4908-8706-3f12abcdef01"
@@ -841,7 +854,7 @@ func TestPlayerFails(t *testing.T) {
 	} {
 		synctest.Test(t, func(t *testing.T) {
 			failed := make(chan error, 1)
-			p := startPlayer(nil, clock{time.Now()}, &recorder{slow: test.slow}, tracksAt(t, 0, test.clip),
+			p := startPlayer(nil, clock{time.Now()}, &recorder{slow: test.slow}, asked(tracksAt(t, 0, test.clip)),
 				&tally{}, func(err error) { failed <- err })
 			if err := <-failed; err.Error() != test.want {
 				t.Errorf("%s: error %q, want %q", test.name, err, test.want)

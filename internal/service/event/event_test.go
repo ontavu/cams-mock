@@ -582,7 +582,8 @@ func TestOffered(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				l := start(t, "steady", func(spec *camera.Spec) { spec.Host, spec.HTTPPort = at.host, at.port })
 				server := servicetest.Serve(t, l.cam, append(l.services,
-					device.New(l.cam, media.Offered(), event.Offered()), media.New(l.cam, noStreams{}))...)
+					device.New(l.cam, media.Offered(), event.Offered()),
+					media.New(l.cam, noStreams{}, func(camera.FilterSpec) error { return nil }))...)
 				asked := func(operation string) *servicetest.Reply {
 					return server.Post(t, "", "/onvif/device_service", operation)
 				}
