@@ -241,6 +241,18 @@ func TestDiscovery(t *testing.T) {
 	}
 }
 
+// sourcesOf makes the cameras of a configuration, without a server or a port.
+func sourcesOf(t *testing.T, cfg *config.Config) (sources []stream.Source) {
+	t.Helper()
+	for i := range cfg.Cameras {
+		one := *cfg
+		one.Cameras = cfg.Cameras[i : i+1]
+		src, _ := source(t, &one)
+		sources = append(sources, src)
+	}
+	return sources
+}
+
 // What a client changes of a camera is announced, and the end of each.
 func TestAnnouncements(t *testing.T) {
 	l := listen(t)
@@ -358,6 +370,107 @@ func TestAnnouncements_Restart(t *testing.T) {
 	})
 }
 
+// A camera that is rebooting does not answer a Probe.
+func TestDiscovery_Rebooting(t *testing.T) {
+	l := listen(t)
+	sources := sourcesOf(t, configure(t, "", ownName()+",count=2"))
+	ours := "onvif://www.onvif.org/location/" + string(uuid.V4()) // of these two alone
+	for _, s := range sources {
+		if err := s.Camera.AddScopes([]string{ours}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	responder := newResponder(l.lo, sources)
+	ctx, stop := context.WithCancel(t.Context())
+	ended := make(chan error, 1)
+	go func() { ended <- responder.Run(ctx) }()
+	defer func() {
+		stop()
+		if err := <-ended; err != nil {
+			t.Error(err)
+		}
+	}()
+	for _, s := range sources {
+		l.hears(t, s.Camera.UUID(), hello("2", s.Camera.ServiceURL("device_service")))
+	}
+
+	sources[0].Camera.Reboot() // for good: nothing runs it, to bring it back
+	found, err := wsd.Discover(t.Context(), l.lo.Name, wsd.ProbeOptions{
+		Attempts: 1, Timeout: wsd.MatchTimeout, Scopes: []string{ours}})
+	if err != nil || len(found) != 1 || found[0].UUID != sources[1].Camera.UUID().URN() {
+		t.Errorf("a Probe finds %v, %v: want the camera that is up alone", found, err)
+	}
+}
+
+// A camera that reboots says Bye, once, though its scopes change just as it goes.
+func TestAnnouncements_RebootAndChange(t *testing.T) {
+	l := listen(t)
+	// With one processor, Run does not look at what it is asked for until the camera has
+	// changed: the worst that can happen, every time.
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	sources := sourcesOf(t, configure(t, "", ownName()+",count=32"))
+	responder := newResponder(l.lo, sources)
+	for _, s := range sources {
+		// It is told after the responder, which has just been asked for a Bye.
+		s.Camera.OnChange(func(change camera.Change) {
+			if change.Kind != camera.WentDown {
+				return
+			}
+			if err := s.Camera.AddScopes([]string{"onvif://www.onvif.org/location/hall"}); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	ctx, stop := context.WithCancel(t.Context())
+	ended := make(chan error, 1)
+	go func() { ended <- responder.Run(ctx) }()
+	end := sync.OnceFunc(func() {
+		stop()
+		if err := <-ended; err != nil {
+			t.Error(err)
+		}
+	})
+	defer end()
+	up := func(s stream.Source) string { return hello("1", s.Camera.ServiceURL("device_service")) }
+	for _, s := range sources {
+		l.hears(t, s.Camera.UUID(), up(s))
+	}
+
+	// The cameras run in a bubble, as that of TestAnnouncements_Restart does: none is back
+	// while the test waits for the Byes, outside of it.
+	heard := make(chan error, 1)
+	go func() {
+		for _, s := range sources {
+			if err := l.await(s.Camera.UUID(), up(s), bye); err != nil {
+				heard <- err
+				return
+			}
+		}
+		heard <- nil
+	}()
+	synctest.Test(t, func(t *testing.T) {
+		var running sync.WaitGroup
+		for _, s := range sources {
+			running.Go(func() { s.Camera.Run(t.Context()) })
+		}
+		t.Cleanup(running.Wait)
+		for _, s := range sources {
+			s.Camera.Reboot()
+		}
+		if err := <-heard; err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	end()
+	if err := l.settle(patience); err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range sources {
+		l.hears(t, s.Camera.UUID(), up(s), bye)
+	}
+}
+
 // Discovery that cannot go on ends the program, as a server does.
 func TestDiscoveryFails(t *testing.T) {
 	cfg := configure(t, "", "lab,count=2")
@@ -374,7 +487,38 @@ func TestDiscoveryFails(t *testing.T) {
 		if !errors.Is(err, discovery.ErrNoSocket) {
 			t.Fatalf("run gives %v", err)
 		}
-		says(t, err, "gone0")
+		says(t, err, "gone0", "3702/udp", "may hold")
+		allFree(t, cfg)
+		return
+	}
+	t.Fatalf("one of the ports was taken, %d times", draws)
+}
+
+// Another part that fails while discovery runs ends the program: discovery ends with it.
+func TestDiscoveryEndsWithTheRest(t *testing.T) {
+	l := listen(t)
+	cfg := configure(t, "", ownName()+",count=2")
+	before, full := runtime.NumGoroutine(), errors.New("no space left")
+	ctx, stop := context.WithTimeout(t.Context(), patience)
+	defer stop()
+	// The lines, written once all is started, cannot be: but only after a Hello is heard.
+	out := writer(func([]byte) (int, error) {
+		eventually(t, "a Hello", func() bool { return len(l.saidBy(cfg.Cameras[0].UUID)) > 0 })
+		return 0, full
+	})
+	for range draws {
+		draw(cfg)
+		err := play(ctx, cfg, "127.0.0.1", l.lo, out)
+		noneLeft(t, before)
+		if errors.Is(err, syscall.EADDRINUSE) {
+			continue
+		}
+		if ctx.Err() != nil {
+			t.Fatal("it went on until the test told it to stop")
+		}
+		if !errors.Is(err, full) {
+			t.Fatalf("run gives %v", err)
+		}
 		allFree(t, cfg)
 		return
 	}

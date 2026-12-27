@@ -597,6 +597,8 @@ func TestHelloAndBye(t *testing.T) {
 	}
 	hide := func(b *bench, c []*camera) { c[0].set(func(c *camera) { c.hidden = true }) }
 	show := func(b *bench, c []*camera) { c[0].set(func(c *camera) { c.hidden = false }) }
+	// The camera is down, and Bye has not been called yet.
+	drop := func(b *bench, c []*camera) { c[0].set(func(c *camera) { c.down = true }) }
 	for _, tc := range []struct {
 		name  string
 		steps []step
@@ -623,6 +625,15 @@ func TestHelloAndBye(t *testing.T) {
 		// Its Hello left before it was hidden, and no Bye since.
 		{"Bye of a camera hidden for a while", []step{{0, hide}, {0, sayBye}, {1000 * ms, show}, {2000 * ms, sayBye}},
 			"Bye at 2000, Bye at 2250"},
+		{"a change of a camera that is down, before Bye is called", []step{{0, drop}, {100 * ms, rescope}, {200 * ms, sayBye}},
+			"Bye at 100, Bye at 350"},
+		{"a change after the first copy of a Bye", []step{{0, fall}, {100 * ms, rescope}}, "Bye at 0, Bye at 250"},
+		{"a change after both copies of a Bye", []step{{0, fall}, {1000 * ms, rescope}}, "Bye at 0, Bye at 250"},
+		{"a change during a reboot", []step{{0, fall}, {100 * ms, rescope}, {5000 * ms, rise}},
+			"Bye at 0, Bye at 250, Hello v2 at 5200, Hello v2 at 5450"},
+		// Its Hello left before it was hidden, and no Bye since.
+		{"a camera that is discoverable again while it is down", []step{{0, hide}, {0, fall}, {1000 * ms, show}, {1000 * ms, sayHello}},
+			"Bye at 1000, Bye at 1250"},
 		{"a target of no camera", []step{{0, func(b *bench, _ []*camera) {
 			b.Hello(newCameras(1)[0])
 			b.Bye(newCameras(1)[0])
@@ -752,8 +763,9 @@ func TestBye_OfADueHello(t *testing.T) {
 	})
 }
 
-// Of a Bye and a Hello that Run has not looked at yet, the last counts. A socket that takes
-// nothing holds it up: it could look between the two calls, and be right to say both.
+// Of a Bye and a Hello that Run has not looked at yet, the last counts, for a camera that is
+// up. A socket that takes nothing holds it up: it could look between the two calls, and be
+// right to say both.
 func TestHello_RightAfterABye(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cameras := newCameras(2)
@@ -769,6 +781,78 @@ func TestHello_RightAfterABye(t *testing.T) {
 		// The first copy of the first camera's found no room.
 		if got, want := said(t, cameras, b.out(0).take()), "Hello 2, Hello 1, Hello 2"; got != want {
 			t.Errorf("they said %q, want %q", got, want)
+		}
+		b.stop()
+	})
+}
+
+// A camera that goes down says so, though something of it changes just then: the Hello
+// that is asked for does not take the place of the Bye, to be dropped itself.
+func TestHello_WhenTheByeHasNotLeft(t *testing.T) {
+	// The third camera goes down. The first holds Run up, in a socket that takes nothing.
+	for _, tc := range []struct {
+		name  string
+		waits bool // the Bye waits among the announcements, behind that of the second camera
+		want  string
+	}{
+		{"both calls between two looks", false, "Bye 3, Hello 1, Bye 3"},
+		{"the Bye waits already", true, "Bye 3, Hello 1, Bye 2, Bye 3"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cameras := newCameras(3)
+				b := newBench(t, cameras, setup{draw: fixed(200 * ms)})
+				b.startQuiet()
+				stuck := func(on bool) { b.out(0).set(func(s *socket) { s.stuck = on }) }
+				goDown := func(c *camera) {
+					c.set(func(c *camera) { c.down = true })
+					b.Bye(c)
+				}
+				b.Hello(cameras[0])
+				stuck(true)
+				time.Sleep(200*ms + sendTime/2) // it waits for room
+				if tc.waits {
+					goDown(cameras[1])
+					goDown(cameras[2])
+					time.Sleep(sendTime) // and now the Bye of the second does
+					stuck(false)
+				} else {
+					stuck(false)
+					goDown(cameras[2])
+				}
+				b.Hello(cameras[2])
+				time.Sleep(time.Minute)
+				// The copy that waited for room is lost.
+				if got := said(t, cameras, b.out(0).take()); got != tc.want {
+					t.Errorf("they said %q, want %q", got, tc.want)
+				}
+				b.stop()
+			})
+		})
+	}
+}
+
+// A camera that has been down from the start has said no Hello, and says no Bye, whatever is
+// asked of it meanwhile. It says Hello once it is up.
+func TestHello_OfACameraThatWasNeverUp(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cameras := newCameras(1)
+		cameras[0].down = true
+		b := newBench(t, cameras, setup{draw: fixed(200 * ms)})
+		b.start()
+		for _, call := range []func(Target){b.Hello, b.Bye, b.Hello} {
+			time.Sleep(time.Second)
+			call(cameras[0])
+		}
+		time.Sleep(time.Minute)
+		if got := said(t, cameras, b.out(0).take()); got != "" {
+			t.Errorf("while down, it said %q, want nothing", got)
+		}
+		cameras[0].set(func(c *camera) { c.down = false })
+		b.Hello(cameras[0])
+		time.Sleep(time.Minute)
+		if got, want := said(t, cameras, b.out(0).take()), "Hello 1, Hello 1"; got != want {
+			t.Errorf("once up, it said %q, want %q", got, want)
 		}
 		b.stop()
 	})

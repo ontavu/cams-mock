@@ -123,7 +123,7 @@ func play(ctx context.Context, cfg *config.Config, host string, iface *net.Inter
 		responder := newResponder(iface, sources)
 		parts.Run(func(ctx context.Context) {
 			if err := responder.Run(ctx); err != nil { // it ends once the Byes have left
-				fail(err)
+				fail(fmt.Errorf("%w: want the port 3702/udp, which another program may hold for itself", err))
 			}
 		})
 	}

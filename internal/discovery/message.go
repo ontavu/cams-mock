@@ -299,12 +299,17 @@ func compose(k kind, t Target, relatesTo string, id uuid.UUID, seq sequence) ([]
 	if k == bye {
 		e.Body.Bye = &about
 	} else {
+		// The version is read first. A change in between then leaves the message with a
+		// version older than what it tells, and the Hello that follows, with a higher one,
+		// has a client ask again. Read last, the new version would go with the old scopes,
+		// and a client that goes by the version would keep them.
+		version := t.MetadataVersion()
 		all := &service{
 			endpoint:        about,
 			Types:           types,
 			Scopes:          strings.Join(t.ScopeURIs(), " "),
 			XAddrs:          t.XAddr(),
-			MetadataVersion: t.MetadataVersion(),
+			MetadataVersion: version,
 		}
 		switch k {
 		case hello:

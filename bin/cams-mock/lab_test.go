@@ -188,7 +188,7 @@ func portsOf(cfg *config.Config) (all []port) {
 }
 
 // allFree fails the test unless a configuration's ports are all free, but for those that are
-// given.
+// given. Another run on this machine may have one for a moment: it is tried again for a while.
 func allFree(t testing.TB, cfg *config.Config, but ...port) {
 	t.Helper()
 	for _, p := range portsOf(cfg) {
@@ -196,6 +196,9 @@ func allFree(t testing.TB, cfg *config.Config, but ...port) {
 			continue
 		}
 		free, err := p.take()
+		for end := time.Now().Add(patience); err != nil && time.Now().Before(end); free, err = p.take() {
+			time.Sleep(time.Millisecond)
+		}
 		if err != nil {
 			t.Errorf("a port is not free again: %v", err)
 			continue

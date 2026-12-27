@@ -396,6 +396,43 @@ func TestCompose(t *testing.T) {
 	}
 }
 
+// changing is a camera whose scopes and address change while it is read, its metadata
+// version with them, after that many readings.
+type changing struct {
+	*camera
+	after, readings int
+}
+
+func (c *changing) read() {
+	if c.readings++; c.readings == c.after {
+		c.set(func(c *camera) {
+			c.version, c.scopes, c.xaddr = 2, []string{"onvif://www.onvif.org/name/2"}, "http://192.0.2.2/"
+		})
+	}
+}
+
+func (c *changing) ScopeURIs() []string     { defer c.read(); return c.camera.ScopeURIs() }
+func (c *changing) XAddr() string           { defer c.read(); return c.camera.XAddr() }
+func (c *changing) MetadataVersion() uint32 { defer c.read(); return c.camera.MetadataVersion() }
+
+// A message never says a newer version than what it tells: a client that goes by the
+// version would keep the old scopes, or the old address, for good.
+func TestCompose_ChangeMeanwhile(t *testing.T) {
+	for after := 1; after <= 2; after++ {
+		c := &changing{after: after, camera: &camera{id: cameraID, xaddr: "http://192.0.2.1/", version: 1,
+			scopes: []string{"onvif://www.onvif.org/name/1"}}}
+		data, err := compose(hello, c, "", answerID, sequence{InstanceID: 1, MessageNumber: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := read(t, []packet{{data: string(data)}})[0]
+		old := m.scopes == "onvif://www.onvif.org/name/1" || m.xaddr == "http://192.0.2.1/"
+		if m.version == 2 && old {
+			t.Errorf("a change after %d readings: version %d, scopes %s, address %s", after, m.version, m.scopes, m.xaddr)
+		}
+	}
+}
+
 // The answers of 32 cameras wait together in the socket of a client that does not
 // read yet. That of Linux keeps 92 datagrams of 1400 bytes, and fewer of more.
 func TestCompose_Size(t *testing.T) {

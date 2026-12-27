@@ -157,7 +157,9 @@ func newResponder(iface *net.Interface, targets []Target, open []func() (family,
 // Hello announces a camera, or what has changed of it. It may be called by any
 // goroutine, at any time, and does not wait: Run sends the message within half a
 // second, and it says what the camera is then. Of the calls that nothing has come of
-// yet, the last one for each camera counts. Those before Run add nothing to it.
+// yet, the last one for each camera counts. But a camera that is down when Run takes
+// the call has no Hello to say, and the call then counts as one of Bye. Those before
+// Run add nothing to it.
 func (r *Responder) Hello(t Target) { r.want(t, hello) }
 
 // Bye takes leave of a camera that goes down, unless no Hello of it has left. It is
@@ -391,7 +393,14 @@ func (s *session) collect() {
 
 // announce makes a Hello or a Bye wait for its time, in place of the one that
 // waits for the same target.
+//
+// A Hello of a camera that is down is a Bye. Something of it may change just as it goes
+// down: a Hello would then take the place of a Bye that has not left, and be dropped
+// itself, for a camera that is down says none. It would go without a word.
 func (s *session) announce(target int, k kind) {
+	if k == hello && s.targets[target].Down() {
+		k = bye
+	}
 	if i := slices.IndexFunc(s.announcements, func(m message) bool { return m.target == target }); i >= 0 {
 		// A Hello that has not left will say what there is to say, and any Bye does.
 		if m := s.announcements[i]; m.kind == k && (k == bye || m.data == nil) {

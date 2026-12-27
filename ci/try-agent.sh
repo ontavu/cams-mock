@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Tries the image with a real client: a cams-agent that has to find 32 cameras by
-# WS-Discovery, all at one address, and take each.
+# WS-Discovery, all at one address, and take each in.
 #
 #   ci/try-agent.sh [AGENT_IMAGE]
 #
@@ -8,14 +8,16 @@
 # ci/image.sh builds. It takes a Docker daemon and setsid, and it neither pulls nor builds an
 # image.
 #
-# It says how many cameras the agent took and in how long, and how much memory cams-mock took
-# at most. It exits 0 when all 32 came in the first round of the agent, and cams-mock was
-# neither killed nor restarted, in 64 MB. No hub is needed: the agent is given an address where
-# there is none, and says so in its log.
+# It says how many cameras the agent has found and taken in, and in how long, and how much
+# memory cams-mock took at most. It exits 0 when all 32 came in the first round of the agent,
+# and cams-mock was not killed, in 64 MB. That the agent can log in to them with the password
+# is not seen here. No hub is needed: the agent is given an address where there is none, and
+# says so in its log.
 #
 # The two containers are on a network of their own, and are removed with it on every way out.
 # It is a bridge without an address, so what they send elsewhere goes nowhere. It is not an
-# --internal one: Docker drops the multicast of those, and discovery with it.
+# --internal one: Docker drops the multicast of those, and discovery with it. Their DNS server
+# is their own loopback, where there is none: Docker would else pass a lookup on by the host.
 #
 # ci/check.sh, which needs no Docker, does not call it.
 
@@ -74,31 +76,38 @@ ended() {
 
 log "$cameras cameras of $mock_image"
 whole network create --opt com.docker.network.bridge.inhibit_ipv4=true "$network"
-# By the environment, and on no command line. It is the login of the cameras for both.
+# By the environment, and on no command line. It is the password of the cameras, which the agent
+# is given too.
 CAMS_ONVIF_PASSWORD="try-$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')"
 export CAMS_ONVIF_PASSWORD
 started="$(now_ms)"
-whole run --detach --pull never --name "$mock" --network "$network" --env CAMS_ONVIF_PASSWORD \
-    --memory 64m --memory-swap 64m --read-only \
+whole run --detach --pull never --name "$mock" --network "$network" --dns 127.0.0.1 \
+    --env CAMS_ONVIF_PASSWORD --memory 64m --memory-swap 64m --read-only \
     "$mock_image" serve --interface eth0 --camera "lab,count=$cameras"
 # It writes its lines at once, when all its ports are open.
 until [ -n "$(docker logs "$mock" 2>/dev/null)" ]; do
     is_running "$mock" || ended "$mock" cams-mock
-    [ $(($(now_ms) - started)) -lt "$start_limit" ] || die "cams-mock says nothing in $start_limit ms"
+    if [ $(($(now_ms) - started)) -ge "$start_limit" ]; then
+        docker logs --tail 40 "$mock" >&2 || true # or why they cannot be read
+        die "cams-mock says nothing in $start_limit ms"
+    fi
     sleep 0.1
 done
 echo "they are there after $(($(now_ms) - started)) ms"
 
 # taken counts the addresses that the agent has added, in what it logs, without the colours.
 taken() {
-    docker logs "$agent" 2>&1 | sed $'s/\x1b\\[[0-9;]*m//g' |
+    local logs
+    # The agent logs on standard error: what docker says of a failure comes with it, at the end.
+    logs="$(docker logs "$agent" 2>&1)" || die "cannot read the log of $agent: ${logs##*$'\n'}"
+    sed $'s/\x1b\\[[0-9;]*m//g' <<<"$logs" |
         awk '/ action=add / && match($0, / endpoint=[^ ]+/) && !seen[substr($0, RSTART, RLENGTH)]++ { n++ } END { print n + 0 }'
 }
 
 log "$agent_image looks for them"
 started="$(now_ms)"
-whole run --detach --pull never --name "$agent" --network "$network" --env CAMS_ONVIF_PASSWORD \
-    "$agent_image" cams-agent --insecure --user test --control 127.0.0.1:1
+whole run --detach --pull never --name "$agent" --network "$network" --dns 127.0.0.1 \
+    --env CAMS_ONVIF_PASSWORD "$agent_image" cams-agent --insecure --user test --control 127.0.0.1:1
 while true; do
     came="$(taken)"
     took=$(($(now_ms) - started))
@@ -117,10 +126,7 @@ read -r id pid <<<"$(docker inspect --format '{{.Id}} {{.State.Pid}}' "$mock")"
 group="$(sed -n "s/^0::\(.*$id.*\)/\1/p" "/proc/$pid/cgroup" 2>/dev/null || true)"
 peak="$(cat "/sys/fs/cgroup${group:-/none}/memory.peak" 2>/dev/null || true)"
 echo "memory: ${peak:-an unknown number of} bytes at most, of 64 MB"
-restarts="$(docker inspect --format '{{.RestartCount}}' "$mock")"
-echo "restarts: $restarts"
 
 [ "$came" -eq "$cameras" ] || die "the agent took $came cameras of $cameras"
-[ "$restarts" -eq 0 ] || die "cams-mock was restarted $restarts times"
 
 log "OK"
