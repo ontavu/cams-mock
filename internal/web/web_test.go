@@ -180,6 +180,13 @@ func say(t testing.TB, c net.Conn, text string) {
 // status reads an answer, and gives its status.
 func status(t testing.TB, from *bufio.Reader) int {
 	t.Helper()
+	got, _ := replied(t, from)
+	return got
+}
+
+// replied is as status, and tells whether the answer says that its connection ends with it.
+func replied(t testing.TB, from *bufio.Reader) (status int, last bool) {
+	t.Helper()
 	reply, err := http.ReadResponse(from, nil)
 	if err != nil {
 		t.Fatalf("no answer: %v", err)
@@ -190,7 +197,7 @@ func status(t testing.TB, from *bufio.Reader) int {
 	if err := reply.Body.Close(); err != nil {
 		t.Fatal(err)
 	}
-	return reply.StatusCode
+	return reply.StatusCode, reply.Close
 }
 
 // A client that is slow, or silent, is let go: each at its time.
@@ -421,6 +428,18 @@ func begun(t testing.TB, p *pipes) net.Conn {
 	return c
 }
 
+// asked connects a client that has had an answer, and asks for no more.
+func asked(t testing.TB, p *pipes) net.Conn {
+	t.Helper()
+	c := p.dial(t)
+	say(t, c, get)
+	if got := status(t, bufio.NewReader(c)); got != http.StatusOK {
+		t.Fatalf("status %d", got)
+	}
+	synctest.Wait() // until the server is ready for the next
+	return c
+}
+
 // guest is a client that begins a request, which is read once its connection has a place.
 type guest struct {
 	net.Conn
@@ -524,10 +543,10 @@ func TestBounds(t *testing.T) {
 }
 
 // Who finds no place has the first that is given back. When none is in 100 ms, the connection
-// that has waited longest gives its own; when none waits, it goes on waiting.
+// that has waited longest since its answer gives its own; when none waits, it goes on waiting.
 func TestNewcomer(t *testing.T) {
 	for name, tc := range map[string]struct {
-		wait  int           // so many connections wait, and the others have begun a request
+		wait  int           // so many connections were answered, and the others have begun a request
 		ends  time.Duration // one of these does, so long after the newcomer has come
 		after time.Duration // it has a place
 		gives []int         // so many of those that wait do: any of these numbers
@@ -544,11 +563,12 @@ func TestNewcomer(t *testing.T) {
 					p := serve(t, limits, answers)
 					var idle, busy []net.Conn
 					for range tc.wait {
-						idle = append(idle, p.dial(t))
+						idle = append(idle, asked(t, p))
 					}
 					for range 32 - tc.wait {
 						busy = append(busy, begun(t, p))
 					}
+					time.Sleep(time.Second) // its time is its own, and not theirs
 					start := time.Now()
 					ends := time.AfterFunc(tc.ends, func() {
 						if err := busy[0].Close(); err != nil {
@@ -593,27 +613,112 @@ func TestNewcomer(t *testing.T) {
 	logged.take(t)
 }
 
-// Who is late has the place of the first connection that waits, as soon as one does.
+// A request that is answered as a newcomer waits gives its place with its answer, which says
+// so: its client does not ask again there. Only for one that could have the place.
+func TestNewcomer_HasThatOfAnAnswer(t *testing.T) {
+	const each, all = 32, 256
+	for name, tc := range map[string]struct {
+		full int  // so many servers are, and a client of the first has asked for something
+		at   int  // the server of the newcomer, or -1: nobody comes
+		last bool // the answer is the last of its connection, and the newcomer has the place
+	}{
+		"for one of its server":                       {1, 0, true},
+		"for one of its server, the process full too": {all / each, 0, true},
+		"for one of another, the process full":        {all / each, all / each, true},
+		"for nobody":                                  {all / each, -1, false},
+		"for one of another that is full itself":      {2, 1, false},
+	} {
+		for how, says := range map[string]func(http.ResponseWriter){
+			"nothing":  func(http.ResponseWriter) {},
+			"a status": func(w http.ResponseWriter) { w.WriteHeader(http.StatusOK) },
+			"a text": func(w http.ResponseWriter) {
+				if _, err := io.WriteString(w, "a"); err != nil {
+					t.Error(err)
+				}
+			},
+		} {
+			t.Run(name+", by "+how, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					limits := new(web.Limits)
+					slow := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+						time.Sleep(time.Second) // the newcomer comes meanwhile
+						says(w)
+					})
+					var servers []*pipes
+					for range all/each + 1 {
+						servers = append(servers, serve(t, limits, slow))
+					}
+					c := servers[0].dial(t)
+					var busy []net.Conn
+					for i := 1; i < tc.full*each; i++ {
+						busy = append(busy, begun(t, servers[i/each]))
+					}
+					say(t, c, get)
+					start := time.Now()
+					time.Sleep(time.Second / 2)
+					var g guest
+					if tc.at >= 0 {
+						g = comes(t, servers[tc.at])
+						if g.placed() {
+							t.Fatal("it has a place, and there is none")
+						}
+					}
+					got, last := replied(t, bufio.NewReader(c))
+					if took := time.Since(start); got != http.StatusOK || took != time.Second {
+						t.Fatalf("status %d after %v", got, took)
+					}
+					if last != tc.last {
+						t.Errorf("the answer says that the connection ends: %t, want %t", last, tc.last)
+					}
+					if closed(t, c) != tc.last {
+						t.Errorf("the connection is closed: %t, want %t", !tc.last, tc.last)
+					}
+					if tc.at >= 0 && g.placed() != tc.last {
+						t.Errorf("the newcomer has a place: %t, want %t", !tc.last, tc.last)
+					} else if tc.last {
+						if took := (<-g.read).Sub(start); took != time.Second {
+							t.Errorf("it has it after %v, and the answer is there after 1s", took)
+						}
+					}
+					for i, c := range busy {
+						if closed(t, c) {
+							t.Errorf("connection %d has begun a request, and is closed", i)
+						}
+					}
+				})
+			})
+		}
+	}
+	logged.take(t)
+}
+
+// An answer that begins before anybody waits cannot say so: who is late has the place as soon
+// as the connection waits, however short that is.
 func TestNewcomer_UntilOneWaits(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		p := serve(t, new(web.Limits), answers)
+		p := serve(t, new(web.Limits), http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			time.Sleep(time.Second)
+		}))
 		var busy []net.Conn
-		for range 32 {
+		for range 31 {
 			busy = append(busy, begun(t, p))
 		}
+		c := p.dial(t)
+		say(t, c, get)
+		synctest.Wait()
 		g := comes(t, p)
-		time.Sleep(time.Second)
+		time.Sleep(time.Second - 1)
 		if g.placed() {
 			t.Fatal("it has a place, and all have begun a request")
 		}
-		say(t, busy[7], rest)
-		if got := status(t, bufio.NewReader(busy[7])); got != http.StatusOK {
-			t.Errorf("status %d", got)
+		if got, last := replied(t, bufio.NewReader(c)); got != http.StatusOK || last {
+			t.Errorf("status %d, and it says that the connection ends: %t", got, last)
 		}
-		if !g.placed() || !closed(t, busy[7]) {
+		if !g.placed() || !closed(t, c) {
 			t.Error("a connection waits, and does not give its place")
 		}
-		if !closed(t, busy[7]) || closed(t, busy[6]) || closed(t, g) {
+		if closed(t, busy[7]) || closed(t, g) {
 			t.Error("another connection is closed")
 		}
 	})
@@ -621,7 +726,7 @@ func TestNewcomer_UntilOneWaits(t *testing.T) {
 }
 
 // A client that says a little on each of its connections, all along, does not keep others out:
-// it is not asked how long they have waited.
+// one of them has the place with the next answer.
 func TestNewcomer_AmongTalkers(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p := serve(t, new(web.Limits), answers)
@@ -650,8 +755,8 @@ func TestNewcomer_AmongTalkers(t *testing.T) {
 		if !g.placed() {
 			t.Fatalf("it has no place after %v", patience)
 		}
-		if took := (<-g.read).Sub(start); took != patience {
-			t.Errorf("it has a place after %v, want %v", took, patience)
+		if took := (<-g.read).Sub(start); took != patience/4 {
+			t.Errorf("it has a place after %v, and they speak again after %v", took, patience/4)
 		}
 	})
 	logged.take(t)
@@ -722,8 +827,9 @@ func TestNewcomersOfAll(t *testing.T) {
 	})
 }
 
-// Who has just had its place, and waits, keeps it for as long as a newcomer waits for one. It
-// goes then to who came first of those that are late.
+// Who has just had its place, and says nothing, keeps it for as long as a newcomer waits for
+// one, even if others are late. It goes then to who came first of them, and from that one to
+// the next with its answer.
 func TestNewcomer_JustPlaced(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		limits := new(web.Limits)
@@ -740,26 +846,22 @@ func TestNewcomer_JustPlaced(t *testing.T) {
 		first := comes(t, servers[9])
 		time.Sleep(patience * 5 / 2)
 		leave(t, busy[0])
+		time.Sleep(patience / 10)
 		second := comes(t, servers[10])
-		time.Sleep(patience - 1)
+		time.Sleep(patience*9/10 - 1)
 		if first.placed() || second.placed() || closed(t, silent) {
 			t.Errorf("who has just had its place gives it before %v", patience)
 		}
 		time.Sleep(1)
 		if !first.placed() || second.placed() || !closed(t, silent) {
-			t.Error("who has had its place for as long as another waits, and says nothing, does not give it to who came first")
+			t.Fatal("who has had its place for as long as another waits, and says nothing, does not give it to who came first")
 		}
-		// Nobody comes any more: the one that is left looks by itself.
 		say(t, first, rest)
-		if got := status(t, bufio.NewReader(first)); got != http.StatusOK {
-			t.Errorf("status %d", got)
+		if got, last := replied(t, bufio.NewReader(first)); got != http.StatusOK || !last {
+			t.Errorf("status %d, and it says that the connection ends: %t", got, last)
 		}
-		if second.placed() || closed(t, first) {
-			t.Errorf("who has just had its place, and is answered, gives it before %v", patience)
-		}
-		time.Sleep(patience)
 		if !second.placed() || !closed(t, first) {
-			t.Error("who has had its place for as long as another waits, and is answered, does not give it")
+			t.Error("who has just had its place, and is answered, does not give it")
 		}
 		for i, c := range busy[1:] {
 			if closed(t, c) {
@@ -805,8 +907,9 @@ var waits = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 	answers(w, r)
 })
 
-// The connection that has waited longest is one that has said nothing, or that is between two
-// requests. One that has begun a request keeps its place, and when all have, who comes waits.
+// Those that have said nothing give their places first, then those that are between two
+// requests: of each, who has waited longest. One that has begun a request keeps its place, and
+// when all have, who comes waits.
 func TestLongestWait(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p := serve(t, new(web.Limits), waits)
@@ -849,7 +952,7 @@ func TestLongestWait(t *testing.T) {
 		for i := range 32 - len(clients) {
 			clients[fmt.Sprintf("another, %d", i)] = begun(t, p)
 		}
-		for _, want := range []string{"silent", "asked once", "silent, the second", "asked twice", ""} {
+		for _, want := range []string{"silent", "silent, the second", "asked once", "asked twice", ""} {
 			g := comes(t, p)
 			time.Sleep(patience)
 			if g.placed() != (want != "") || closed(t, g) {
