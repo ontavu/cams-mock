@@ -49,6 +49,16 @@ func run(ctx context.Context, cfg *config.Config, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	iface, err := net.InterfaceByName(cfg.Interface)
+	if err != nil {
+		return fmt.Errorf("--interface %q: %w", cfg.Interface, err)
+	}
+	return play(ctx, cfg, host, announceOn(iface), out)
+}
+
+// play is run, once it is known where: host is the address that everything listens on, and
+// iface the interface that the cameras are announced on, nil for none.
+func play(ctx context.Context, cfg *config.Config, host string, iface *net.Interface, out io.Writer) error {
 	library, err := media.NewLibrary(cfg.Clips)
 	if err != nil {
 		return err
@@ -105,6 +115,17 @@ func run(ctx context.Context, cfg *config.Config, out io.Writer) error {
 	fail := func(err error) {
 		once.Do(func() { failure = err })
 		stop()
+	}
+	if iface == nil {
+		utils.Logger.Warn().Str("interface", cfg.Interface).
+			Msg("this interface has no multicast: nobody can discover the cameras, and a client needs their addresses")
+	} else {
+		responder := newResponder(iface, sources)
+		parts.Run(func(ctx context.Context) {
+			if err := responder.Run(ctx); err != nil { // it ends once the Byes have left
+				fail(err)
+			}
+		})
 	}
 	for i, s := range sources {
 		parts.Run(s.Camera.Run)
@@ -190,15 +211,5 @@ func warn(cfg *config.Config, host string, sources []stream.Source) {
 			utils.Logger.Warn().Str("clip", s.Clip.Name).
 				Msg("this clip has no MJPEG, which Profile S asks of a camera: the profile in JPEG plays the built-in bars")
 		}
-	}
-	iface, err := net.InterfaceByName(cfg.Interface)
-	if err != nil {
-		// It was there a moment ago: whoever listens on it will know.
-		utils.Logger.Warn().Err(err).Str("interface", cfg.Interface).Msg("the interface is gone")
-		return
-	}
-	if iface.Flags&net.FlagMulticast == 0 {
-		utils.Logger.Warn().Str("interface", iface.Name).
-			Msg("this interface has no multicast: nobody can discover the cameras, and a client needs their addresses")
 	}
 }

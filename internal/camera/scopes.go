@@ -171,9 +171,14 @@ func (c *Camera) Discoverable() bool {
 	return c.state.discoverable
 }
 
-// SetDiscoverable is SetDiscoveryMode.
+// SetDiscoverable is SetDiscoveryMode. A camera that is discoverable again is to say Hello,
+// ONVIF Core section 7.2, so DiscoveryChanged tells of a mode that is not what it was.
 func (c *Camera) SetDiscoverable(on bool) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	changed := c.state.discoverable != on
 	c.state.discoverable = on
+	c.mu.Unlock()
+	if changed {
+		c.emit(Change{Kind: DiscoveryChanged})
+	}
 }

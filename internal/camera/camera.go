@@ -75,8 +75,9 @@ type ChangeKind int
 
 // The changes a camera tells of.
 const (
-	ScopesChanged  ChangeKind = iota
-	ProfileChanged            // its configurations, or their video mode; or it was deleted
+	ScopesChanged    ChangeKind = iota
+	DiscoveryChanged            // whether it is Discoverable
+	ProfileChanged              // its configurations, or their video mode; or it was deleted
 	WentDown
 	CameUp
 )

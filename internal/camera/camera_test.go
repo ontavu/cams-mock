@@ -141,9 +141,10 @@ func profileChanged(token string) camera.Change {
 }
 
 var (
-	scopesChanged = camera.Change{Kind: camera.ScopesChanged}
-	wentDown      = camera.Change{Kind: camera.WentDown}
-	cameUp        = camera.Change{Kind: camera.CameUp}
+	scopesChanged    = camera.Change{Kind: camera.ScopesChanged}
+	discoveryChanged = camera.Change{Kind: camera.DiscoveryChanged}
+	wentDown         = camera.Change{Kind: camera.WentDown}
+	cameUp           = camera.Change{Kind: camera.CameUp}
 )
 
 // getters is all that a camera gives and that FactoryDefault restores.
@@ -931,7 +932,7 @@ func TestConcurrent(t *testing.T) {
 			}
 		}
 		for _, kind := range []camera.ChangeKind{
-			camera.WentDown, camera.CameUp, camera.ScopesChanged, camera.ProfileChanged,
+			camera.WentDown, camera.CameUp, camera.ScopesChanged, camera.ProfileChanged, camera.DiscoveryChanged,
 		} {
 			if count[kind] == 0 {
 				t.Errorf("no change of kind %v among %v", kind, slices.Collect(maps.Keys(count)))

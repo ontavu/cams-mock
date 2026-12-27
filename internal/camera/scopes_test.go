@@ -168,19 +168,28 @@ func TestScopes_URI(t *testing.T) {
 	}
 }
 
+// Who announces the camera is told when its mode changes, and finds the new one.
 func TestSetDiscoverable(t *testing.T) {
 	c := newCamera(t)
-	seen := watch(c)
-	for _, on := range []bool{false, true, false} {
+	var told []bool
+	c.OnChange(func(change camera.Change) {
+		if change != discoveryChanged {
+			t.Errorf("told of %v", change)
+		}
+		told = append(told, c.Discoverable())
+	})
+	for _, on := range []bool{true, false, false, true, true, false} {
 		c.SetDiscoverable(on)
 		if got := c.Discoverable(); got != on {
 			t.Errorf("Discoverable() = %v after SetDiscoverable(%v)", got, on)
 		}
 	}
+	if want := []bool{false, true, false}; !slices.Equal(told, want) {
+		t.Errorf("told of the modes %v, want %v: each that is another than before", told, want)
+	}
 	if got := c.MetadataVersion(); got != 1 {
 		t.Errorf("MetadataVersion() = %d, want 1: the scopes are the same", got)
 	}
-	seen.want(t)
 }
 
 // Whatever a client sends, the list of a ProbeMatch reads back as it was: the

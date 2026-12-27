@@ -10,9 +10,9 @@ It stands in for real cameras, with no hardware:
 
 It is a test tool, not a camera: do not expose it to the Internet.
 
-**Status:** in development. The cameras answer the ONVIF device and media services, and stream
-over RTSP.
-Not there yet: discovery, the event service and the metadata stream.
+**Status:** in development. The cameras are found by WS-Discovery, answer the ONVIF device and
+media services, and stream over RTSP.
+Not there yet: the event service and the metadata stream.
 
 ## Running it
 
@@ -56,12 +56,15 @@ Every camera has one account, an Administrator, for ONVIF and RTSP alike:
 | 8081 to 8112/tcp | ONVIF, and RTSP through HTTP, one for each camera, in order | `--http-port`, the first |
 | 8554/tcp | RTSP, all cameras | `--rtsp-port` |
 | 8000 and 8001/udp | RTP and RTCP, all cameras | `--rtp-port`, RTP |
+| 3702/udp | WS-Discovery, all cameras | none, the standard sets it |
 
 ## In a network
 
 - **Names are unique across a deployment.** A camera's UUID is made from its name, so two
   cameras of one name are one camera to their clients, even when two processes play them:
   give `--camera lab,count=4` to two, and both play `lab-1` to `lab-4`.
+- **Discovery takes an interface with multicast.** On `lo`, the default, the cameras are
+  served and not announced, and the log says so.
 - **Discovery does not cross published ports.** A client outside the cameras' network needs
   the ports published under the same numbers, `--advertise` with the host that it reaches
   them by, and the cameras' addresses given to it.
@@ -75,6 +78,7 @@ and clips of your own. [docs/configuration.md](docs/configuration.md) describes 
 
 [AGENTS.md](AGENTS.md) holds the rules. [`ci/check.sh`](ci/check.sh) runs the checks, and
 [`ci/image.sh`](ci/image.sh) those of the image, which need Docker.
+[`ci/try-agent.sh`](ci/try-agent.sh) has a real `cams-agent` look for 32 cameras.
 
 ## Licence
 

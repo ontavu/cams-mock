@@ -245,6 +245,9 @@ func needsLinux(t testing.TB, why string) {
 	}
 }
 
+// player is run, or what a test has in its place.
+type player func(context.Context, *config.Config, io.Writer) error
+
 // launch runs a configuration, on ports that are free, and waits for its lines.
 func launch(t testing.TB, cfg *config.Config) *running {
 	t.Helper()
@@ -263,7 +266,7 @@ func serveDebug(ctx context.Context, cfg *config.Config, out io.Writer) error {
 }
 
 // launchBy is launch, by run or by what calls it.
-func launchBy(t testing.TB, cfg *config.Config, run func(context.Context, *config.Config, io.Writer) error) *running {
+func launchBy(t testing.TB, cfg *config.Config, run player) *running {
 	t.Helper()
 	r := &running{cfg: cfg, before: runtime.NumGoroutine()}
 	for range draws {
@@ -311,7 +314,13 @@ func (r *running) end(t testing.TB) error {
 // and checks that it does, without an error, and leaves no goroutine.
 func start(t testing.TB, cfg *config.Config) (addresses []string) {
 	t.Helper()
-	return launch(t, cfg).untilTheEnd(t)
+	return startBy(t, cfg, run)
+}
+
+// startBy is start, by run or by what calls it.
+func startBy(t testing.TB, cfg *config.Config, run player) (addresses []string) {
+	t.Helper()
+	return launchBy(t, cfg, run).untilTheEnd(t)
 }
 
 // untilTheEnd is what start does with a run.

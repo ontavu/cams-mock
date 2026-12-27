@@ -1141,7 +1141,9 @@ func TestDropped_Log(t *testing.T) {
 				got = nil
 			}
 			if len(got) != len(want) {
-				t.Fatalf("%d lines, want %d: %q", len(got), len(want), got)
+				// Not Fatalf: Run would go on, and synctest end all the tests for it.
+				t.Errorf("%d lines, want %d: %q", len(got), len(want), got)
+				return
 			}
 			for i := range want {
 				if !strings.Contains(got[i], want[i]) {

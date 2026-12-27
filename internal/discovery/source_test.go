@@ -21,6 +21,7 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -158,6 +159,11 @@ func TestAnswer_NetworksReadAgain(t *testing.T) {
 // A source has eight requests answered at once, then two a second, whatever its
 // ports. Copies do not count, nor what other sources do.
 func TestLimiter(t *testing.T) {
+	t.Run("over IPv4", func(t *testing.T) { testLimiter(t, "192.0.2.50", "192.0.2.51") })
+	t.Run("from an address with a zone", func(t *testing.T) { testLimiter(t, "fe80::50%eth0", "fe80::51%eth0") })
+}
+
+func testLimiter(t *testing.T, one, another string) {
 	synctest.Test(t, func(t *testing.T) {
 		b := newBench(t, newCameras(1), setup{})
 		b.startQuiet()
@@ -169,7 +175,7 @@ func TestLimiter(t *testing.T) {
 			if n%2 == 0 {
 				body = resolveOf(b.targets[0].UUID().URN())
 			}
-			from := fmt.Sprintf("%s:%d", address, 40000+n)
+			from := net.JoinHostPort(address, strconv.Itoa(40000+n))
 			for range 2 {
 				b.receive(0, from, datagram(fmt.Sprint("request-", n), body))
 			}
@@ -178,10 +184,10 @@ func TestLimiter(t *testing.T) {
 			t.Helper()
 			all := twice(t, b.in(0).take())
 			return len(slices.DeleteFunc(all, func(m heard) bool {
-				return m.peer.(*net.UDPAddr).IP.String() != address
+				peer := m.peer.(*net.UDPAddr)
+				return (&net.IPAddr{IP: peer.IP, Zone: peer.Zone}).String() != address
 			}))
 		}
-		const one, another = "192.0.2.50", "192.0.2.51"
 		for range 100 { // in a second
 			ask(one)
 			time.Sleep(10 * ms)
@@ -293,6 +299,33 @@ func TestLimiter_BeforeTheMatch(t *testing.T) {
 		time.Sleep(time.Minute)
 		if got := len(twice(t, b.in(0).take())); got != 9 {
 			t.Errorf("%d answers, want 9", got)
+		}
+		b.stop()
+	})
+}
+
+// That holds when the queue is full as well, and it is told of as a source that asks too
+// often: it is why it gets no answer.
+func TestLimiter_BeforeTheQueue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		logs := captureLogs(t)
+		b := newBench(t, newCameras(cameraCount), setup{draw: fixed(100 * ms)})
+		w := &watched{Target: b.targets[0]}
+		b.targets[0] = w
+		b.startQuiet()
+		for i := range 8 {
+			b.receive(0, client, datagram(fmt.Sprint("request-", i), `<d:Probe/>`))
+		}
+		for i := range queueSize/cameraCount - 8 { // the room that is left, to the last
+			b.receive(0, neighbour(i), goWSDProbe)
+		}
+		before := w.asked.Load()
+		b.receive(0, client, datagram("one more", `<d:Probe/>`))
+		if got := w.asked.Load() - before; got != 0 {
+			t.Errorf("a camera is asked for its scopes %d times for a source with nothing left", got)
+		}
+		if got := logs(); !strings.Contains(got, `"limited":1,"full":0,`) {
+			t.Errorf("the log is %q, want one request over the limit of its source, and none without room", got)
 		}
 		b.stop()
 	})

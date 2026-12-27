@@ -414,7 +414,9 @@ func (s *session) announce(target int, k kind) {
 // The allowance is looked at before the match, which may take several times as long as the
 // reading, and taken from after it. So a source that has nothing left is refused at once,
 // whatever it asks for, or its flood would keep this goroutine from the requests of others.
-// One that only asks for what no camera has keeps its allowance, and is matched each time.
+// One that only asks for what no camera has keeps its allowance, and is matched each time: its
+// flood still keeps this goroutine from the others. This is accepted: to stop it takes
+// remembering who asks for nothing, which a flood would turn against the others, as above.
 //
 // Those that are answered hold places in the queue, which bounds how many there are, but
 // one that a single camera answers holds a single place. So 32 sources on the link that ask

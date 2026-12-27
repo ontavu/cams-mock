@@ -596,11 +596,14 @@ func TestBroker_OtherChangesCloseNothing(t *testing.T) {
 			t.Fatal(err)
 		}
 		open("a change of a profile")
+		cam.SetDiscoverable(false)
+		open("a change of the discovery mode")
 		cam.Reboot()
 		time.Sleep(camera.RebootTime)
 		synctest.Wait()
 		open("the camera that came up")
-		for _, kind := range []camera.ChangeKind{camera.ScopesChanged, camera.ProfileChanged, camera.WentDown, camera.CameUp} {
+		for _, kind := range []camera.ChangeKind{camera.ScopesChanged, camera.ProfileChanged, camera.DiscoveryChanged,
+			camera.WentDown, camera.CameUp} {
 			if told[kind] != 1 {
 				t.Errorf("change %d was told %d times, want once", kind, told[kind])
 			}
