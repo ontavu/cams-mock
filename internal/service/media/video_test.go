@@ -152,6 +152,18 @@ func TestSetVideoEncoder(t *testing.T) {
 		has(t, l, first)
 	})
 
+	// Each of the encoders is read and set by its token.
+	t.Run("the second", func(t *testing.T) {
+		l := start(t)
+		l.accepts(t, put(t, put(t, put(t, toSmall(setVideoEncoder), `token="video-encoder-1"`, `token="video-encoder-2"`),
+			"<tt:Name>video-encoder-1", "<tt:Name>é"), "<tt:Quality>3", "<tt:Quality>4.5"))
+		want := camera.VideoEncoder{Token: "video-encoder-2", Name: "é", Mode: small, Quality: 4.5, FrameRate: 25,
+			Interval: 1, Bitrate: 2048, SessionTimeout: time.Minute}
+		l.answers(t, element("GetVideoEncoderConfiguration", "ConfigurationToken", "video-encoder-2"),
+			nest("trt:GetVideoEncoderConfigurationResponse", "trt:Configuration"+encoderTree(want)))
+		has(t, l, first)
+	})
+
 	// The whole of it differs from what it was, but for the token and what cannot change.
 	t.Run("all", func(t *testing.T) {
 		l := start(t, mixed)
@@ -210,9 +222,9 @@ func TestSetVideoEncoder(t *testing.T) {
 	})
 }
 
-// mixed gives a camera modes that differ in all, for three encoders: two of H.264 have one
+// mixed gives a camera modes that differ in all, for three encoders: three of H.264 have one
 // size, and H.265 has it too. The first of a codec has neither the largest size, nor the
-// highest rate, nor a GOP at an end of their range.
+// highest rate, nor a GOP at an end of their range, and the last of H.264 has no such GOP.
 func mixed(spec *camera.Spec) {
 	spec.Modes = []camera.VideoMode{
 		{Codec: camera.H264, Profile: "High", Width: 640, Height: 360, FPS: 5, GOP: 14},
@@ -221,12 +233,13 @@ func mixed(spec *camera.Spec) {
 		{Codec: camera.H265, Width: 640, Height: 360, FPS: 50, GOP: 100},
 		{Codec: camera.JPEG, Width: 640, Height: 360, FPS: 10, GOP: 1},
 		{Codec: camera.H264, Profile: "Main", Width: 1280, Height: 720, FPS: 15, GOP: 12},
+		{Codec: camera.H264, Profile: "Main", Width: 640, Height: 360, FPS: 5, GOP: 13},
 	}
 }
 
 // Media 5.5.4 and 5.5.5: whatever the options allow is accepted, in any combination. What
 // depends on the mode is tried in all of them, and the rest, at both ends and in the middle,
-// with one of each size.
+// with each size: in H.264 without its element, and with the first and the last that has one.
 func TestAnyCombinationOfOptions(t *testing.T) {
 	l := start(t, mixed)
 	reply := l.server.Post(t, "viewer", path, "<trt:GetVideoEncoderConfigurationOptions/>")
@@ -291,15 +304,18 @@ func TestAnyCombinationOfOptions(t *testing.T) {
 			for _, interval := range intervals {
 				for _, bitrate := range bitrates {
 					for _, quality := range qualities {
-						ask(encoding, resolution, h264[len(h264)-1], rates[0], interval, bitrate, quality)
+						// For JPEG, which has one variant, these three are one.
+						for _, specifics := range slices.Compact([]string{h264[0], h264[min(1, len(h264)-1)], h264[len(h264)-1]}) {
+							ask(encoding, resolution, specifics, rates[0], interval, bitrate, quality)
+						}
 					}
 				}
 			}
 		}
 	}
 	// 2 sizes; 1 + 4 lengths x 3 profiles, or none for JPEG, at 3 rates; and 3 bitrates at 3
-	// qualities, with the one interval.
-	if want := 2*(13*3+9) + 2*(3+9); count != want {
+	// qualities, with the one interval and 3 of those variants, or 1.
+	if want := 2*(13*3+9*3) + 2*(3+9); count != want {
 		t.Errorf("%d combinations were asked, want %d", count, want)
 	}
 }
@@ -336,7 +352,8 @@ func TestModeAmongSeveral(t *testing.T) {
 	}{
 		{"video-encoder-1", "14", 14},
 		{"video-encoder-1", "15", 15},
-		{"video-encoder-1", "13", 14},
+		{"video-encoder-1", "13", 13},
+		{"video-encoder-1", "12", 14}, // no mode of this size has it
 		{"video-encoder-1", "", 14},
 		{"video-encoder-2", "15", 14}, // it has the other
 		{"video-encoder-2", "13", 14},
@@ -422,6 +439,20 @@ func TestSourceOfManyModes(t *testing.T) {
 	// Without H.264, nothing is said of it.
 	l.answers(t, "<trt:GetVideoEncoderConfigurationOptions/>", nest("trt:GetVideoEncoderConfigurationOptionsResponse",
 		nest("trt:Options", qualityRange, put(t, jpegOptions, `Max "10"`, `Max "13"`), nest("tt:Extension", put(t, jpegOptions, `Max "10"`, `Max "13"`)+bitrateRange))))
+	// The camera here has one encoder, and a source of another size.
+	l.answers(t, element("GetGuaranteedNumberOfVideoEncoderInstances", "ConfigurationToken", "video-source"),
+		"trt:GetGuaranteedNumberOfVideoEncoderInstancesResponse\n  trt:TotalNumber \"1\"\n")
+	l.answers(t, "<trt:GetVideoEncoderConfigurations/>",
+		nest("trt:GetVideoEncoderConfigurationsResponse", "trt:Configurations"+videoEncoder(1, "JPEG", 640, 360, 13)))
+	l.answers(t, element("GetVideoSourceConfiguration", "ConfigurationToken", "video-source"),
+		nest("trt:GetVideoSourceConfigurationResponse", "trt:Configuration"+
+			put(t, put(t, videoSource, `UseCount "3"`, `UseCount "1"`), `height="720" width="1280"`, `height="360" width="640"`)))
+	l.answers(t, "<trt:GetVideoSourceConfigurationOptions/>", nest("trt:GetVideoSourceConfigurationOptionsResponse",
+		strings.NewReplacer(`"1280"`, `"640"`, `"720"`, `"360"`).Replace(videoSourceOptions)))
+	// And without JPEG, nothing is said of that.
+	l = start(t, func(spec *camera.Spec) { spec.Modes = spec.Modes[:2] })
+	l.answers(t, "<trt:GetVideoEncoderConfigurationOptions/>", nest("trt:GetVideoEncoderConfigurationOptionsResponse",
+		nest("trt:Options", qualityRange, h264Options, nest("tt:Extension", h264Options+bitrateRange))))
 }
 
 // Two clients at once: neither undoes what the other sets, and that it does not name.

@@ -28,13 +28,14 @@ func TestSetAudioEncoder(t *testing.T) {
 		mode           camera.AudioMode
 		encoding       string
 		rate           string // in kHz
+		channels       string
 		bitrate, other string
 	}{
-		{camera.AudioMode{Codec: camera.PCMU, SampleRate: 8000, Channels: 1, Bitrate: 64}, "G711", "8", "64", "AAC"},
-		{camera.AudioMode{Codec: camera.PCMA, SampleRate: 8000, Channels: 1, Bitrate: 64}, "G711", "8", "64", "PCMA"},
-		{camera.AudioMode{Codec: camera.AAC, SampleRate: 44100, Channels: 2, Bitrate: 128}, "AAC", "44", "128", "G711"},
-		{camera.AudioMode{Codec: camera.AAC, SampleRate: 22050, Channels: 1, Bitrate: 32}, "AAC", "22", "32", "G726"},
-		{camera.AudioMode{Codec: camera.AAC, SampleRate: 7500, Channels: 1, Bitrate: 32}, "AAC", "8", "32", ""},
+		{camera.AudioMode{Codec: camera.PCMU, SampleRate: 8000, Channels: 1, Bitrate: 64}, "G711", "8", "1", "64", "AAC"},
+		{camera.AudioMode{Codec: camera.PCMA, SampleRate: 8000, Channels: 1, Bitrate: 64}, "G711", "8", "1", "64", "PCMA"},
+		{camera.AudioMode{Codec: camera.AAC, SampleRate: 44100, Channels: 2, Bitrate: 128}, "AAC", "44", "2", "128", "G711"},
+		{camera.AudioMode{Codec: camera.AAC, SampleRate: 22050, Channels: 1, Bitrate: 32}, "AAC", "22", "1", "32", "G726"},
+		{camera.AudioMode{Codec: camera.AAC, SampleRate: 7500, Channels: 1, Bitrate: 32}, "AAC", "8", "1", "32", ""},
 	} {
 		l := start(t, func(spec *camera.Spec) { spec.Audio = test.mode })
 		tree := put(t, put(t, put(t, audioEncoder, `"AAC"`, `"`+test.encoding+`"`), `"128"`, `"`+test.bitrate+`"`), `"44"`, `"`+test.rate+`"`)
@@ -44,6 +45,10 @@ func TestSetAudioEncoder(t *testing.T) {
 				nest("trt:GetAudioEncoderConfigurationResponse", "trt:Configuration"+tree))
 		}
 		has(tree)
+		l.answers(t, "<trt:GetAudioSources/>", `trt:GetAudioSourcesResponse
+  trt:AudioSources token="audio"
+    tt:Channels "`+test.channels+`"
+`)
 		l.answers(t, "<trt:GetAudioEncoderConfigurationOptions/>", `trt:GetAudioEncoderConfigurationOptionsResponse
   trt:Options
     tt:Options

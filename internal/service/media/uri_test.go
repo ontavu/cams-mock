@@ -117,4 +117,10 @@ func TestSynchronizationPoint(t *testing.T) {
 	if want := []string{"lab-1/sub", "lab-1/mine"}; !slices.Equal(l.streams.asked, want) {
 		t.Errorf("the streams were asked for %q, want %q", l.streams.asked, want)
 	}
+	// The name is that of the camera, whichever it is.
+	yard := start(t, func(spec *camera.Spec) { spec.Name = "yard" })
+	yard.accepts(t, element("SetSynchronizationPoint", "ProfileToken", "sub"))
+	if want := []string{"yard/sub"}; !slices.Equal(yard.streams.asked, want) {
+		t.Errorf("the streams were asked for %q, want %q", yard.streams.asked, want)
+	}
 }

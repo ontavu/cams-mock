@@ -68,6 +68,10 @@ func TestProfile(t *testing.T) {
 	has(objects)
 	remove("Metadata")
 	has()
+	// What no profile holds is used by none.
+	l.accepts(t, element("RemoveVideoEncoderConfiguration", "ProfileToken", "main"))
+	l.answers(t, element("GetVideoEncoderConfiguration", "ConfigurationToken", "video-encoder-1"),
+		nest("trt:GetVideoEncoderConfigurationResponse", "trt:Configuration"+put(t, mainEncoder, `UseCount "1"`, `UseCount "0"`)))
 
 	// What is not there is removed without a word, and nobody is told: Media 5.2.13.
 	l.changes = nil

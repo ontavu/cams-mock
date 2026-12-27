@@ -786,6 +786,14 @@ func TestOffered(t *testing.T) {
 `; got != want {
 		t.Errorf("the legacy capabilities are\n%swant\n%s", got, want)
 	}
+	// The address is the one that is given, whichever it is.
+	other, err := xml.Marshal(offered.Legacy("http://[2001:db8::7]/media"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "<tt:XAddr>http://[2001:db8::7]/media</tt:XAddr>"; !strings.Contains(string(other), want) {
+		t.Errorf("the legacy capabilities are %s, want %s in them", other, want)
+	}
 	if got, want := server.Post(t, "", path, "<tds:GetServices/>").Tree(), nest("tds:GetServicesResponse", nest("tds:Service",
 		"tds:Namespace \"http://www.onvif.org/ver10/media/wsdl\"\ntds:XAddr \"http://127.0.0.1:8081/onvif/media_service\"\n", nest("tds:Capabilities", capabilities),
 		"tds:Version\n  tt:Major \"0\"\n  tt:Minor \"0\"\n")); got != want {
