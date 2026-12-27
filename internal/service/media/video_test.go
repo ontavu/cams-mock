@@ -232,7 +232,7 @@ func mixed(spec *camera.Spec) {
 		{Codec: camera.H264, Profile: "Baseline", Width: 640, Height: 360, FPS: 29.97, GOP: 15},
 		{Codec: camera.H265, Width: 640, Height: 360, FPS: 50, GOP: 100},
 		{Codec: camera.JPEG, Width: 640, Height: 360, FPS: 10, GOP: 1},
-		{Codec: camera.H264, Profile: "Main", Width: 1280, Height: 720, FPS: 15, GOP: 12},
+		{Codec: camera.H264, Profile: "Main", Width: 1280, Height: 720, FPS: 15, GOP: 11},
 		{Codec: camera.H264, Profile: "Main", Width: 640, Height: 360, FPS: 5, GOP: 13},
 	}
 }
@@ -313,9 +313,9 @@ func TestAnyCombinationOfOptions(t *testing.T) {
 			}
 		}
 	}
-	// 2 sizes; 1 + 4 lengths x 3 profiles, or none for JPEG, at 3 rates; and 3 bitrates at 3
+	// 2 sizes; 1 + 5 lengths x 3 profiles, or none for JPEG, at 3 rates; and 3 bitrates at 3
 	// qualities, with the one interval and 3 of those variants, or 1.
-	if want := 2*(13*3+9*3) + 2*(3+9); count != want {
+	if want := 2*(16*3+9*3) + 2*(3+9); count != want {
 		t.Errorf("%d combinations were asked, want %d", count, want)
 	}
 }
@@ -329,7 +329,7 @@ func TestVideoEncoderOptionsOfManyModes(t *testing.T) {
 		return fmt.Sprintf("tt:ResolutionsAvailable\n  tt:Width \"%d\"\n  tt:Height \"%d\"\n", width, height)
 	}
 	jpeg := nest("tt:JPEG", size(320, 180), size(640, 360), ranges("FrameRateRange", 1, 10), ranges("EncodingIntervalRange", 1, 1))
-	h264 := nest("tt:H264", size(640, 360), size(1280, 720), ranges("GovLengthRange", 12, 15), ranges("FrameRateRange", 1, 30),
+	h264 := nest("tt:H264", size(640, 360), size(1280, 720), ranges("GovLengthRange", 11, 15), ranges("FrameRateRange", 1, 30),
 		ranges("EncodingIntervalRange", 1, 1),
 		"tt:H264ProfilesSupported \"High\"\ntt:H264ProfilesSupported \"Baseline\"\ntt:H264ProfilesSupported \"Main\"\n")
 	l.answers(t, "<trt:GetVideoEncoderConfigurationOptions/>", nest("trt:GetVideoEncoderConfigurationOptionsResponse",
@@ -353,9 +353,10 @@ func TestModeAmongSeveral(t *testing.T) {
 		{"video-encoder-1", "14", 14},
 		{"video-encoder-1", "15", 15},
 		{"video-encoder-1", "13", 13},
-		{"video-encoder-1", "12", 14}, // no mode of this size has it
+		{"video-encoder-1", "12", 14}, // no mode has it
+		{"video-encoder-1", "11", 14}, // no mode of this size has it
 		{"video-encoder-1", "", 14},
-		{"video-encoder-2", "15", 14}, // it has the other
+		{"video-encoder-2", "15", 14}, // it has that of 14, and keeps it
 		{"video-encoder-2", "13", 14},
 	} {
 		l := start(t, mixed)
@@ -365,7 +366,7 @@ func TestModeAmongSeveral(t *testing.T) {
 			t.Errorf("%s, with a GOP of %q, has the mode %+v, want that of %d", test.token, test.length, got, test.want)
 		}
 	}
-	// Once it has the second of the two, it keeps it.
+	// Once it has the second of the three, it keeps it.
 	l := start(t, mixed)
 	for _, length := range []string{"15", "14", ""} {
 		l.accepts(t, request(length))
@@ -418,16 +419,24 @@ func TestH265(t *testing.T) {
 // once, whatever the number of modes.
 func TestSourceOfManyModes(t *testing.T) {
 	l := start(t, mixed)
-	l.answers(t, "<trt:GetVideoSourceConfigurationOptions/>", nest("trt:GetVideoSourceConfigurationOptionsResponse", videoSourceOptions))
-	l.answers(t, element("GetGuaranteedNumberOfVideoEncoderInstances", "ConfigurationToken", "video-source"),
-		"trt:GetGuaranteedNumberOfVideoEncoderInstancesResponse\n  trt:TotalNumber \"3\"\n")
-	l.answers(t, "<trt:GetVideoSources/>", `trt:GetVideoSourcesResponse
+	asTheLargest := func() {
+		t.Helper()
+		l.answers(t, "<trt:GetVideoSourceConfigurationOptions/>", nest("trt:GetVideoSourceConfigurationOptionsResponse", videoSourceOptions))
+		l.answers(t, "<trt:GetVideoSources/>", `trt:GetVideoSourcesResponse
   trt:VideoSources token="video"
     tt:Framerate "15"
     tt:Resolution
       tt:Width "1280"
       tt:Height "720"
 `)
+	}
+	asTheLargest()
+	// The first encoder, which had that mode, takes another: the source does not follow.
+	l.accepts(t, put(t, put(t, setVideoEncoder, "<tt:Width>1280</tt:Width><tt:Height>720", "<tt:Width>640</tt:Width><tt:Height>360"),
+		"<tt:GovLength>25", "<tt:GovLength>14"))
+	asTheLargest()
+	l.answers(t, element("GetGuaranteedNumberOfVideoEncoderInstances", "ConfigurationToken", "video-source"),
+		"trt:GetGuaranteedNumberOfVideoEncoderInstancesResponse\n  trt:TotalNumber \"3\"\n")
 	l = start(t, func(spec *camera.Spec) { spec.Modes = spec.Modes[2:]; spec.Modes[0].FPS = 12.5 })
 	l.answers(t, "<trt:GetVideoSources/>", `trt:GetVideoSourcesResponse
   trt:VideoSources token="video"
