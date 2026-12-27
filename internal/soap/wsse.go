@@ -109,7 +109,7 @@ func (h *handler) checkToken(token *etree.Element, quiet bool) (identity, error)
 	shown := h.device.At(now)
 	if difference := at.Sub(shown); difference.Abs() > maxSkew {
 		if !quiet {
-			utils.Logger.Warn().Str("user", cut(user)).Time("camera", shown).Time("token", at).
+			utils.Logger.Warn().Str("camera", h.device.Name()).Str("user", cut(user)).Time("clock", shown).Time("token", at).
 				Stringer("difference", difference).
 				Msg("login refused: the password is right, and the clock of the client over a minute from the camera's")
 		}

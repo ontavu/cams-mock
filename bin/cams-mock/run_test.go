@@ -888,8 +888,10 @@ func TestNoPasswordIsShown(t *testing.T) {
 		}
 	})
 	shown.WriteString(logged.take())
-	if !strings.Contains(shown.String(), "request refused") {
-		t.Errorf("the log has nothing of the logins refused:\n%s", shown.String())
+	for _, refused := range []string{`"camera":"front","operation":"CreateUsers"`, `"camera":"front","profile":"main"`} {
+		if !strings.Contains(shown.String(), refused) {
+			t.Errorf("the log has no %s of the logins refused:\n%s", refused, shown.String())
+		}
 	}
 	for _, secret := range []string{password, wrong, other} {
 		if strings.Contains(shown.String(), secret) {

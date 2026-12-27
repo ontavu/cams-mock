@@ -428,6 +428,74 @@ func recorded(t testing.TB, reply *http.Response) *httptest.ResponseRecorder {
 	return w
 }
 
+// broken is a connection that takes nothing.
+type broken struct{ http.ResponseWriter }
+
+func (broken) Write([]byte) (int, error)        { return 0, io.ErrClosedPipe }
+func (broken) SetWriteDeadline(time.Time) error { return io.ErrClosedPipe }
+func (broken) FlushError() error                { return io.ErrClosedPipe }
+
+// Every line of the log on a request says which camera it was for: there may be 32 in it.
+func TestLogNamesTheCamera(t *testing.T) {
+	d := &device{accounts: map[string]account{"admin": {"s3cr3t", soap.LevelAdministrator}}}
+	answers := func(reply any, err error) soap.Operation {
+		return soap.Operation{Access: soap.PreAuth, Handle: func(context.Context, *soap.Request) (any, error) { return reply, err }}
+	}
+	h := soap.NewHandler(d, false, soap.Service{Namespace: ns.Device, Operations: map[string]soap.Operation{
+		"Login": operation(soap.ReadSystem),
+		"Then":  answers(soap.Then{Reply: done{}, Do: func() {}}, nil),
+		"Fails": answers(nil, errors.New("ours")),
+		"Mute":  answers(nil, &soap.Fault{Reason: "no", Detail: make(chan int)}),
+		"Panics": {Access: soap.PreAuth, Handle: func(context.Context, *soap.Request) (any, error) {
+			panic("here")
+		}},
+	}})
+	gone, leave := context.WithCancel(t.Context())
+	leave()
+	late := newToken("admin", "s3cr3t", time.Now().Add(-time.Hour)).String()
+	for _, tc := range []struct {
+		name, header, operation string
+		change                  func(*http.Request)
+		broken                  bool
+		says                    []string
+	}{
+		{name: "by HTTP", operation: "Login", change: func(r *http.Request) { r.Method = http.MethodGet }, says: []string{"request refused"}},
+		{name: "no login", operation: "Login", says: []string{"request refused"}},
+		{name: "a clock that is wrong", header: late, operation: "Login", says: []string{"login refused: the password is right", "request refused"}},
+		{name: "a fault", operation: "Other", says: []string{"request refused"}},
+		{name: "a failure", operation: "Fails", says: []string{"operation failed"}},
+		{name: "a fault that cannot be written", operation: "Mute", says: []string{"request refused", "fault not sent"}},
+		{name: "a panic", operation: "Panics", says: []string{"operation panicked"}},
+		{name: "a client that is gone", operation: "Fails", change: func(r *http.Request) { *r = *r.WithContext(gone) }, says: []string{"the client is gone"}},
+		{name: "a connection that is broken", operation: "Then", broken: true, says: []string{"no deadline to write", "reply not sent", "reply not flushed"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logged.take()
+			change := tc.change
+			if change == nil {
+				change = func(*http.Request) {}
+			}
+			post(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.broken {
+					w = broken{w}
+				}
+				h.ServeHTTP(w, r)
+			}), envelope(tc.header, "<d:"+tc.operation+"/>"), change)
+			text := logged.take()
+			for _, message := range tc.says {
+				if !strings.Contains(text, message) {
+					t.Errorf("the log has no %q: %s", message, text)
+				}
+			}
+			for line := range strings.Lines(text) {
+				if !strings.Contains(line, `"camera":"lab-1"`) {
+					t.Errorf("the camera is not in %s", line)
+				}
+			}
+		})
+	}
+}
+
 // An operation that waits, as PullMessages, is told when its client leaves, and
 // that is no failure of ours.
 func TestClientGone(t *testing.T) {

@@ -452,7 +452,7 @@ func TestToken_Time(t *testing.T) {
 				t.Fatalf("logged %d warnings, want 1", len(warnings))
 			}
 			got, created := warnings[0], fmt.Sprint(warnings[0]["token"])
-			if got["user"] != "admin" || got["camera"] != "2027-01-06T15:00:00Z" || got["difference"] != tc.difference ||
+			if got["user"] != "admin" || got["camera"] != "lab-1" || got["clock"] != "2027-01-06T15:00:00Z" || got["difference"] != tc.difference ||
 				created[:16] != tc.created[:16] {
 				t.Errorf("logged %v, want the difference %s", got, tc.difference)
 			}

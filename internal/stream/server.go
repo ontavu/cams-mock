@@ -83,6 +83,9 @@ const (
 
 	// logPeriod is the least time between two lines of the log on the same losses.
 	logPeriod = 10 * time.Second
+
+	// maxQuoted is how much is repeated in the log of what a client sent, in characters.
+	maxQuoted = 64
 )
 
 // ErrBadSetting is what New refuses its settings with.
@@ -559,7 +562,7 @@ func (h handler) OnDescribe(ctx *gortsplib.ServerHandlerOnDescribeCtx) (
 	st, status := h.s.open(src, profile)
 	h.s.mu.Unlock()
 	if status != base.StatusOK {
-		return answer(status), nil, nil
+		return refused(ctx.Conn, src.Camera.Name(), profile, "", status), nil, nil
 	}
 	return answer(status), st.rtsp, nil
 }
@@ -577,7 +580,7 @@ func (h handler) OnSetup(ctx *gortsplib.ServerHandlerOnSetupCtx) (*base.Response
 	address := ctx.Conn.NetConn().RemoteAddr().String()
 	st, status := h.s.enter(ctx.Session, src, profile, address)
 	if status != base.StatusOK {
-		return answer(status), nil, nil
+		return refused(ctx.Conn, src.Camera.Name(), profile, "", status), nil, nil
 	}
 	utils.Logger.Debug().Str("camera", src.Camera.Name()).Str("profile", profile).Str("address", address).
 		Msg("RTSP session started")
@@ -650,38 +653,60 @@ func (h handler) OnDecodeError(*gortsplib.ServerHandlerOnDecodeErrorCtx) {}
 
 func answer(status base.StatusCode) *base.Response { return &base.Response{StatusCode: status} }
 
+// refused is the answer to a request that is refused, which the log is told of. The camera and
+// the profile are those asked for, be they there or not. The user is that of a wrong login.
+func refused(conn *gortsplib.ServerConn, camera, profile, user string, status base.StatusCode) *base.Response {
+	line := utils.Logger.Debug().Str("camera", cut(camera)).Str("profile", cut(profile)).
+		Str("address", conn.NetConn().RemoteAddr().String())
+	if user != "" {
+		line = line.Str("user", cut(user))
+	}
+	line.Int("status", int(status)).Msg("RTSP request refused")
+	return answer(status)
+}
+
+// cut is the start of what a client sent, for the log.
+func cut(s string) string { return fmt.Sprintf("%.*s", maxQuoted, s) }
+
 // admit tells which profile of which camera a request is about, or refuses it.
 // The connection stays open after a refusal, but for a wrong credential.
 func (h handler) admit(conn *gortsplib.ServerConn, req *base.Request, path string) (
 	src *source, profile string, refusal *base.Response, err error) {
 	// RFC 2326 section 12.32. ONVIF clients ask so for the back channel of the
 	// sound, and then try without.
+	name, profile, two := strings.Cut(strings.TrimPrefix(path, "/"), "/") // of /camera/profile
 	if options, ok := req.Header["Require"]; ok {
-		refusal = answer(base.StatusOptionNotSupported)
+		refusal = refused(conn, name, profile, "", base.StatusOptionNotSupported)
 		refusal.Header = base.Header{"Unsupported": options}
 		return nil, "", refusal, nil
 	}
-	parts := strings.Split(path, "/") // of /camera/profile
-	if len(parts) != 3 || h.s.cameras[parts[1]] == nil {
-		return nil, "", answer(base.StatusNotFound), nil
+	src = h.s.cameras[name]
+	if src == nil || !two || strings.Contains(profile, "/") {
+		return nil, "", refused(conn, name, profile, "", base.StatusNotFound), nil
 	}
-	src, profile = h.s.cameras[parts[1]], parts[2]
 	if src.Camera.Down() {
-		return nil, "", answer(base.StatusServiceUnavailable), nil
+		return nil, "", refused(conn, name, profile, "", base.StatusServiceUnavailable), nil
 	}
-	if !h.s.opts.NoAuth && !authentic(src.Camera, conn, req) {
-		return nil, "", answer(base.StatusUnauthorized), liberrors.ErrServerAuth{}
+	c := h.s.listener.of(conn) // nil once it is closed
+	if !h.s.opts.NoAuth {
+		if user, ok := authentic(src.Camera, conn, req); !ok {
+			_, given := req.Header["Authorization"]
+			if !given && c != nil && !c.asked.Swap(true) { // as every login begins, which is not for the log
+				return nil, "", answer(base.StatusUnauthorized), liberrors.ErrServerAuth{}
+			}
+			return nil, "", refused(conn, name, profile, user, base.StatusUnauthorized), liberrors.ErrServerAuth{}
+		}
 	}
 	h.s.settle(conn)
-	if c := h.s.listener.of(conn); c != nil {
+	if c != nil {
 		c.sent.Store(0)
 	}
 	return src, profile, nil, nil
 }
 
-// authentic tells whether a request has the credential of a user of a camera,
-// of any level.
-func authentic(c *camera.Camera, conn *gortsplib.ServerConn, req *base.Request) bool {
+// authentic tells whose credential a request has, empty for none, and whether it is that of a
+// user of a camera, of any level.
+func authentic(c *camera.Camera, conn *gortsplib.ServerConn, req *base.Request) (name string, ok bool) {
 	var given headers.Authorization
 	if err := given.Unmarshal(req.Header["Authorization"]); err != nil {
 		given = headers.Authorization{} // none, or one that says nothing
@@ -694,7 +719,7 @@ func authentic(c *camera.Camera, conn *gortsplib.ServerConn, req *base.Request) 
 		user = camera.User{Name: "nobody"}
 	}
 	same := conn.VerifyCredentials(req, user.Name, user.Password)
-	return known && same
+	return given.Username, known && same
 }
 
 // tally counts losses, for a log that nobody can flood: the first is told at

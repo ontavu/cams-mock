@@ -261,6 +261,7 @@ type conn struct {
 
 	sent  atomic.Int64 // bytes, since the last request with a right login
 	plays atomic.Bool  // since the first PLAY, and for good: sent has no bound then
+	asked atomic.Bool  // for a login, once: it had sent none
 
 	// Of the goroutine that reads:
 	seen bool   // the first request has been looked at

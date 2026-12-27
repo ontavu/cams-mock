@@ -2743,3 +2743,82 @@ func TestLogOfASession(t *testing.T) {
 		}
 	}
 }
+
+// The log has a line for each request that is refused, which says whose camera it was for and
+// who asked, but for the one without a login that every login begins with. Of the login there
+// is the name alone.
+func TestLogOfRefusals(t *testing.T) {
+	t.Parallel()
+	source := newSource(t, builtin(t, "test"), "")
+	name := source.Camera.Name()
+	s := serve(t, setting{}, source)
+	address, nothing := s.url(source, sd), s.url(source, "nothing")
+	was := 0
+	// told is what has come since the last time: the line of a request of r, or no line when it
+	// has no status.
+	told := func(r *raw, want stream.Line) {
+		t.Helper()
+		lines := stream.Log.Of(name)
+		// Those of the sessions beside.
+		lines = slices.DeleteFunc(lines, func(l stream.Line) bool { return strings.Contains(l.Message, "session") })
+		var wanted []stream.Line
+		if want.Status != 0 {
+			want.Level, want.Camera, want.Address, want.Message = "debug", name, r.LocalAddr().String(), "RTSP request refused"
+			wanted = append(wanted, want)
+		}
+		if !slices.Equal(lines[was:], wanted) {
+			t.Errorf("the log has %+v, want %+v", lines[was:], wanted)
+		}
+		was = len(lines)
+	}
+
+	long := strings.Repeat("e", 65)
+	for _, user := range []string{admin.Name, "stranger", long} {
+		for _, method := range []base.Method{base.Describe, base.Setup} {
+			r := dial(t, s)
+			r.authenticate(address, user, "wr0ng-pa55word") // with a first request that has none
+			told(r, stream.Line{})
+			if method == base.Setup {
+				r.setup(base.StatusUnauthorized, address, 0)
+			} else {
+				r.do(base.StatusUnauthorized, method, address, nil)
+			}
+			told(r, stream.Line{Profile: sd, User: user[:min(len(user), 64)], Status: base.StatusUnauthorized})
+		}
+	}
+	never := dial(t, s)
+	never.do(base.StatusUnauthorized, base.Describe, address, nil)
+	told(never, stream.Line{})
+	never.do(base.StatusUnauthorized, base.Describe, address, nil)
+	told(never, stream.Line{Profile: sd, Status: base.StatusUnauthorized})
+
+	r := dial(t, s)
+	r.authenticate(address, admin.Name, password)
+	r.do(base.StatusOK, base.Describe, address, nil)
+	told(r, stream.Line{})
+	r.do(base.StatusNotFound, base.Describe, nothing, nil)
+	told(r, stream.Line{Profile: "nothing", Status: base.StatusNotFound})
+	r.setup(base.StatusNotFound, nothing, 0)
+	told(r, stream.Line{Profile: "nothing", Status: base.StatusNotFound})
+	r.do(base.StatusNotFound, base.Describe, "rtsp://"+s.host+"/"+name+"/"+strings.Repeat("é", 65), nil)
+	told(r, stream.Line{Profile: strings.Repeat("é", 64), Status: base.StatusNotFound})
+
+	for range stream.MaxSessionsPerCamera {
+		r := dial(t, s)
+		r.authenticate(address, admin.Name, password)
+		r.setup(base.StatusOK, address, 0)
+	}
+	r.setup(base.StatusNotEnoughBandwidth, address, 0)
+	told(r, stream.Line{Profile: sd, Status: base.StatusNotEnoughBandwidth})
+
+	// The camera is what was asked for, be it there or not.
+	r.do(base.StatusNotFound, base.Describe, "rtsp://"+s.host+"/none-"+name+"/"+sd, nil)
+	if lines := stream.Log.Of("none-" + name); len(lines) != 1 || lines[0].Profile != sd || lines[0].Status != base.StatusNotFound {
+		t.Errorf("for a camera that is not there the log has %+v", lines)
+	}
+	for _, secret := range []string{password, "wr0ng-pa55word", "Digest", "nonce", "response"} {
+		if strings.Contains(stream.Log.String(), secret) {
+			t.Errorf("the log has %q", secret)
+		}
+	}
+}

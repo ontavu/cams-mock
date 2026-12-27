@@ -120,6 +120,9 @@ type Service struct {
 
 // Device is what is needed of a camera.
 type Device interface {
+	// Name is that of the camera, for the log.
+	Name() string
+
 	// Account is a user of the camera, by name.
 	Account(name string) (password string, level Level, ok bool)
 
@@ -194,13 +197,14 @@ type handler struct {
 type exchange struct {
 	w          http.ResponseWriter
 	r          *http.Request
+	camera     string     // its name, for the log
 	operation  string     // for the log
 	header     Addressing // of the reply
 	body, tree place      // among those of the limits
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	x := &exchange{w: w, r: r, body: place{of: h.limits.bodies}, tree: place{of: h.limits.trees}}
+	x := &exchange{w: w, r: r, camera: h.device.Name(), body: place{of: h.limits.bodies}, tree: place{of: h.limits.trees}}
 	defer x.giveBack()
 	defer func() {
 		if v := recover(); v != nil {
@@ -211,7 +215,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	data, status, problem := h.receive(x)
 	if status != http.StatusOK {
 		if problem != tooMany { // which is counted
-			utils.Logger.Debug().Int("status", status).Str("reason", problem).Msg("request refused")
+			utils.Logger.Debug().Str("camera", x.camera).Int("status", status).Str("reason", problem).Msg("request refused")
 		}
 		// Otherwise net/http reads the rest of the body before it answers, for as long as the
 		// client takes to send it, and the time to write goes by.
@@ -366,7 +370,7 @@ func (x *exchange) limitWriting() {
 	err := http.NewResponseController(x.w).SetWriteDeadline(time.Now().Add(writeTimeout))
 	if err != nil && !errors.Is(err, http.ErrNotSupported) { // which a recorder gives
 		// The connection is broken, as the writing will find.
-		utils.Logger.Debug().Str("operation", x.operation).Err(err).Msg("no deadline to write")
+		utils.Logger.Debug().Str("camera", x.camera).Str("operation", x.operation).Err(err).Msg("no deadline to write")
 	}
 }
 
@@ -390,7 +394,7 @@ func (x *exchange) send(status int, content any) error {
 	x.w.WriteHeader(status)
 	if _, err := x.w.Write(document); err != nil {
 		// Too late to say so to a client that is gone.
-		utils.Logger.Debug().Str("operation", x.operation).Err(err).Msg("reply not sent")
+		utils.Logger.Debug().Str("camera", x.camera).Str("operation", x.operation).Err(err).Msg("reply not sent")
 	}
 	return nil
 }
@@ -408,7 +412,7 @@ func (x *exchange) after(do func()) {
 	// write after this.
 	if err := http.NewResponseController(x.w).Flush(); err != nil {
 		// Too late to say so to a client that is gone, and some writers have no Flush.
-		utils.Logger.Debug().Str("operation", x.operation).Err(err).Msg("reply not flushed")
+		utils.Logger.Debug().Str("camera", x.camera).Str("operation", x.operation).Err(err).Msg("reply not flushed")
 	}
 	do()
 }
@@ -420,21 +424,21 @@ func (x *exchange) fail(err error) {
 	var login challenge
 	switch {
 	case errors.As(err, &login):
-		utils.Logger.Debug().Str("operation", x.operation).Err(err).Msg("request refused")
+		utils.Logger.Debug().Str("camera", x.camera).Str("operation", x.operation).Err(err).Msg("request refused")
 		x.w.Header().Set("WWW-Authenticate", string(login))
 		x.refuse(http.StatusUnauthorized, "Unauthorized")
 		return
 	case errors.As(err, &fault):
-		utils.Logger.Debug().Str("operation", x.operation).Err(err).Msg("request refused")
+		utils.Logger.Debug().Str("camera", x.camera).Str("operation", x.operation).Err(err).Msg("request refused")
 	case x.r.Context().Err() != nil:
-		utils.Logger.Debug().Str("operation", x.operation).Err(err).Msg("the client is gone")
+		utils.Logger.Debug().Str("camera", x.camera).Str("operation", x.operation).Err(err).Msg("the client is gone")
 		fault = failure()
 	default:
-		utils.Logger.Error().Str("operation", x.operation).Err(err).Msg("operation failed")
+		utils.Logger.Error().Str("camera", x.camera).Str("operation", x.operation).Err(err).Msg("operation failed")
 		fault = failure()
 	}
 	if err := x.sendFault(fault); err != nil {
-		utils.Logger.Error().Str("operation", x.operation).Err(err).Msg("fault not sent")
+		utils.Logger.Error().Str("camera", x.camera).Str("operation", x.operation).Err(err).Msg("fault not sent")
 		x.sendFailure()
 	}
 }
@@ -446,7 +450,7 @@ func (x *exchange) panicked(v any) {
 	if err, ok := v.(runtime.Error); ok {
 		text = err.Error()
 	}
-	utils.Logger.Error().Str("operation", x.operation).Str("panic", text).Bytes("stack", debug.Stack()).
+	utils.Logger.Error().Str("camera", x.camera).Str("operation", x.operation).Str("panic", text).Bytes("stack", debug.Stack()).
 		Msg("operation panicked")
 }
 
@@ -464,7 +468,7 @@ func (x *exchange) sendFault(f *Fault) error {
 // sendFailure sends the fault that says nothing.
 func (x *exchange) sendFailure() {
 	if err := x.sendFault(failure()); err != nil {
-		utils.Logger.Error().Str("operation", x.operation).Err(err).Msg("fault not sent")
+		utils.Logger.Error().Str("camera", x.camera).Str("operation", x.operation).Err(err).Msg("fault not sent")
 	}
 }
 

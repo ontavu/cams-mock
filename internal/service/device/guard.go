@@ -22,7 +22,7 @@ import (
 	"github.com/ontavu/cams-mock/internal/soap"
 )
 
-// Guard is what a SOAP handler asks of a camera, for soap.NewHandler: its users, with
+// Guard is what a SOAP handler asks of a camera, for soap.NewHandler: its name, its users, with
 // their password and level, its clock, and whether it is down. The camera is asked each
 // time, so that a change is in force from the next request on.
 //
@@ -35,6 +35,8 @@ func Guard(cam *camera.Camera) soap.Device {
 // The String of a camera would not do: fmt calls none on what is in a field, and for a
 // verb that a pointer has not, as %s, it prints all that is behind it.
 type guard struct{ camera func() *camera.Camera }
+
+func (g guard) Name() string { return g.camera().Name() }
 
 func (g guard) Account(name string) (password string, level soap.Level, ok bool) {
 	user, ok := g.camera().User(name)

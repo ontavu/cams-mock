@@ -319,6 +319,7 @@ type device struct{}
 func (device) Account(string) (string, soap.Level, bool) { return "", "", false }
 func (device) At(t time.Time) time.Time                  { return t }
 func (device) Down() bool                                { return false }
+func (device) Name() string                              { return "lab-1" }
 
 type pulled struct {
 	XMLName xml.Name `xml:"tds:Pulled"`

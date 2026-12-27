@@ -99,6 +99,7 @@ func (d *device) Account(name string) (string, soap.Level, bool) {
 
 func (d *device) At(host time.Time) time.Time { return host.Add(d.offset) }
 func (d *device) Down() bool                  { return d.down }
+func (d *device) Name() string                { return "lab-1" }
 
 // operation answers with an element of its own, in tds.
 func operation(access soap.Access) soap.Operation {

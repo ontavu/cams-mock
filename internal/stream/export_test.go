@@ -117,8 +117,9 @@ type Lines struct {
 
 // Line is a line of the log.
 type Line struct {
-	Level, Camera, Profile, Address, Message string
-	Count                                    uint64
+	Level, Camera, Profile, Address, User, Message string
+	Status                                         base.StatusCode
+	Count                                          uint64
 }
 
 // Write takes one line, as the loggers write them.
