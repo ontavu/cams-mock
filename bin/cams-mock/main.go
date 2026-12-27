@@ -18,8 +18,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log"
 	"os"
 	// The zones are in the binary, for an image that has no database of them.
 	_ "time/tzdata"
@@ -38,10 +40,21 @@ const (
 
 func main() {
 	utils.Logger = utils.Logger.Level(infoLevel)
+	log.SetFlags(0)
+	log.SetOutput(libraryLog{})
 	ctx, stop := utils.OnSignals(context.Background())
 	status := execute(ctx, newCommand())
 	stop()
 	os.Exit(status)
+}
+
+// libraryLog has what the libraries print, by the logger of the standard library, go to ours
+// at debug: net/http repeats there what the consumer of a Subscribe says out of turn.
+type libraryLog struct{}
+
+func (libraryLog) Write(line []byte) (int, error) {
+	utils.Logger.Debug().Msg(string(bytes.TrimSpace(line)))
+	return len(line), nil
 }
 
 // execute runs cmd, whose commands stop when ctx is done, and returns the exit

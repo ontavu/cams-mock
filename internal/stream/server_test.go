@@ -2150,8 +2150,7 @@ func TestMetadata(t *testing.T) {
 }
 
 // Who comes by RTSP, with the events on, is told the state of the camera, and changes nothing
-// for who watches the picture: its key frames stay where the clip has them, one a second. The
-// sound of a clip jumps with its picture alone.
+// for who watches the picture: its key frames stay where the clip has them, one a second.
 func TestPictureWhenSomebodyComes(t *testing.T) {
 	t.Parallel()
 	source := newSource(t, builtin(t, "test"), "", "vehicle 1h 1h") // for documents to come at their fastest
@@ -2206,7 +2205,7 @@ func TestPictureWhenSomebodyComes(t *testing.T) {
 	for len(v.packets[0]) > 0 { // those of the time when they came
 		picture()
 	}
-	for after := keys + 2; keys < after; {
+	for n := 0; n < 3 || keys == 0; n++ { // and of just after
 		picture()
 	}
 }

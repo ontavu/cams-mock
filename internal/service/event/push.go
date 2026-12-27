@@ -124,7 +124,10 @@ func (s *service) post(ctx context.Context, address string, document []byte) (in
 		return 0, err
 	}
 	// Nothing in the body is of use, and to fail to read it changes nothing to the status.
-	_, err = io.Copy(io.Discard, io.LimitReader(response.Body, maxAnswer))
+	// That of a 101 is the connection itself: the end of ctx would not end a read of it.
+	if response.StatusCode != http.StatusSwitchingProtocols {
+		_, err = io.Copy(io.Discard, io.LimitReader(response.Body, maxAnswer))
+	}
 	if err := errors.Join(err, response.Body.Close()); err != nil {
 		s.log(address, err, 0)
 	}

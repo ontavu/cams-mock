@@ -34,12 +34,14 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/bluenviron/gortsplib/v5"
 	"github.com/bluenviron/gortsplib/v5/pkg/base"
+	"github.com/bluenviron/gortsplib/v5/pkg/description"
 	"github.com/bluenviron/gortsplib/v5/pkg/format"
 	"github.com/bluenviron/mediacommon/v2/pkg/codecs/h264"
 	"github.com/ontavu/cams-go-utils/utils"
@@ -393,11 +395,13 @@ func tunnelURL(cfg *config.Config, camera int, profile string) string {
 // viewer plays a stream.
 type viewer struct {
 	*gortsplib.Client
-	format  format.Format // of its pictures
-	packets chan *rtp.Packet
+	format    format.Format // of its pictures
+	packets   chan *rtp.Packet
+	documents chan string  // of its metadata, each whole
+	lost      atomic.Int64 // the packets that have not come, of all its tracks
 }
 
-// watch plays the pictures of a stream, until the test ends. Its address may be one for
+// watch plays a stream, all of its tracks, until the test ends. Its address may be one for
 // RTSP through HTTP, which has no scheme of its own.
 func watch(t testing.TB, address, password string, protocol gortsplib.Protocol) (*viewer, error) {
 	t.Helper()
@@ -411,8 +415,9 @@ func watch(t testing.TB, address, password string, protocol gortsplib.Protocol) 
 	}
 	u.User = url.UserPassword(user, password)
 	v := &viewer{
-		Client:  &gortsplib.Client{Scheme: u.Scheme, Host: u.Host, Protocol: &protocol, Tunnel: tunnel},
-		packets: make(chan *rtp.Packet, 1<<10),
+		Client:    &gortsplib.Client{Scheme: u.Scheme, Host: u.Host, Protocol: &protocol, Tunnel: tunnel},
+		packets:   make(chan *rtp.Packet, 1<<10),
+		documents: make(chan string, 1<<10),
 	}
 	if err := v.Start(); err != nil {
 		return nil, err
@@ -426,12 +431,32 @@ func watch(t testing.TB, address, password string, protocol gortsplib.Protocol) 
 		return nil, fmt.Errorf("SETUP: %w", err)
 	}
 	v.format = desc.Medias[0].Formats[0]
-	v.OnPacketRTP(desc.Medias[0], v.format, func(p *rtp.Packet) {
-		select {
-		case v.packets <- p:
-		default: // the test has seen enough
-		}
-	})
+	for i, m := range desc.Medias {
+		var last *rtp.Packet
+		var document []byte
+		v.OnPacketRTP(m, m.Formats[0], func(p *rtp.Packet) {
+			if last != nil {
+				v.lost.Add(int64(p.SequenceNumber - last.SequenceNumber - 1))
+			}
+			last = p
+			switch {
+			case i == 0:
+				select {
+				case v.packets <- p:
+				default: // the test has seen enough
+				}
+			case m.Type == description.MediaTypeApplication:
+				if document = append(document, p.Payload...); !p.Marker {
+					return
+				}
+				select {
+				case v.documents <- string(document):
+				default:
+				}
+				document = nil
+			}
+		})
+	}
 	if _, err := v.Play(nil); err != nil {
 		return nil, fmt.Errorf("PLAY: %w", err)
 	}

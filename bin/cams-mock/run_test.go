@@ -43,6 +43,7 @@ import (
 	"github.com/ontavu/cams-go-utils/utils"
 	"github.com/ontavu/cams-mock/internal/config"
 	"github.com/ontavu/onvif/v2/device"
+	"github.com/ontavu/onvif/v2/event"
 	"github.com/ontavu/onvif/v2/media"
 	"github.com/ontavu/onvif/v2/networking"
 	"github.com/ontavu/onvif/v2/sdk"
@@ -378,7 +379,12 @@ func post(operation, headers string) string {
 // said is the answer to a request, without its body.
 func said(t testing.TB, c net.Conn, request string) (*http.Response, error) {
 	t.Helper()
-	if err := c.SetDeadline(time.Now().Add(patience)); err != nil {
+	return saidWithin(t, c, request, patience)
+}
+
+func saidWithin(t testing.TB, c net.Conn, request string, most time.Duration) (*http.Response, error) {
+	t.Helper()
+	if err := c.SetDeadline(time.Now().Add(most)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := io.WriteString(c, request); err != nil {
@@ -873,6 +879,11 @@ func TestProcess(t *testing.T) {
 		if err := cmd.Start(); err != nil {
 			t.Fatal(err)
 		}
+		defer func() { // a test that fails leaves no process behind
+			if cmd.ProcessState == nil {
+				t.Logf("the process is killed: %v, %v", cmd.Process.Kill(), cmd.Wait())
+			}
+		}()
 		// Until its lines are there, or its end.
 		lines := bufio.NewScanner(out)
 		var got []string
@@ -894,6 +905,7 @@ func TestProcess(t *testing.T) {
 		if reply, err := said(t, dial(t, first), "GET / HTTP/1.1\r\nHost: a\r\n\r\n"); err != nil || reply.StatusCode != http.StatusMethodNotAllowed {
 			t.Errorf("a camera answers %v, %v", reply, err)
 		}
+		notifyTalker(t, fmt.Sprintf("http://127.0.0.1:%d/onvif/device_service", first))
 		if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
 			t.Fatal(err)
 		}
@@ -906,4 +918,37 @@ func TestProcess(t *testing.T) {
 		return
 	}
 	t.Fatalf("one of the ports was taken, %d times", draws)
+}
+
+// notifyTalker has a camera notify a consumer that says more than its answer, which net/http
+// prints by the standard logger, and waits until it is done with it.
+func notifyTalker(t *testing.T, camera string) {
+	t.Helper()
+	talker, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer talker.Close()
+	left := make(chan error, 1)
+	go func() {
+		c, err := talker.Accept()
+		if err == nil {
+			defer c.Close()
+			_, err = http.ReadRequest(bufio.NewReader(c))
+		}
+		if err == nil {
+			_, err = io.WriteString(c, "HTTP/1.1 204 No Content\r\n\r\nand more")
+		}
+		if err == nil {
+			_, err = io.Copy(io.Discard, c)
+		}
+		left <- err
+	}()
+	address := event.EndpointReferenceType{Address: event.AttributedURIType("http://" + talker.Addr().String())}
+	if _, err := event.Call_Subscribe(t.Context(), connect(t, camera).calls, event.Subscribe{ConsumerReference: address}); err != nil {
+		t.Fatal(err)
+	}
+	if err := next(t, left, "end of the connection to the consumer"); err != nil && !errors.Is(err, syscall.ECONNRESET) {
+		t.Error(err)
+	}
 }

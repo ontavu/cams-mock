@@ -131,6 +131,10 @@ func (n notification) tree(t testing.TB) string {
 	return stripped(treeOf(&servicetest.Reply{Body: n.envelope(t).Body.Parent().Parent()}))
 }
 
+func messageID(envelope *servicetest.Reply) string {
+	return soap.Text(envelope.Body, "../../Header/MessageID")
+}
+
 // notifyTree is that of a Notify for the consumer at an address.
 func notifyTree(to string, messages ...string) string {
 	return nest("s:Envelope", nest("s:Header",
@@ -210,7 +214,6 @@ func TestNotify(t *testing.T) {
 		if got, want := first.tree(t), notifyTree(consumerURL, alarm(began, "Initialized", "true")); got != want {
 			t.Errorf("the notification is\n%swant\n%s", got, want)
 		}
-		id := func(e *servicetest.Reply) string { return soap.Text(e.Body, "../../Header/MessageID") }
 		time.Sleep(3 * time.Second)
 		second := l.consumer.received()
 		if len(second) != 1 {
@@ -220,8 +223,8 @@ func TestNotify(t *testing.T) {
 		if got, want := messagesOf(crossing), "2010-06-01T12:00:02.000Z Crossed ObjectId="+l.object(t, 2*time.Second); !slices.Equal(got, []string{want}) {
 			t.Errorf("the second has %q, want %q", got, want)
 		}
-		if id(envelope) == id(crossing) {
-			t.Errorf("both have the identifier %s", id(crossing))
+		if messageID(envelope) == messageID(crossing) {
+			t.Errorf("both have the identifier %s", messageID(crossing))
 		}
 		time.Sleep(time.Second)
 		l.notifies(t, "2010-06-01T12:00:04.000Z MotionAlarm Changed State=false")
@@ -264,7 +267,7 @@ func TestSeveralMessages(t *testing.T) {
 }
 
 // Each consumer of a camera is sent its events at its own address, which the wsa:To of
-// each Notify has.
+// each Notify has, by a message of its own.
 func TestTwoConsumers(t *testing.T) {
 	inABubble(t, func(t *testing.T, l *lab) {
 		const other = "http://other.invalid/events"
@@ -273,9 +276,14 @@ func TestTwoConsumers(t *testing.T) {
 		notified := func(message string) {
 			t.Helper()
 			got := map[string]string{} // by where it was sent, in no order
+			ids := map[string]bool{}
 			all := l.consumer.received()
 			for _, n := range all {
 				got[n.url] = n.tree(t)
+				ids[messageID(n.envelope(t))] = true
+			}
+			if len(ids) != len(all) {
+				t.Errorf("%d notifications have the identifiers %v", len(all), ids)
 			}
 			want := map[string]string{consumerURL: notifyTree(consumerURL, message), other: notifyTree(other, message)}
 			if len(all) != len(want) || !maps.Equal(got, want) {
@@ -433,6 +441,11 @@ func TestFailingConsumer(t *testing.T) {
 			}
 			<-r.Context().Done()
 		}, ""},
+		// The connection is no more of HTTP, and nothing would end the wait for what it says.
+		"another protocol": {hijack(t, func(w io.Writer) error {
+			_, err := io.WriteString(w, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: none\r\n\r\n")
+			return err
+		}), "status 101"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			inABubble(t, func(t *testing.T, l *lab) {

@@ -10,9 +10,8 @@ It stands in for real cameras, with no hardware:
 
 It is a test tool, not a camera: do not expose it to the Internet.
 
-**Status:** in development. The cameras are found by WS-Discovery, answer the ONVIF device and
-media services, and stream over RTSP.
-Not there yet: the event service and the metadata stream.
+**Status:** in development. The cameras are found by WS-Discovery, answer the ONVIF device,
+media and event services, and stream over RTSP, metadata included.
 
 ## Running it
 

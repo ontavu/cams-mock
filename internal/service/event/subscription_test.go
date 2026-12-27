@@ -414,19 +414,24 @@ func handleOf(services []soap.Service, operation string) func(context.Context, *
 // one is cut to a millisecond, and the TerminationTime is rounded up to one. The dates of a
 // fault are cut: a MaximumTime that is later than the longest life would be refused.
 func TestPullBetweenTwoMilliseconds(t *testing.T) {
-	inABubble(t, func(t *testing.T, l *lab) {
-		manager := l.subscriptionPath(t, createPullPoint)
-		time.Sleep(1500 * time.Microsecond)
-		reply := l.server.Post(t, "viewer", manager, pull("PT1M", 1))
-		current, end := soap.Text(reply.Body, "CurrentTime"), soap.Text(reply.Body, "TerminationTime")
-		if current != "2010-06-01T12:00:00.001Z" || end != "2010-06-01T12:01:00.002Z" {
-			t.Errorf("the times are %q and %q: %s", current, end, reply.Raw)
-		}
-		refused := l.server.Post(t, "viewer", manager, "<wsnt:Renew><wsnt:TerminationTime>PT0S</wsnt:TerminationTime></wsnt:Renew>")
-		if got := soap.Text(refused.Body, ".//MaximumTime"); got != "2010-06-01T13:00:00.001Z" {
-			t.Errorf("the MaximumTime is %q: %s", got, refused.Raw)
-		}
-	})
+	// On each side of the middle, where the nearest millisecond is the one before or the next.
+	for _, after := range []time.Duration{1200 * time.Microsecond, 1700 * time.Microsecond} {
+		t.Run(after.String(), func(t *testing.T) {
+			inABubble(t, func(t *testing.T, l *lab) {
+				manager := l.subscriptionPath(t, createPullPoint)
+				time.Sleep(after)
+				reply := l.server.Post(t, "viewer", manager, pull("PT1M", 1))
+				current, end := soap.Text(reply.Body, "CurrentTime"), soap.Text(reply.Body, "TerminationTime")
+				if current != "2010-06-01T12:00:00.001Z" || end != "2010-06-01T12:01:00.002Z" {
+					t.Errorf("the times are %q and %q: %s", current, end, reply.Raw)
+				}
+				refused := l.server.Post(t, "viewer", manager, "<wsnt:Renew><wsnt:TerminationTime>PT0S</wsnt:TerminationTime></wsnt:Renew>")
+				if got := soap.Text(refused.Body, ".//MaximumTime"); got != "2010-06-01T13:00:00.001Z" {
+					t.Errorf("the MaximumTime is %q: %s", got, refused.Raw)
+				}
+			})
+		})
+	}
 }
 
 // How long a subscription lives is what the client says, by a duration or by a date of the
@@ -677,6 +682,26 @@ func TestTooManySubscriptions(t *testing.T) {
 		l.refuses(t, path, createPullPoint, createFailed, "at most 10")
 		time.Sleep(time.Minute)
 		l.subscriptionPath(t, createPullPoint)
+	})
+}
+
+// The program opens its ports before its parts run: a pull that comes before the broker has
+// begun waits for what happens, as any other.
+func TestPullBeforeTheBrokerRuns(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cam := servicetest.Camera(t)
+		l := &lab{cam: cam, broker: events.New(cam, builtin(t, "steady"))}
+		l.setClock(t, began)
+		l.server = servicetest.Serve(t, cam, event.New(cam, l.broker, event.NewClient())...)
+		manager := l.subscriptionPath(t, createPullPoint)
+		l.pulls(t, manager, 9, began+" MotionAlarm Initialized State=true")
+		var running sync.WaitGroup
+		running.Go(func() {
+			time.Sleep(time.Second)
+			l.broker.Run(t.Context())
+		})
+		t.Cleanup(running.Wait)
+		l.pulls(t, manager, 9, "2010-06-01T12:00:02.000Z Crossed ObjectId="+l.object(t, 2*time.Second))
 	})
 }
 

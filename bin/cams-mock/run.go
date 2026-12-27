@@ -33,6 +33,7 @@ import (
 	"github.com/ontavu/cams-mock/internal/media"
 	"github.com/ontavu/cams-mock/internal/scene"
 	"github.com/ontavu/cams-mock/internal/service/device"
+	"github.com/ontavu/cams-mock/internal/service/event"
 	mediaservice "github.com/ontavu/cams-mock/internal/service/media"
 	"github.com/ontavu/cams-mock/internal/soap"
 	"github.com/ontavu/cams-mock/internal/stream"
@@ -82,6 +83,9 @@ func play(ctx context.Context, cfg *config.Config, host string, iface *net.Inter
 		return err
 	}
 
+	consumers := event.NewClient()
+	defer consumers.CloseIdleConnections() // the brokers have returned: nobody is called any more
+
 	// All the ports are open before anything is served: a client that finds a camera finds
 	// them all, and one port that is taken leaves none open.
 	requests, connections := soap.NewLimits(), new(web.Limits)
@@ -91,8 +95,10 @@ func play(ctx context.Context, cfg *config.Config, host string, iface *net.Inter
 			_, err := events.ParseFilter(spec, s.Events.Topics())
 			return err
 		}
-		handler := requests.NewHandler(device.Guard(s.Camera), cfg.InsecureNoAuth,
-			device.New(s.Camera, mediaservice.Offered()), mediaservice.New(s.Camera, streams, checkFilter))
+		services := append(event.New(s.Camera, s.Events, consumers),
+			device.New(s.Camera, mediaservice.Offered(), event.Offered()),
+			mediaservice.New(s.Camera, streams, checkFilter))
+		handler := requests.NewHandler(device.Guard(s.Camera), cfg.InsecureNoAuth, services...)
 		address := net.JoinHostPort(host, strconv.Itoa(cfg.Cameras[i].HTTPPort))
 		if servers[i], err = connections.Listen(address, streams.Tunnel(handler)); err != nil {
 			return fmt.Errorf("camera %q: web server: %w: want a port that can be listened on: "+

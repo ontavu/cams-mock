@@ -685,7 +685,8 @@ func TestManySynchronizationPoints(t *testing.T) {
 
 // Who comes to watch a profile has its metadata tell the state of the properties again, and
 // changes nothing else: no packet of the picture or of the sound, and nothing of another
-// profile. A synchronization point, ONVIF Media section 5.18.1, is whole all the same.
+// profile; nor any document when the events are off. A synchronization point, ONVIF Media
+// section 5.18.1, is whole all the same.
 func TestMetadataForWhoComes(t *testing.T) {
 	pictures, tone := builtin(t, "test", media.H264), builtin(t, "", media.PCMU)
 	synctest.Test(t, func(t *testing.T) {
@@ -717,10 +718,10 @@ func TestMetadataForWhoComes(t *testing.T) {
 			t.Cleanup(st.player.stop)
 			src.streams[profile] = st
 		}
-		// comes is what the library does when somebody has begun to watch sd.
-		comes := func() {
+		// comes is what the library does when somebody has begun to watch a profile.
+		comes := func(profile string) {
 			conn := &gortsplib.ServerConn{}
-			conn.SetUserData(&viewer{source: src, stream: src.streams["sd"], profile: "sd"})
+			conn.SetUserData(&viewer{source: src, stream: src.streams[profile], profile: profile})
 			handler{s}.OnResponse(conn, nil)
 		}
 
@@ -769,13 +770,13 @@ func TestMetadataForWhoComes(t *testing.T) {
 		time.Sleep(1500 * ms)
 		take()
 		// Half a second after the last document: the state is told with the next picture.
-		comes()
+		comes("sd")
 		step("somebody comes", 200*ms, "1.51s MotionAlarm Initialized true")
 		// Just after a document: at the end of lookPeriod from it.
-		comes()
+		comes("sd")
 		step("somebody just after", 200*ms, "1.71s MotionAlarm Initialized true")
 		for range 100 { // and however many come
-			comes()
+			comes("sd")
 			time.Sleep(10 * ms)
 		}
 		synctest.Wait()
@@ -790,15 +791,15 @@ func TestMetadataForWhoComes(t *testing.T) {
 
 		// A synchronization point is whole, whether somebody comes at the same moment or not,
 		// and whichever is first.
-		point := func() { s.Synchronize(l.Camera.Name(), "sd") }
+		point := func(profile string) { s.Synchronize(l.Camera.Name(), profile) }
 		picture := src.streams["sd"].tracks[0].(*track)
 		for _, test := range []struct {
 			what string
-			ask  []func()
+			ask  []func(profile string)
 		}{
-			{"a synchronization point", []func(){point}},
-			{"a synchronization point, then somebody", []func(){point, comes}},
-			{"somebody, then a synchronization point", []func(){comes, point}},
+			{"a synchronization point", []func(string){point}},
+			{"a synchronization point, then somebody", []func(string){point, comes}},
+			{"somebody, then a synchronization point", []func(string){comes, point}},
 		} {
 			// Far from a key frame, one every 25, for it to be a jump that brings the next one.
 			for time.Sleep(2500 * ms); ; time.Sleep(40 * ms) {
@@ -810,7 +811,7 @@ func TestMetadataForWhoComes(t *testing.T) {
 			out["sd"].take()
 			out["hd"].take()
 			for _, ask := range test.ask {
-				ask()
+				ask("sd")
 			}
 			time.Sleep(200 * ms)
 			synctest.Wait()
@@ -822,6 +823,40 @@ func TestMetadataForWhoComes(t *testing.T) {
 			if len(docs) != 1 || len(docs[0].Events) != 1 || docs[0].Events[0].Message.Message.Operation != "Initialized" {
 				t.Errorf("%s: %d documents, want one with the state", test.what, len(docs))
 			}
+		}
+
+		// Both at one moment have the state told once, not only when a picture is due too, which
+		// goes first and lets the second one be seen in time. The metadata of hd are alone to be
+		// due every 200 ms from the start: it is asked 5 ms before.
+		for _, asked := range [][]func(string){{point, comes}, {comes, point}} {
+			time.Sleep(395*ms - time.Since(began)%(200*ms))
+			out["hd"].take()
+			for _, ask := range asked {
+				ask("hd")
+			}
+			time.Sleep(450 * ms)
+			synctest.Wait()
+			states := 0
+			for _, d := range documents(t, of(out["hd"].take(), src.streams["hd"].tracks[2].describe())) {
+				states += len(d.Events)
+			}
+			if states != 1 {
+				t.Errorf("a synchronization point and somebody at once: the state %d times, want once", states)
+			}
+		}
+
+		// With the events off there is no state to tell, and the documents go on, one a second.
+		l.set(t, with(true, false))
+		time.Sleep(1500 * ms)
+		out["sd"].take()
+		for range 20 {
+			comes("sd")
+			time.Sleep(100 * ms)
+		}
+		synctest.Wait()
+		docs := documents(t, of(out["sd"].take(), src.streams["sd"].tracks[2].describe()))
+		if len(docs) != 2 || docs[1].at.Sub(docs[0].at) != time.Second {
+			t.Errorf("somebody comes without the events: %d documents in two seconds, want one a second", len(docs))
 		}
 	})
 }

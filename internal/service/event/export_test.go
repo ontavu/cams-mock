@@ -15,7 +15,17 @@
 
 package event
 
-import "github.com/ontavu/cams-mock/internal/events"
+import (
+	"net/http"
+
+	"github.com/ontavu/cams-mock/internal/events"
+)
 
 // TopicSet is the element for these topics, which are not always those of a policy.
 func TopicSet(topics []events.Topic) any { return topicSet(topics) }
+
+// NewClientBy is NewClient, which opens its connections, those of TLS too, by dial.
+func NewClientBy(dial dial) *http.Client { return newClient(dial, dial) }
+
+// HasProxy tells whether a client of NewClient may go through a proxy.
+func HasProxy(c *http.Client) bool { return c.Transport.(transport).Proxy != nil }
