@@ -403,6 +403,59 @@ func TestSameSceneEveryWay(t *testing.T) {
 	}
 }
 
+// The connections to the consumers are kept from one notification to the next, as many as the
+// cameras together have subscriptions. Here the consumer answers once it is called for all of
+// them, so that each needs a connection of its own, however busy the machine is.
+func TestConnectionsToConsumers(t *testing.T) {
+	const cameras, all, times = 2, 2 * events.MaxSubscriptions, 3
+	cfg := withoutLogin(t, "", fmt.Sprintf("lab,count=%d,events=quiet", cameras))
+	start(t, cfg)
+	type call struct {
+		from   string // the address of its connection
+		answer chan struct{}
+	}
+	calls := make(chan call)
+	c := consume(t, func(w http.ResponseWriter, r *http.Request) {
+		one := call{r.RemoteAddr, make(chan struct{})}
+		select {
+		case calls <- one:
+		case <-r.Context().Done():
+			return
+		}
+		select {
+		case <-one.answer:
+		case <-r.Context().Done():
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	ask := newCaller(t)
+	var subscriptions []string
+	for i := range all {
+		at := fmt.Sprintf("http://127.0.0.1:%d/onvif/event_service", cfg.Cameras[i%cameras].HTTPPort)
+		subscriptions = append(subscriptions, ask.subscribe(t, at, subscribeTo(c.address)))
+	}
+	connections := map[string]bool{}
+	for i := range times {
+		if i > 0 { // the first notifications come with the subscriptions
+			for _, s := range subscriptions {
+				ask.ask(t, s, "<tev:SetSynchronizationPoint/>")
+			}
+		}
+		var under []call
+		for range all {
+			under = append(under, next(t, calls, "notification"))
+		}
+		for _, one := range under {
+			connections[one.from] = true
+			close(one.answer)
+		}
+	}
+	// Were they counted for one camera, half would be closed each time, and others opened.
+	if n, most := len(connections), all+all/2; n > most {
+		t.Errorf("%d subscriptions, notified %d times, take %d connections, want about %d and at most %d", all, times, n, all, most)
+	}
+}
+
 // policies are those of the file: gate has every topic, and busy a crossing each second.
 const policies = `{"policies": {
 	"gate": {"activities": [

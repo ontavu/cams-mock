@@ -17,7 +17,13 @@ package main
 
 import (
 	"fmt"
+	"net/http"
+	"net/url"
+	"os"
+	"regexp"
 	"runtime"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -25,6 +31,9 @@ import (
 	"github.com/ontavu/cams-mock/internal/config"
 	"github.com/ontavu/cams-mock/internal/events"
 	"github.com/ontavu/cams-mock/internal/scene"
+	"github.com/ontavu/onvif/v2/networking"
+	"github.com/ontavu/onvif/v2/sdk"
+	"github.com/ontavu/onvif/v2/xsd/onvif"
 )
 
 // inUse is the memory of the heap and of the stacks, in bytes, after two collections: the
@@ -162,5 +171,96 @@ func TestMemoryStreaming(t *testing.T) {
 	t.Logf("%d KB with %d cameras and a viewer each", all>>10, config.MaxCameras)
 	if all >= most {
 		t.Errorf("they take %d KB, want under %d", all>>10, most>>10)
+	}
+}
+
+// peak is the most memory that a process has had at once, by what Linux tells of it, in KB.
+func peak(t testing.TB, p *process) int {
+	t.Helper()
+	status, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", p.Process.Pid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := regexp.MustCompile(`(?m)^VmHWM:\s*(\d+) kB$`).FindSubmatch(status)
+	if found == nil {
+		t.Fatalf("there is no VmHWM in %s", status)
+	}
+	kb, err := strconv.Atoi(string(found[1]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return kb
+}
+
+// The program as a user has it, with all its cameras and a viewer on each, holds in 64 MB; then
+// too when an agent that has just started asks for all that they have, of all at once.
+func TestMemoryViewers(t *testing.T) {
+	skipUnderRace(t)
+	needsLinux(t, "it tells the most memory that a process has had")
+	const (
+		most  = 64 << 10 // KB
+		plays = 5 * time.Second
+	)
+	p := launchSelf(t, fmt.Sprintf("lab,count=%d,events=steady", config.MaxCameras))
+	rest := peak(t, p)
+	var viewers []*viewer
+	for _, c := range p.cfg.Cameras {
+		viewers = append(viewers, view(t, streamURL(p.cfg, c.Name, "main")))
+	}
+	time.Sleep(plays)
+	watched := peak(t, p)
+
+	// The client of each camera is told nothing, as that of an agent: it has as many
+	// connections as requests.
+	var agents sync.WaitGroup
+	var requests [config.MaxCameras]counted
+	for i, line := range p.lines {
+		agents.Go(func() { requests[i].fetches(t, strings.Fields(line)[2]) })
+	}
+	agents.Wait()
+	asked := 0
+	for i := range requests {
+		asked += requests[i].asked
+		if n := len(requests[i].failed); n > 0 {
+			t.Errorf("%d requests to camera %d fail, as by: %v", n, i+1, requests[i].failed[0])
+		}
+	}
+	for i, v := range viewers {
+		v.next(t)
+		next(t, v.documents, "metadata")
+		if n := v.lost.Load(); n > 0 {
+			t.Errorf("viewer %d has lost %d packets", i+1, n)
+		}
+	}
+	all := peak(t, p)
+	t.Logf("at most %d KB with %d cameras, %d with a viewer each, and %d once an agent has sent %d requests, want under %d",
+		rest, config.MaxCameras, watched, all, asked, most)
+	if all >= most {
+		t.Errorf("the program takes %d KB, want under %d", all, most)
+	}
+	p.stop(t)
+}
+
+// fetches asks a camera for all of its profiles, at the same time.
+func (c *counted) fetches(t *testing.T, address string) {
+	at, err := url.Parse(address)
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	c.Transport = http.DefaultTransport.(*http.Transport).Clone()
+	defer c.CloseIdleConnections()
+	appliance, err := sdk.NewDevice(t.Context(), networking.ClientInfo{Xaddr: at.Host},
+		networking.ClientAuth{Username: user, Password: password}, &http.Client{Transport: c})
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	camera, _ := appliance.ProfileS()
+	profiles := camera.FetchMediaProfiles(t.Context()).Profiles
+	for _, token := range []onvif.ReferenceToken{"main", "sub", "mjpeg"} {
+		if uri := profiles[token].Uris.Stream.Uri; !strings.HasSuffix(string(uri), "/"+string(token)) {
+			t.Errorf("%s: the address of %s is %q", address, token, uri)
+		}
 	}
 }

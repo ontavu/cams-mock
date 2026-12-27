@@ -23,6 +23,7 @@ import (
 	"errors"
 	"log"
 	"os"
+	"runtime/debug"
 	// The zones are in the binary, for an image that has no database of them.
 	_ "time/tzdata"
 
@@ -38,14 +39,27 @@ const (
 	infoLevel  = 1
 )
 
+// garbage is how much memory may wait to be collected, in percent of what is in use, where Go
+// has 100. It takes a fifth off the most memory that the program has with all the clients that
+// there may be, for a few percent of one processor.
+const garbage = 50
+
 func main() {
 	utils.Logger = utils.Logger.Level(infoLevel)
 	log.SetFlags(0)
 	log.SetOutput(libraryLog{})
+	collect(os.LookupEnv)
 	ctx, stop := utils.OnSignals(context.Background())
 	status := execute(ctx, newCommand())
 	stop()
 	os.Exit(status)
+}
+
+// collect sets how much garbage may wait, unless the user has, by the variable of Go for it.
+func collect(lookup func(string) (string, bool)) {
+	if _, set := lookup("GOGC"); !set {
+		debug.SetGCPercent(garbage)
+	}
 }
 
 // libraryLog has what the libraries print, by the logger of the standard library, go to ours

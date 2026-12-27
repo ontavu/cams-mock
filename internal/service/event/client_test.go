@@ -319,6 +319,27 @@ func TestConsumerOverTLS(t *testing.T) {
 	}
 }
 
+// The certificate has to be that of the consumer, by its name: that of another server is no
+// proof. The name is looked at before who has signed.
+func TestConsumerOfAnotherName(t *testing.T) {
+	var asked atomic.Int64
+	consumer := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { asked.Add(1) }))
+	consumer.Config.ErrorLog = stdlog.New(io.Discard, "", 0) // which tells of the handshake refused
+	consumer.StartTLS()
+	defer consumer.Close()
+	at := consumer.Listener.Addr().(*net.TCPAddr)
+
+	n := &network{client: event.NewClient(1)}
+	defer n.client.CloseIdleConnections()
+	var other x509.HostnameError // the certificate is for 127.0.0.1 and example.com
+	if err := n.ask(t.Context(), fmt.Sprintf("https://localhost:%d/", at.Port)); !errors.As(err, &other) || other.Host != "localhost" {
+		t.Errorf("the call gives %v", err)
+	}
+	if n := asked.Load(); n != 0 {
+		t.Errorf("a consumer that has the certificate of another has %d requests", n)
+	}
+}
+
 // A consumer is called straight, whatever proxy the environment has. net/http reads that once
 // for the process, so a test that sets one would only hold when it comes first.
 func TestNoProxy(t *testing.T) {

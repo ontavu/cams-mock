@@ -67,18 +67,28 @@ type link struct {
 	said map[string][]string // by the UUID of a camera
 }
 
-// listen hears what is said on the loopback until the test ends. Where nothing is heard
-// there, the test is skipped.
+// listen is hear, for a test that is skipped where nothing is heard.
 func listen(t *testing.T) *link {
+	t.Helper()
+	l, err := hear(t)
+	if err != nil {
+		t.Skip(err)
+	}
+	return l
+}
+
+// hear hears what is said on the loopback until the test ends, or gives why nothing is heard
+// there.
+func hear(t *testing.T) (*link, error) {
 	t.Helper()
 	lo, err := net.InterfaceByName("lo")
 	if err != nil {
-		t.Skipf("no loopback interface: %v", err)
+		return nil, fmt.Errorf("no loopback interface: %w", err)
 	}
 	group := transport.TargetsFor(lo)[0] // that of IPv4
 	l := &link{lo: lo, to: group.GroupAddr(), seen: map[string]bool{}, said: map[string][]string{}}
 	if l.in, err = group.ListenMulticast(lo); err != nil {
-		t.Skipf("no multicast on lo: %v", err)
+		return nil, fmt.Errorf("no multicast on lo: %w", err)
 	}
 	ended := make(chan struct{})
 	go func() {
@@ -92,7 +102,7 @@ func listen(t *testing.T) *link {
 		<-ended
 	})
 	if l.out, err = group.Dial(lo, 1); err != nil {
-		t.Skipf("no multicast from lo: %v", err)
+		return nil, fmt.Errorf("no multicast from lo: %w", err)
 	}
 	t.Cleanup(func() {
 		if err := l.out.Close(); err != nil {
@@ -100,9 +110,9 @@ func listen(t *testing.T) *link {
 		}
 	})
 	if err := l.settle(2 * time.Second); err != nil {
-		t.Skipf("no multicast comes back on lo: %v", err)
+		return nil, fmt.Errorf("no multicast comes back on lo: %w", err)
 	}
-	return l
+	return l, nil
 }
 
 // read takes what comes, until the socket is closed.

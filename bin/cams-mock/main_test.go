@@ -20,6 +20,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"testing"
 
@@ -37,6 +38,21 @@ func runArgs(t *testing.T, args ...string) (int, string, string) {
 	cmd.SetErr(&said)
 	status := execute(context.Background(), cmd)
 	return status, out.String(), said.String()
+}
+
+// The garbage is collected sooner than Go does, unless the user says when.
+func TestCollect(t *testing.T) {
+	const before = 80
+	defer debug.SetGCPercent(debug.SetGCPercent(before))
+	for _, tc := range []struct {
+		set  bool
+		want int
+	}{{true, before}, {false, garbage}} {
+		collect(func(name string) (string, bool) { return "", tc.set && name == "GOGC" })
+		if got := debug.SetGCPercent(before); got != tc.want {
+			t.Errorf("with GOGC set, %t: %d, want %d", tc.set, got, tc.want)
+		}
+	}
 }
 
 // What the flags, the file and the login say by themselves exits 2 when it is wrong; what is

@@ -39,8 +39,8 @@ const (
 )
 
 // NewClient is the client for the consumers of all the cameras, of which there are so many,
-// to be given to New. It goes to them straight, whatever proxy the environment has, and
-// speaks HTTP/1.1 alone.
+// to be given to New: one at least, for a bound of zero is none to net/http. It goes to them
+// straight, whatever proxy the environment has, and speaks HTTP/1.1 alone.
 //
 // A connection that waits has goroutines: whoever makes the client calls its
 // CloseIdleConnections at the end.

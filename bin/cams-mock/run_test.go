@@ -27,7 +27,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -867,61 +866,22 @@ func TestWarnings_NoAuth(t *testing.T) {
 // The process itself, which is this test binary: it says where its cameras are, and to be
 // told to stop is how it ends.
 func TestProcess(t *testing.T) {
-	cfg := configure(t, "", "lab,count=2")
-	for range draws {
-		draw(cfg)
-		first := cfg.Cameras[0].HTTPPort
-		cmd := exec.CommandContext(t.Context(), os.Args[0], "serve", "--camera", "lab,count=2", "--http-port", strconv.Itoa(first),
-			"--rtsp-port", strconv.Itoa(cfg.RTSPPort), "--rtp-port", strconv.Itoa(cfg.RTPPort))
-		cmd.Env = append(os.Environ(), asMain+"=1", "CAMS_ONVIF_USER="+user, "CAMS_ONVIF_PASSWORD="+password)
-		var logs strings.Builder
-		cmd.Stderr = &logs
-		out, err := cmd.StdoutPipe()
-		if err != nil {
-			t.Fatal(err)
+	p := launchSelf(t, "lab,count=2")
+	first := p.cfg.Cameras[0].HTTPPort
+	for i, line := range p.lines {
+		if want := fmt.Sprintf("lab-%d %s http://127.0.0.1:%d/", i+1, p.cfg.Cameras[i].UUID, first+i); !strings.HasPrefix(line, want) {
+			t.Errorf("line %d is %q, want it to start with %q", i, line, want)
 		}
-		if err := startSelf(t, cmd); err != nil {
-			t.Fatal(err)
-		}
-		defer func() { // a test that fails leaves no process behind
-			if cmd.ProcessState == nil {
-				t.Logf("the process is killed: %v, %v", cmd.Process.Kill(), cmd.Wait())
-			}
-		}()
-		// Until its lines are there, or its end.
-		lines := bufio.NewScanner(out)
-		var got []string
-		for len(got) < 2 && lines.Scan() {
-			got = append(got, lines.Text())
-		}
-		if len(got) < 2 {
-			if err := cmd.Wait(); err == nil || !strings.Contains(logs.String(), "address already in use") {
-				t.Fatalf("it ends with %v, and says %s", err, logs.String())
-			}
-			continue
-		}
-		for i, line := range got {
-			if want := fmt.Sprintf("lab-%d %s http://127.0.0.1:%d/", i+1, cfg.Cameras[i].UUID, first+i); !strings.HasPrefix(line, want) {
-				t.Errorf("line %d is %q, want it to start with %q", i, line, want)
-			}
-		}
-		// What a client does wrong is for debug, which is not shown.
-		if reply, err := said(t, dial(t, first), "GET / HTTP/1.1\r\nHost: a\r\n\r\n"); err != nil || reply.StatusCode != http.StatusMethodNotAllowed {
-			t.Errorf("a camera answers %v, %v", reply, err)
-		}
-		notifyTalker(t, fmt.Sprintf("http://127.0.0.1:%d/onvif/device_service", first))
-		if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
-			t.Fatal(err)
-		}
-		if err := cmd.Wait(); err != nil {
-			t.Errorf("after SIGTERM: %v", err)
-		}
-		if text := logs.String(); strings.Count(text, "\n") != 1 || !strings.Contains(text, "WRN") || strings.Contains(text, "request refused") {
-			t.Errorf("it says %q, want one warning", text)
-		}
-		return
 	}
-	t.Fatalf("one of the ports was taken, %d times", draws)
+	// What a client does wrong is for debug, which is not shown.
+	if reply, err := said(t, dial(t, first), "GET / HTTP/1.1\r\nHost: a\r\n\r\n"); err != nil || reply.StatusCode != http.StatusMethodNotAllowed {
+		t.Errorf("a camera answers %v, %v", reply, err)
+	}
+	notifyTalker(t, fmt.Sprintf("http://127.0.0.1:%d/onvif/device_service", first))
+	p.stop(t)
+	if text := p.logs.String(); strings.Count(text, "\n") != 1 || !strings.Contains(text, "WRN") || strings.Contains(text, "request refused") {
+		t.Errorf("it says %q, want one warning", text)
+	}
 }
 
 // notifyTalker has a camera notify a consumer that says more than its answer, which net/http

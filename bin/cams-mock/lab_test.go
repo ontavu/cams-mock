@@ -16,6 +16,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -28,6 +29,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -344,6 +346,63 @@ func (r *running) untilTheEnd(t testing.TB) (addresses []string) {
 	return addresses
 }
 
+// process is cams-mock in a process of its own, which is this test binary.
+type process struct {
+	*exec.Cmd
+	cfg   *config.Config
+	lines []string
+	logs  text
+}
+
+// launchSelf starts `cams-mock serve` for what --camera has, on ports that are free, and waits
+// for its lines. The process ends with the test at the latest.
+func launchSelf(t testing.TB, camera string) *process {
+	t.Helper()
+	cfg := configure(t, "", camera)
+	for range draws {
+		draw(cfg)
+		p := &process{cfg: cfg, Cmd: exec.Command(os.Args[0], "serve", "--camera", camera, "--http-port", strconv.Itoa(cfg.Cameras[0].HTTPPort),
+			"--rtsp-port", strconv.Itoa(cfg.RTSPPort), "--rtp-port", strconv.Itoa(cfg.RTPPort))}
+		p.Env = append(os.Environ(), asMain+"=1", "CAMS_ONVIF_USER="+user, "CAMS_ONVIF_PASSWORD="+password)
+		p.Stderr = &p.logs
+		out, err := p.StdoutPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := startSelf(t, p.Cmd); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { // a test that fails leaves no process behind
+			if p.ProcessState == nil {
+				t.Logf("the process is killed: %v, %v", p.Process.Kill(), p.Wait())
+			}
+		})
+		// Until its lines are there, or its end.
+		for lines := bufio.NewScanner(out); len(p.lines) < len(cfg.Cameras) && lines.Scan(); {
+			p.lines = append(p.lines, lines.Text())
+		}
+		if len(p.lines) == len(cfg.Cameras) {
+			return p
+		}
+		if err := p.Wait(); err == nil || !strings.Contains(p.logs.String(), "address already in use") {
+			t.Fatalf("it ends with %v, and says %s", err, p.logs.String())
+		}
+	}
+	t.Fatalf("one of the ports was taken, %d times", draws)
+	return nil
+}
+
+// stop tells the process to stop, and waits until it has.
+func (p *process) stop(t testing.TB) {
+	t.Helper()
+	if err := p.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Wait(); err != nil {
+		t.Errorf("after SIGTERM: %v", err)
+	}
+}
+
 // client is a client of ONVIF that has logged in.
 type client struct {
 	*sdk.ProfileS
@@ -395,8 +454,10 @@ func tunnelURL(cfg *config.Config, camera int, profile string) string {
 // viewer plays a stream.
 type viewer struct {
 	*gortsplib.Client
-	format    format.Format // of its pictures
-	packets   chan *rtp.Packet
+	format    format.Format    // of its pictures
+	packets   chan *rtp.Packet // of its pictures
+	sound     format.Format    // nil without sound
+	sounds    chan *rtp.Packet
 	documents chan string  // of its metadata, each whole
 	lost      atomic.Int64 // the packets that have not come, of all its tracks
 }
@@ -417,6 +478,7 @@ func watch(t testing.TB, address, password string, protocol gortsplib.Protocol) 
 	v := &viewer{
 		Client:    &gortsplib.Client{Scheme: u.Scheme, Host: u.Host, Protocol: &protocol, Tunnel: tunnel},
 		packets:   make(chan *rtp.Packet, 1<<10),
+		sounds:    make(chan *rtp.Packet, 1<<10),
 		documents: make(chan string, 1<<10),
 	}
 	if err := v.Start(); err != nil {
@@ -432,6 +494,9 @@ func watch(t testing.TB, address, password string, protocol gortsplib.Protocol) 
 	}
 	v.format = desc.Medias[0].Formats[0]
 	for i, m := range desc.Medias {
+		if m.Type == description.MediaTypeAudio {
+			v.sound = m.Formats[0]
+		}
 		var last *rtp.Packet
 		var document []byte
 		v.OnPacketRTP(m, m.Formats[0], func(p *rtp.Packet) {
@@ -444,6 +509,11 @@ func watch(t testing.TB, address, password string, protocol gortsplib.Protocol) 
 				select {
 				case v.packets <- p:
 				default: // the test has seen enough
+				}
+			case m.Type == description.MediaTypeAudio:
+				select {
+				case v.sounds <- p:
+				default:
 				}
 			case m.Type == description.MediaTypeApplication:
 				if document = append(document, p.Payload...); !p.Marker {
@@ -484,8 +554,8 @@ func (v *viewer) next(t testing.TB) *rtp.Packet {
 	}
 }
 
-// keyFrame waits for a whole key frame of H.264.
-func (v *viewer) keyFrame(t testing.TB) {
+// keyFrame waits for a whole key frame of H.264, and gives its time, as RTP has it.
+func (v *viewer) keyFrame(t testing.TB) (at uint32) {
 	t.Helper()
 	pictures, err := v.format.(*format.H264).CreateDecoder()
 	if err != nil {
@@ -493,8 +563,9 @@ func (v *viewer) keyFrame(t testing.TB) {
 	}
 	for {
 		// A picture that is not whole gives an error, as one that the viewer came in.
-		if units, err := pictures.Decode(v.next(t)); err == nil && h264.IsRandomAccess(units) {
-			return
+		p := v.next(t)
+		if units, err := pictures.Decode(p); err == nil && h264.IsRandomAccess(units) {
+			return p.Timestamp
 		}
 	}
 }
