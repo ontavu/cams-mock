@@ -69,7 +69,7 @@ trap cleanup EXIT
 is_running() { [ "$(docker inspect --format '{{.State.Running}}' "$1")" = true ]; }
 # ended CONTAINER WHAT: it says how a container ended that was to go on, with the end of its log.
 ended() {
-    docker logs --tail 40 "$1" >&2
+    docker logs --tail 40 "$1" >&2 || true # or why they cannot be read
     die "$2 has ended: $(docker inspect --format \
         'status {{.State.ExitCode}}, out of memory: {{.State.OOMKilled}}' "$1")"
 }

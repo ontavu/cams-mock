@@ -535,9 +535,23 @@ func TestDiscoveryEndsWithTheRest(t *testing.T) {
 	t.Fatalf("one of the ports was taken, %d times", draws)
 }
 
+// silentLoopback skips a test, or the part of one, for which the loopback has no multicast by
+// its flags, as it comes: an administrator may have given it some.
+func silentLoopback(t testing.TB) {
+	t.Helper()
+	lo, err := net.InterfaceByName("lo")
+	if err != nil {
+		t.Skipf("no loopback interface: %v", err)
+	}
+	if lo.Flags&net.FlagMulticast != 0 {
+		t.Skip("lo has multicast here, by its flags: the cameras are announced there")
+	}
+}
+
 // The loopback has no multicast, by its flags: the cameras are played and not announced
 // there, though the kernel of Linux would take it. TestWarnings has what is logged.
 func TestLoopbackIsSilent(t *testing.T) {
+	silentLoopback(t)
 	l := listen(t)
 	cfg := configure(t, "", ownName()+",count=32")
 	r := launch(t, cfg)

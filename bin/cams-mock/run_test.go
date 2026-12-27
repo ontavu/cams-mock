@@ -825,13 +825,13 @@ func TestWarnings(t *testing.T) {
 	for name, tc := range map[string]struct {
 		file, camera string
 		change       func(*config.Config)
-		want         []string // how they start
+		want         []string // how they start, but for that of lo
 	}{
-		"none but that of lo": {camera: "a", want: []string{noMulticast}},
+		"none but that of lo": {camera: "a"},
 		"no credential": {camera: "a", change: func(cfg *config.Config) { cfg.InsecureNoAuth, cfg.Password = true, "" },
-			want: []string{noAuth, noMulticast}},
+			want: []string{noAuth}},
 		// Once for two cameras, and not for a clip that nobody plays.
-		"a clip without MJPEG": {file: street, camera: "a,clip=street,count=2", want: []string{"map[clip:street message:", noMulticast}},
+		"a clip without MJPEG": {file: street, camera: "a,clip=street,count=2", want: []string{"map[clip:street message:"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			logged.take()
@@ -840,11 +840,16 @@ func TestWarnings(t *testing.T) {
 				tc.change(cfg)
 			}
 			start(t, cfg)
-			got := warnings(t)
-			t.Logf("%q", got)
+			all := warnings(t)
+			t.Logf("%q", all)
+			got := slices.DeleteFunc(slices.Clone(all), func(w string) bool { return strings.HasPrefix(w, noMulticast) })
 			if !slices.EqualFunc(got, tc.want, strings.HasPrefix) {
 				t.Errorf("the warnings are %q, want %q", got, tc.want)
 			}
+			t.Run("that of lo", func(t *testing.T) {
+				silentLoopback(t)
+				is(t, len(all)-len(got), 1)
+			})
 		})
 	}
 }
@@ -879,9 +884,18 @@ func TestProcess(t *testing.T) {
 	}
 	notifyTalker(t, fmt.Sprintf("http://127.0.0.1:%d/onvif/device_service", first))
 	p.stop(t)
-	if text := p.logs.String(); strings.Count(text, "\n") != 1 || !strings.Contains(text, "WRN") || strings.Contains(text, "request refused") {
-		t.Errorf("it says %q, want one warning", text)
+	ofLo := 0
+	for line := range strings.Lines(p.logs.String()) {
+		if !strings.Contains(line, "WRN this interface has no multicast") {
+			t.Errorf("it says %q, want one warning alone, that of lo", line)
+			continue
+		}
+		ofLo++
 	}
+	t.Run("the warning of lo", func(t *testing.T) {
+		silentLoopback(t)
+		is(t, ofLo, 1)
+	})
 }
 
 // notifyTalker has a camera notify a consumer that says more than its answer, which net/http
