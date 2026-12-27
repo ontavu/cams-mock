@@ -465,7 +465,8 @@ func dial(t testing.TB, s *server) *raw {
 	return rawOn(t, c)
 }
 
-// rawOn is a connection that a test has, until it ends.
+// rawOn is a connection that a test has, until it ends. It ends no test itself: pair has
+// it from other goroutines.
 func rawOn(t testing.TB, c net.Conn) *raw {
 	t.Helper()
 	t.Cleanup(func() {
@@ -496,9 +497,12 @@ func unseen(t testing.TB, s *server) *raw {
 
 // pair is unseen for a goroutine that is not that of the test.
 func pair(t testing.TB, s *server) (*raw, error) {
-	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
+	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
 	if err != nil {
 		return nil, os.NewSyscallError("socketpair", err)
+	}
+	for _, fd := range fds {
+		syscall.CloseOnExec(fd) // which macOS cannot ask of Socketpair
 	}
 	var ends [2]net.Conn
 	for i, fd := range fds {
@@ -1329,9 +1333,10 @@ func TestCloseWithClientsWhoReadNothing(t *testing.T) {
 	eventually(t, "no goroutine left", func() bool { return runtime.NumGoroutine() <= before })
 }
 
-// Some are closed while they log in, or while the two halves of their tunnel are
-// joined: for -race, and for what is left behind. One who has logged in plays on.
-// Not parallel: the others would be slowed.
+// Connections come without end while each viewer logs in: with -race, some are closed as
+// they log in, or as the two halves of their tunnel are joined. For the race detector, and
+// for what is left behind. One who has logged in plays on. Not parallel: the others would
+// be slowed.
 func TestNewcomersAllAtOnce(t *testing.T) {
 	source := newSource(t, builtin(t, "bars"), "")
 	s := serve(t, setting{}, source)
@@ -1339,9 +1344,8 @@ func TestNewcomersAllAtOnce(t *testing.T) {
 	idle := runtime.NumGoroutine()
 	address := s.url(source, sd)
 	known := watch(t, address, byTCP)
-	// Four viewers come at a time, and twice the others that it takes to close every
-	// newcomer: 768 of them in all, however fast the machine is.
-	const others, viewers = 2 * stream.MaxNewcomers / 4, 3
+	// Four viewers come at a time, and beside each, goroutines that open connections.
+	const floods, viewers = 4, 3
 	var in, out atomic.Int32
 	t.Run("viewers", func(t *testing.T) {
 		for name, by := range map[string]struct {
@@ -1355,20 +1359,32 @@ func TestNewcomersAllAtOnce(t *testing.T) {
 				t.Parallel()
 				for i := range viewers {
 					var flood sync.WaitGroup
-					flood.Go(func() {
-						for range others {
-							r, err := pair(t, s)
-							if err == nil {
-								// It waits for the answer, as unseen says to.
-								_, err = r.try(base.Options, "rtsp://"+s.host, nil)
+					logged := make(chan struct{})
+					for range floods {
+						flood.Go(func() {
+							var held []*raw // the last ones, for the system to have no more open
+							for {
+								select {
+								case <-logged:
+									return
+								default:
+								}
+								runtime.Gosched() // for the login to go on, on few processors too
+								// It waits for no answer: some are dropped, and none is needed.
+								r, err := pair(t, s)
+								if err != nil {
+									t.Error(err)
+									return
+								}
+								if held = append(held, r); len(held) > stream.MaxNewcomers {
+									closeIt(t, held[0].Conn)
+									held = held[1:]
+								}
 							}
-							if err != nil {
-								t.Error(err)
-								return
-							}
-						}
-					})
+						})
+					}
 					v, err := tryWatch(t, by.address, by.transport)
+					close(logged)
 					flood.Wait()
 					if err != nil {
 						out.Add(1)

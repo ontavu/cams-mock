@@ -418,6 +418,36 @@ func TestTunnelThatNobodyTakes(t *testing.T) {
 			r.closed()
 		}
 	})
+	// The library has taken as many as the viewers and the newcomers may hold, and takes no
+	// more: those that then wait for it have places of their own.
+	t.Run("beside all that are taken", func(t *testing.T) {
+		const taken = 2*stream.MaxSessions + 2*stream.MaxNewcomers
+		s, ln, _ := offered(t)
+		defer closeIt(t, ln)
+		hand := func() *raw {
+			client, server := net.Pipe()
+			r := rawOn(t, client)
+			s.Hand(ofTCP(server)) // which waits for nothing
+			return r
+		}
+		for i := range taken {
+			hand()
+			if n := s.Connections(); n != i+1 {
+				t.Fatalf("%d connections, want %d", n, i+1)
+			}
+			accept(t, ln) // and Close of the listener closes it
+		}
+		for range stream.MaxSessions {
+			hand()
+		}
+		if n := s.Connections(); n != taken+stream.MaxSessions {
+			t.Fatalf("%d connections, want %d that are taken and %d that wait", n, taken, stream.MaxSessions)
+		}
+		hand().closed()
+		if n := s.Connections(); n != taken+stream.MaxSessions {
+			t.Errorf("%d connections once one more has come, want %d", n, taken+stream.MaxSessions)
+		}
+	})
 	// The library takes one as it comes, and the web hands each over at once: the halves of
 	// all the viewers that a camera may have are kept, when the library has taken none.
 	t.Run("the viewers of a camera at once", func(t *testing.T) {
@@ -543,8 +573,8 @@ func TestHalvesLeftOpen(t *testing.T) {
 		if i%5 == 0 {
 			closeIt(t, r.Conn)
 		}
-		if connections, newcomers := s.Connections(), s.Newcomers(); connections > stream.MaxConnections || newcomers > stream.MaxNewcomers {
-			t.Fatalf("after %d halves, %d connections and %d newcomers", i+1, connections, newcomers)
+		if newcomers := s.Newcomers(); newcomers > stream.MaxNewcomers {
+			t.Fatalf("after %d halves, %d newcomers", i+1, newcomers)
 		}
 	}
 	// Who plays plays on, and who has the password comes in.
@@ -611,9 +641,10 @@ func TestTunnelsLeaveTheWeb(t *testing.T) {
 	}
 }
 
-// Who has no password holds as many tunnels as may wait, and leaves them. Then come as many
-// viewers as there may be, through HTTP too: each is let in, for a newcomer that waits is
-// closed before anybody is refused. So is one by TCP after them.
+// Who has no password holds all the places that it may, and takes them back before each of
+// the last viewers, and before one by TCP. As many viewers as there may be come through HTTP:
+// each is let in, for a newcomer that waits is closed before anybody is refused. So is the
+// one by TCP after them.
 func TestIdleTunnelsGiveWay(t *testing.T) {
 	t.Parallel()
 	var sources []stream.Source
@@ -621,18 +652,50 @@ func TestIdleTunnelsGiveWay(t *testing.T) {
 		sources = append(sources, newSource(t, builtin(t, "bars"), ""))
 	}
 	s := serve(t, setting{}, sources...)
-	tunnel := func(name string) (r *raw, to io.Writer) {
-		get, post := unseen(t, s), unseen(t, s)
+	tunnel := func(name string) (get, post *raw) {
+		get, post = unseen(t, s), unseen(t, s)
 		join(t, get, post, whole(called(name, tunnelGet)), whole(called(name, tunnelPost)))
-		return get, encoded{post.Conn}
+		return get, post
 	}
-	for i := range stream.MaxNewcomers {
-		r, _ := tunnel(fmt.Sprint("idle", i))
-		r.do(base.StatusOK, base.Options, "rtsp://"+s.host, nil) // which is no login
+
+	var held []*raw // by the attacker
+	var named int
+	// take has the attacker leave what it holds, and take all that it may beside the viewers:
+	// a tunnel for each newcomer but one, which is a connection alone. It cannot have a tunnel
+	// for that one too, as the halves of a tunnel that is joined are newcomers for a moment.
+	take := func(viewers int) {
+		for _, r := range held {
+			closeIt(t, r.Conn)
+		}
+		held = held[:0]
+		places := func() int { return s.Connections() - 2*viewers }
+		eventually(t, "the attacker gone", func() bool { return places() == 0 && s.Newcomers() == 0 })
+		// The library may note a joined tunnel before its halves have ended. Then the oldest
+		// makes room for it, and another try is needed.
+		for tries := 0; s.Newcomers() < stream.MaxNewcomers-1; tries++ {
+			if tries == 10*stream.MaxNewcomers {
+				t.Fatalf("%d tunnels held after %d tries", s.Newcomers(), tries)
+			}
+			named++
+			get, post := tunnel(fmt.Sprint("idle", named))
+			get.do(base.StatusOK, base.Options, "rtsp://"+s.host, nil) // which is no login
+			held = append(held, get, post)
+			eventually(t, "its halves gone", func() bool { return places() == 2*s.Newcomers() })
+		}
+		alone := unseen(t, s)
+		alone.do(base.StatusOK, base.Options, "rtsp://"+s.host, nil)
+		held = append(held, alone)
+		if n, newcomers := places(), s.Newcomers(); n != 2*stream.MaxNewcomers-1 || newcomers != stream.MaxNewcomers {
+			t.Fatalf("the attacker holds %d places with %d newcomers", n, newcomers)
+		}
 	}
+
 	var pictures, reading sync.WaitGroup
 	t.Cleanup(reading.Wait) // until the cleanups of the connections, which run before
 	for i := range stream.MaxSessions {
+		if i == 0 || i >= stream.MaxSessions-4 {
+			take(i)
+		}
 		t.Logf("viewer %d comes, with %d connections there", i+1, s.Connections())
 		r, _ := tunnel(fmt.Sprint("viewer", i))
 		address := s.url(sources[i/stream.MaxSessionsPerCamera], sd)
@@ -668,6 +731,7 @@ func TestIdleTunnelsGiveWay(t *testing.T) {
 		})
 	}
 	pictures.Wait()
+	take(stream.MaxSessions)
 	one := dial(t, s)
 	one.authenticate(s.url(sources[0], sd), admin.Name, password)
 	one.do(base.StatusOK, base.Describe, s.url(sources[0], sd), nil)

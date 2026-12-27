@@ -56,14 +56,15 @@ const (
 	MaxSessionsPerCamera = 16
 	MaxSessions          = 128
 
-	// MaxConnections bounds the connections of TCP, whichever port they come by. It is two
-	// for each viewer there may be and two for each newcomer, as each takes two through HTTP.
-	// So while a viewer may still be let in there is room for one more connection, which
-	// becomes a newcomer and has the one that has waited longest closed. With fewer, tunnels
-	// without a login and viewers could fill the places, and whoever came next would be
-	// refused, with none closed for it. Not in the sum are those who have logged in and do
-	// not play: they have the password, unless none is asked for.
-	MaxConnections = 2*MaxSessions + 2*MaxNewcomers
+	// MaxConnections bounds the connections of TCP, whichever port they come by. Its terms
+	// are two for each viewer there may be and two for each newcomer, as each takes two
+	// through HTTP, and those of the web that wait for the library. One that waits has a
+	// place, and is no newcomer yet, for which another would be closed: it is one when the
+	// library takes it. With a smaller sum, viewers, tunnels without a login and those that
+	// wait can fill the places, and whoever comes next is refused, with none closed for it.
+	// Not in the sum are those who have logged in and do not play: they have the password,
+	// unless none is asked for.
+	MaxConnections = 2*MaxSessions + 2*MaxNewcomers + maxHanded
 
 	// MaxNewcomers bounds those that have not logged in, since each costs goroutines
 	// and buffers. One more closes the one that has waited longest: whoever has the
