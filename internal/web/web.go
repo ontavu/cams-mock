@@ -81,11 +81,11 @@ const (
 //     that the connection ends with it, and the client does not ask there again.
 //   - That of a connection on which nothing was asked for patience, since its last answer or
 //     since it came: the one that has waited longest. A client may leave one so for a minute,
-//     and those that it has left at other cameras would else keep it out.
+//     and those that it has left at other cameras would else keep it out. It is not told: then,
+//     and only then, the request that it sends as the place is given may be lost.
 //
-// No other connection gives its place. The client of one that has waited for less may be about
-// to ask, and is not told: the request would be lost. One on which a request has begun is
-// ended by the times above.
+// No other connection gives its place. One on which a request has begun is ended by the times
+// above, but for a request that its handler answers when it wants, as a pull of events.
 //
 // What holds, whenever mu is free:
 //   - No newcomer could have a place. As long as there is one, the clock is set for when the
@@ -148,6 +148,10 @@ func (l *Limits) newServer(ln net.Listener, handler http.Handler) *Server {
 		BaseContext:       func(net.Listener) context.Context { return requests },
 		ConnState:         s.follows,
 		ErrorLog:          log.New(debugLog{}, "", 0),
+
+		// net/http would answer OPTIONS * itself, past warning: who asks nothing else, again and
+		// again, would keep its places for ever.
+		DisableGeneralOptionsHandler: true,
 	}
 	return s
 }

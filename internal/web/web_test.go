@@ -782,11 +782,13 @@ func TestNewcomer_HasThatOfAnAnswer(t *testing.T) {
 }
 
 // A status of the 100s is not the last of its connection: the answer comes after it, or another
-// protocol.
+// protocol. Any other is, that of a refusal or of a fault too.
 func TestNewcomer_NotBeforeTheAnswer(t *testing.T) {
 	for name, statuses := range map[string][]int{
 		"early hints":      {http.StatusEarlyHints, http.StatusOK},
 		"another protocol": {http.StatusSwitchingProtocols},
+		"a refusal":        {http.StatusUnauthorized},
+		"a fault":          {http.StatusInternalServerError},
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -804,7 +806,7 @@ func TestNewcomer_NotBeforeTheAnswer(t *testing.T) {
 				comes(t, p)
 				from := bufio.NewReader(c)
 				for _, want := range statuses {
-					if got, last := replied(t, from); got != want || last != (want == http.StatusOK) {
+					if got, last := replied(t, from); got != want || last != (want >= http.StatusOK) {
 						t.Errorf("status %d, want %d, and it says that the connection ends: %t", got, want, last)
 					}
 				}
@@ -817,75 +819,99 @@ func TestNewcomer_NotBeforeTheAnswer(t *testing.T) {
 // An answer that begins before anybody waits does not say so: its connection is sure of its
 // place then, for as long as another.
 func TestNewcomer_AfterTheAnswer(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		p := serve(t, new(web.Limits), http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			w.WriteHeader(http.StatusOK)
-			time.Sleep(time.Second)
-		}))
-		var busy []net.Conn
-		for range 31 {
-			busy = append(busy, begun(t, p))
-		}
-		c := p.dial(t)
-		say(t, c, get)
-		synctest.Wait()
-		g := comes(t, p)
-		time.Sleep(time.Second - 1)
-		if g.placed() {
-			t.Fatal("it has a place, and all have begun a request")
-		}
-		if got, last := replied(t, bufio.NewReader(c)); got != http.StatusOK || last {
-			t.Errorf("status %d, and it says that the connection ends: %t", got, last)
-		}
-		time.Sleep(patience - 1)
-		if g.placed() || closed(t, c) {
-			t.Errorf("a connection gives its place before %v, and its client is not told", patience)
-		}
-		time.Sleep(1)
-		if !g.placed() || !closed(t, c) {
-			t.Errorf("nothing is asked on a connection for %v, and it does not give its place", patience)
-		}
-		if closed(t, busy[7]) || closed(t, g) {
-			t.Error("another connection is closed")
-		}
-	})
+	const each, all = 32, 256
+	for name, tc := range map[string]struct {
+		full int // so many servers are, and a client of the first has asked for something
+		at   int // the server of the newcomer
+		idle int // so many connections of the last server are, whose places are of no use to the newcomer
+	}{
+		"for one of its server":                  {1, 0, 0},
+		"for one of its server, and others idle": {1, 0, 1},
+		"for one of another, the process full":   {all / each, all / each, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				limits := new(web.Limits)
+				var servers []*pipes
+				for range all/each + 1 {
+					servers = append(servers, serve(t, limits, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+						w.WriteHeader(http.StatusOK)
+						time.Sleep(time.Second)
+					})))
+				}
+				for range tc.idle {
+					silent(t, servers[all/each])
+				}
+				c := servers[0].dial(t)
+				var busy []net.Conn
+				for i := 1; i < tc.full*each; i++ {
+					busy = append(busy, begun(t, servers[i/each]))
+				}
+				say(t, c, get)
+				synctest.Wait()
+				g := comes(t, servers[tc.at])
+				time.Sleep(time.Second - 1)
+				if g.placed() {
+					t.Fatal("it has a place, and all have begun a request")
+				}
+				if got, last := replied(t, bufio.NewReader(c)); got != http.StatusOK || last {
+					t.Errorf("status %d, and it says that the connection ends: %t", got, last)
+				}
+				time.Sleep(patience - 1)
+				if g.placed() || closed(t, c) {
+					t.Errorf("a connection gives its place before %v, and its client is not told", patience)
+				}
+				time.Sleep(1)
+				if !g.placed() || !closed(t, c) {
+					t.Errorf("nothing is asked on a connection for %v, and it does not give its place", patience)
+				}
+				if closed(t, busy[7]) || closed(t, g) {
+					t.Error("another connection is closed")
+				}
+			})
+		})
+	}
 	logged.take(t)
 }
 
 // A client that says a little on each of its connections, all along, does not keep others out:
-// one of them has the place with the next answer.
+// one of them has the place with the next answer, that to OPTIONS * too.
 func TestNewcomer_AmongTalkers(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		p := serve(t, new(web.Limits), answers)
-		ctx, stop := context.WithCancel(t.Context())
-		var talkers sync.WaitGroup
-		defer talkers.Wait()
-		defer stop()
-		for range 32 {
-			c := p.dial(t)
-			talkers.Go(func() {
-				// Until it is closed for the newcomer, or the test ends.
-				for from := bufio.NewReader(c); ctx.Err() == nil; time.Sleep(patience / 2) {
-					if _, err := io.WriteString(c, get); err != nil {
-						return
-					}
-					if _, err := http.ReadResponse(from, nil); err != nil {
-						return
-					}
+	for name, says := range map[string]string{"GET": get, "OPTIONS *": "OPTIONS * HTTP/1.1\r\n" + rest} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p := serve(t, new(web.Limits), answers)
+				ctx, stop := context.WithCancel(t.Context())
+				var talkers sync.WaitGroup
+				defer talkers.Wait()
+				defer stop()
+				for range 32 {
+					c := p.dial(t)
+					talkers.Go(func() {
+						// Until it is closed for the newcomer, or the test ends.
+						for from := bufio.NewReader(c); ctx.Err() == nil; time.Sleep(patience / 2) {
+							if _, err := io.WriteString(c, says); err != nil {
+								return
+							}
+							if _, err := http.ReadResponse(from, nil); err != nil {
+								return
+							}
+						}
+					})
+				}
+				time.Sleep(time.Second + patience/4)
+				start := time.Now()
+				g := comes(t, p)
+				time.Sleep(patience)
+				if !g.placed() {
+					t.Fatalf("it has no place after %v", patience)
+				}
+				if took := (<-g.read).Sub(start); took != patience/4 {
+					t.Errorf("it has a place after %v, and they speak again after %v", took, patience/4)
 				}
 			})
-		}
-		time.Sleep(time.Second + patience/4)
-		start := time.Now()
-		g := comes(t, p)
-		time.Sleep(patience)
-		if !g.placed() {
-			t.Fatalf("it has no place after %v", patience)
-		}
-		if took := (<-g.read).Sub(start); took != patience/4 {
-			t.Errorf("it has a place after %v, and they speak again after %v", took, patience/4)
-		}
-	})
+		})
+	}
 	logged.take(t)
 }
 
@@ -1226,13 +1252,19 @@ func TestLongestWait_OfWhom(t *testing.T) {
 			busy = append(busy, begun(t, first))
 		}
 		last := serve(t, limits, answers)
+		var g guest
 		for i, c := range []net.Conn{oldest, next} {
 			if closed(t, c) {
 				t.Fatalf("the connection %d that waits is closed, and there is a place", i)
 			}
-			if !after(last).placed() || !closed(t, c) {
+			if g = after(last); !g.placed() || !closed(t, c) {
 				t.Errorf("a server that has room does not take the place of the connection %d of another", i)
 			}
+		}
+		say(t, g, rest)
+		status(t, bufio.NewReader(g))
+		if !after(last).placed() || !closed(t, g) {
+			t.Error("a server that has room does not take the place of its own that waits, and no other does")
 		}
 		if after(last).placed() {
 			t.Error("all have begun a request, and one more is taken")
@@ -1960,6 +1992,7 @@ func TestCloseGivesPlaces(t *testing.T) {
 				begun(t, other)
 			}
 		}
+		comes(t, p) // before the other, and it goes with its server
 		g := comes(t, serve(t, limits, answers))
 		start := time.Now()
 		server.Close()
