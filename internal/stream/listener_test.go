@@ -130,7 +130,7 @@ func (o offer) Accept() (net.Conn, error) {
 func (o offer) Close() error   { close(o); return nil }
 func (o offer) Addr() net.Addr { return &net.TCPAddr{} }
 
-// offered is a listener of a server, and what it accepts from.
+// offered is a listener of a server, that the test closes, and what it accepts from.
 func offered(t testing.TB) (*stream.Server, net.Listener, offer) {
 	t.Helper()
 	s, err := stream.New(stream.Options{Host: "127.0.0.1"}, nil)
@@ -154,6 +154,7 @@ func accept(t testing.TB, ln net.Listener) net.Conn {
 func TestFirstRequest(t *testing.T) {
 	t.Parallel()
 	s, ln, from := offered(t)
+	defer closeIt(t, ln)
 	for _, test := range []struct {
 		name, sent string
 		passes     bool
@@ -242,6 +243,7 @@ func pass(t testing.TB, s *stream.Server, ln net.Listener, from offer, pieces []
 
 func TestPlaceIsGivenBackOnce(t *testing.T) {
 	s, ln, from := offered(t)
+	defer closeIt(t, ln)
 	var both []net.Conn
 	for range 2 {
 		client, server := net.Pipe()
@@ -305,10 +307,12 @@ func TestAcceptTriesAgain(t *testing.T) {
 			errors.New("broken"),
 			&net.OpError{Op: "accept", Net: "tcp", Err: os.NewSyscallError("accept4", syscall.EBADF)},
 		} {
+			_, ln, from := offered(t)
 			from <- lasting
 			if _, err := ln.Accept(); !errors.Is(err, lasting) {
 				t.Errorf("error %v, want %v, which does not pass", err, lasting)
 			}
+			closeIt(t, ln)
 		}
 
 		for range 20 {
@@ -331,6 +335,42 @@ func TestAcceptTriesAgain(t *testing.T) {
 			t.Error("Close does not end the pause")
 			<-ended
 		}
+	})
+}
+
+// late is a listener whose Accept returns some time after Close.
+type late struct {
+	offer
+	returns chan struct{}
+}
+
+func (l late) Accept() (net.Conn, error) {
+	defer func() { <-l.returns }()
+	return l.offer.Accept()
+}
+
+// Nothing of the listener is left when Close returns.
+func TestCloseWaitsForAccept(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, err := stream.New(stream.Options{Host: "127.0.0.1"}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		from := late{make(offer), make(chan struct{})}
+		ln := s.Listener(from)
+		closed := make(chan struct{})
+		go func() {
+			closeIt(t, ln)
+			close(closed)
+		}()
+		synctest.Wait()
+		select {
+		case <-closed:
+			t.Error("Close returns before Accept")
+		default:
+		}
+		close(from.returns)
+		<-closed
 	})
 }
 
@@ -412,8 +452,14 @@ func (e encoded) Write(p []byte) (int, error) {
 // say, in pieces. The first of the two connections makes requests in the tunnel.
 func openTunnel(t testing.TB, s *server, cut func(string) []string, body string) (get, post *raw) {
 	t.Helper()
-	get, post = dial(t, s), dial(t, s)
-	send(t, get.Conn, cut(tunnelGet)...)
+	return joined(t, s, s, cut(tunnelGet), cut(tunnelPost+body))
+}
+
+// joined is openTunnel for two requests in pieces, each sent to a port of its own.
+func joined(t testing.TB, toGet, toPost *server, asksGet, asksPost []string) (get, post *raw) {
+	t.Helper()
+	get, post = dial(t, toGet), dial(t, toPost)
+	send(t, get.Conn, asksGet...)
 	in := bufio.NewReader(get.Conn)
 	res, err := http.ReadResponse(in, nil)
 	if err != nil {
@@ -423,19 +469,26 @@ func openTunnel(t testing.TB, s *server, cut func(string) []string, body string)
 		t.Fatalf("status %d for the GET of a tunnel", res.StatusCode)
 	}
 	get.conn = conn.NewConn(in, encoded{post.Conn})
-	send(t, post.Conn, cut(tunnelPost+body)...)
+	send(t, post.Conn, asksPost...)
 	return get, post
 }
 
 func whole(text string) []string { return []string{text} }
 
-// ways are those by which a client is connected: to read from, and to write to.
+// ways are those by which a client is connected: to read from, and to write to. One of each
+// may be there at once: the tunnels have two names.
 var ways = map[string]func(testing.TB, *server) (*raw, io.Writer){
-	"TCP": func(t testing.TB, s *server) (*raw, io.Writer) { r := dial(t, s); return r, r.Conn },
-	"HTTP": func(t testing.TB, s *server) (*raw, io.Writer) {
-		get, post := openTunnel(t, s, whole, "")
-		return get, encoded{post.Conn}
+	"TCP":  func(t testing.TB, s *server) (*raw, io.Writer) { r := dial(t, s); return r, r.Conn },
+	"HTTP": func(t testing.TB, s *server) (*raw, io.Writer) { return throughHTTP(t, s, "a1") },
+	"HTTP by the web": func(t testing.TB, s *server) (*raw, io.Writer) {
+		return throughHTTP(t, front(t, s), "b2")
 	},
+}
+
+func throughHTTP(t testing.TB, s *server, name string) (*raw, io.Writer) {
+	t.Helper()
+	get, post := joined(t, s, s, whole(called(name, tunnelGet)), whole(called(name, tunnelPost)))
+	return get, encoded{post.Conn}
 }
 
 // kilobyte is a request of 1 KB for a stream, without a login.
@@ -462,11 +515,12 @@ func TestBoundWithoutLogin(t *testing.T) {
 	source := newSource(t, builtin(t, "bars"), "")
 	s := serve(t, setting{}, source)
 	// Requests of 1 KB. In a tunnel they are of 1368 bytes, and the POST came before.
-	for way, most := range map[string]int{"TCP": 16, "HTTP": 11} {
+	const inTunnel = 11
+	for way, most := range map[string]int{"TCP": 16, "HTTP": inTunnel, "HTTP by the web": inTunnel} {
 		for method, status := range map[base.Method]base.StatusCode{
 			base.Options: base.StatusOK, base.Describe: base.StatusUnauthorized,
 		} {
-			t.Run(string(method)+" by "+way, func(t *testing.T) { // not parallel: every tunnel has the same cookie
+			t.Run(string(method)+" by "+way, func(t *testing.T) { // not parallel: tunnels have the same cookie
 				r, to := ways[way](t, s)
 				request := kilobyte(s, source, method)
 				answered(t, r, to, request, most, status)
@@ -474,6 +528,19 @@ func TestBoundWithoutLogin(t *testing.T) {
 				r.closed()
 			})
 		}
+	}
+	// What comes along with the head of the POST counts as well.
+	for name, port := range map[string]*server{"RTSP": s, "the web": front(t, s)} {
+		t.Run("with the POST, by the port of "+name, func(t *testing.T) {
+			request := kilobyte(s, source, base.Options)
+			r, post := openTunnel(t, port, whole, base64.StdEncoding.EncodeToString([]byte(request)))
+			if res, err := r.conn.ReadResponse(); err != nil || res.StatusCode != base.StatusOK {
+				t.Fatalf("the first request has the answer %v, %v", res, err)
+			}
+			answered(t, r, encoded{post.Conn}, request, inTunnel-1, base.StatusOK)
+			send(t, encoded{post.Conn}, request)
+			r.closed()
+		})
 	}
 }
 
@@ -516,7 +583,7 @@ func TestNoBoundForAViewer(t *testing.T) {
 	t.Parallel()
 	source := newSource(t, builtin(t, "bars"), "")
 	s := serve(t, setting{}, source)
-	for way, requests := range map[string]int{"TCP": 1000, "HTTP": 100} {
+	for way, requests := range map[string]int{"TCP": 1000, "HTTP": 100, "HTTP by the web": 100} {
 		t.Run(way, func(t *testing.T) {
 			t.Parallel()
 			r, to := ways[way](t, s)
@@ -579,6 +646,7 @@ func TestTunnelInPieces(t *testing.T) {
 		return base64.StdEncoding.EncodeToString(fmt.Appendf(nil, "DESCRIBE %s RTSP/1.0\r\nCSeq: %d\r\n\r\n",
 			s.url(source, sd), n))
 	}
+	ports := map[string]*server{"RTSP": s, "the web": front(t, s)}
 	for name, cut := range map[string]func(string) []string{
 		"one write":    func(text string) []string { return []string{text} },
 		"byte by byte": func(text string) []string { return strings.Split(text, "") },
@@ -587,24 +655,26 @@ func TestTunnelInPieces(t *testing.T) {
 			return []string{text[:at], text[at:]}
 		},
 	} {
-		t.Run(name, func(t *testing.T) {
-			get, post := openTunnel(t, s, cut, request(1))
-			for n := 1; n <= 2; n++ {
-				res, err := get.conn.ReadResponse()
-				if err != nil {
-					t.Fatal(err)
+		for of, port := range ports {
+			t.Run(name+", by the port of "+of, func(t *testing.T) {
+				get, post := openTunnel(t, port, cut, request(1))
+				for n := 1; n <= 2; n++ {
+					res, err := get.conn.ReadResponse()
+					if err != nil {
+						t.Fatal(err)
+					}
+					if got := res.Header["CSeq"]; res.StatusCode != base.StatusOK || len(got) != 1 || got[0] != fmt.Sprint(n) {
+						t.Errorf("status %d for request %v, want 200 for %d", res.StatusCode, got, n)
+					}
+					if n == 1 {
+						send(t, post.Conn, cut(request(2))...)
+					}
 				}
-				if got := res.Header["CSeq"]; res.StatusCode != base.StatusOK || len(got) != 1 || got[0] != fmt.Sprint(n) {
-					t.Errorf("status %d for request %v, want 200 for %d", res.StatusCode, got, n)
-				}
-				if n == 1 {
-					send(t, post.Conn, cut(request(2))...)
-				}
-			}
-			closeIt(t, get.Conn)
-			closeIt(t, post.Conn)
-			eventually(t, "the two places given back", func() bool { return s.Connections() == 0 && s.Newcomers() == 0 })
-		})
+				closeIt(t, get.Conn)
+				closeIt(t, post.Conn)
+				eventually(t, "the two places given back", func() bool { return s.Connections() == 0 && s.Newcomers() == 0 })
+			})
+		}
 	}
 }
 

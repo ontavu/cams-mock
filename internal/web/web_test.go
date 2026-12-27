@@ -1594,6 +1594,32 @@ func TestPlaceGivenBackOnce(t *testing.T) {
 	logged.take(t)
 }
 
+// A handler that takes a connection finds the socket of the client, with what only that has.
+func TestNetConn(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		found := make(chan net.Conn, 1)
+		p := serve(t, new(web.Limits), http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			c, _, err := http.NewResponseController(w).Hijack()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			found <- c.(interface{ NetConn() net.Conn }).NetConn()
+		}))
+		client, there := net.Pipe()
+		p.arriving <- there
+		say(t, client, get)
+		if c := <-found; c != there {
+			t.Errorf("the handler finds %T, want the %T that was accepted", c, there)
+		}
+		for _, c := range []net.Conn{client, there} {
+			if err := c.Close(); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+}
+
 // Whoever floods a port does not flood the log: the first that has to wait is told at once,
 // then their number, every ten seconds at most, for all the servers together.
 func TestCrowdInTheLog(t *testing.T) {

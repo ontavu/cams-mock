@@ -21,6 +21,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"net"
+	"net/http"
 	"slices"
 	"strings"
 	"sync"
@@ -156,11 +157,21 @@ func (s *Server) SetWriteBuffer(size int) { s.writeBuffer = size }
 // SetListen gives the function that listens for connections, before Start.
 func (s *Server) SetListen(f func(network, address string) (net.Listener, error)) { s.listenTCP = f }
 
-// Listener is what the library accepts from, over a listener of a test.
+// Listener is what the library accepts from, over a listener of a test, as if the server
+// were started.
 func (s *Server) Listener(ln net.Listener) net.Listener {
 	s.listener = newListener(s, ln)
+	s.started.Store(true)
 	return s.listener
 }
+
+const MaxHanded = maxHanded
+
+// OpensTunnel tells whether a request is for the server.
+func OpensTunnel(r *http.Request) bool { return opensTunnel(r) }
+
+// Head is what is put back of a request.
+func Head(r *http.Request) []byte { return head(r) }
 
 // Locked calls f while nobody else can take the lock of the server.
 func (s *Server) Locked(f func()) {
@@ -207,6 +218,10 @@ func (s *Server) Newcomers() int {
 
 // NextLine has the connections refused told again, as when logPeriod has passed.
 func (s *Server) NextLine() { s.refused.next.Store(0) }
+
+// Refused is how many connections were refused since the last line of the log on them, which
+// the first of all gives.
+func (s *Server) Refused() uint64 { return s.refused.lost.Load() }
 
 // Playing tells whether a stream has a player.
 func (s *Server) Playing(camera, profile string) bool {

@@ -53,7 +53,7 @@ Every camera has one account, an Administrator, for ONVIF and RTSP alike:
 
 | Port | Use | Flag |
 |---|---|---|
-| 8081 to 8112/tcp | ONVIF, one for each camera, in order | `--http-port`, the first |
+| 8081 to 8112/tcp | ONVIF, and RTSP through HTTP, one for each camera, in order | `--http-port`, the first |
 | 8554/tcp | RTSP, all cameras | `--rtsp-port` |
 | 8000 and 8001/udp | RTP and RTCP, all cameras | `--rtp-port`, RTP |
 

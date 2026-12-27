@@ -39,7 +39,7 @@ func TestStreamURI(t *testing.T) {
 	}
 	at("main", "UDP", "rtsp://[2001:db8::7]:8554/lab-1/main")
 	at("sub", "RTSP", "rtsp://[2001:db8::7]:8554/lab-1/sub")
-	at("mjpeg", "HTTP", "http://[2001:db8::7]:8554/lab-1/mjpeg")
+	at("mjpeg", "HTTP", "http://[2001:db8::7]:8081/lab-1/mjpeg") // the port of the web service
 
 	for _, setup := range [][]string{
 		{"000", "TCP"}, {"00", "UDP"}, {"0000", "UDP"}, {"0", "UDP"},

@@ -45,6 +45,11 @@ const (
 	// viewer sends under 3 KB before it plays, and has no bound from then on.
 	maxWithoutLogin = 16 << 10
 
+	// maxHanded bounds the connections of the web that wait for the library to take them,
+	// which it does in microseconds: one for each viewer there may be, who opens one at a
+	// time.
+	maxHanded = MaxSessions
+
 	// The pause after an error of Accept, which doubles: that of net/http.
 	minAcceptPause = 5 * time.Millisecond
 	maxAcceptPause = time.Second
@@ -53,20 +58,27 @@ const (
 // badRequest is the answer to a request of HTTP that opens no tunnel.
 const badRequest = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
 
-// listener gives the library its connections, and keeps them until they are closed. It
-// bounds their number, looks at the first request of each, and goes on after an error
-// that passes, with which the library would end the server.
+// listener gives the library its connections, and keeps them until they are closed: those
+// that come to the port of RTSP, and those that the web hands over. It bounds their number,
+// looks at the first request of each, and goes on after an error that passes, with which the
+// library would end the server.
 type listener struct {
 	net.Listener
 	s *Server
 
-	closing context.Context // ends the pause of Accept
-	close   context.CancelFunc
+	// closing ends with the error that Accept gives from then on: nothing is taken any more.
+	closing context.Context
+	close   context.CancelCauseFunc
+
+	// What waits for the library, with its place already, so that Close finds it.
+	accepted  chan *conn     // without room: accept waits with one, and the others in the system
+	handed    chan *conn     // of the web: what finds it full is closed
+	accepting sync.WaitGroup // the goroutine of accept
 
 	mu    sync.Mutex // nothing else is locked, nor waited for, with it held
 	given map[*conn]struct{}
 
-	// Of the goroutine that accepts:
+	// Of the goroutine of accept:
 	told time.Time // the last line of the log on an error
 }
 
@@ -81,37 +93,86 @@ func (s *Server) listen(network, address string) (net.Listener, error) {
 }
 
 func newListener(s *Server, ln net.Listener) *listener {
-	l := &listener{Listener: ln, s: s, given: map[*conn]struct{}{}}
-	l.closing, l.close = context.WithCancel(context.Background())
+	l := &listener{Listener: ln, s: s, given: map[*conn]struct{}{},
+		accepted: make(chan *conn), handed: make(chan *conn, maxHanded)}
+	l.closing, l.close = context.WithCancelCause(context.Background())
+	l.accepting.Go(l.accept)
 	return l
 }
 
-// Close closes the connections too. The library, which calls it when the server ends,
-// would else wait ten seconds for each client who reads nothing of what it is written.
-// It closes by itself one that is accepted meanwhile.
+// Close closes the connections too, those that wait for the library included. The library,
+// which calls it when the server ends, would else wait ten seconds for each client who reads
+// nothing of what it is written. None is taken from then on.
 func (l *listener) Close() error {
-	l.close()
+	l.close(net.ErrClosed)
 	err := l.Listener.Close()
+	l.accepting.Wait()
 	l.mu.Lock()
 	given := slices.Collect(maps.Keys(l.given))
 	l.mu.Unlock()
 	for _, c := range given {
-		if err := c.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
-			utils.Logger.Debug().Err(err).Msg("RTSP connection not closed well")
-		}
+		drop(c)
 	}
 	return err
 }
 
-// take keeps a connection, when there is room for it.
-func (l *listener) take(c *conn) bool {
+// drop closes a connection that nobody reads any more. It may be closed already.
+func drop(c net.Conn) {
+	if err := c.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+		utils.Logger.Debug().Err(err).Msg("RTSP connection not closed well")
+	}
+}
+
+// take makes a connection of a socket and of what was read of it before, whichever port it
+// came by, and gives it a place. It closes the socket, and gives nil, when there is none, or
+// when the listener is closed.
+func (l *listener) take(socket net.Conn, read []byte) *conn {
+	c := &conn{Conn: socket, l: l, in: socket}
+	if len(read) > 0 {
+		c.in = io.MultiReader(bytes.NewReader(read), socket)
+	}
+	if !l.keep(c) {
+		if l.closing.Err() == nil {
+			l.s.refuse()
+		}
+		drop(socket)
+		return nil
+	}
+	if socket, ok := socket.(*net.TCPConn); ok {
+		if err := socket.SetWriteBuffer(l.s.writeBuffer); err != nil {
+			// The client is gone already, or the system has no such setting: the
+			// viewer is served all the same.
+			utils.Logger.Debug().Err(err).Msg("RTSP connection without a bound on its write buffer")
+		}
+	}
+	return c
+}
+
+// keep gives a connection a place, when there is one. As closing is asked with the lock
+// held, one that is kept is there when Close, which ends it before, looks at them all.
+func (l *listener) keep(c *conn) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if len(l.given) >= MaxConnections {
+	if l.closing.Err() != nil || len(l.given) >= MaxConnections {
 		return false
 	}
 	l.given[c] = struct{}{}
 	return true
+}
+
+// hand gives the library a connection of the web, and what was read of it. It waits for
+// nothing.
+func (l *listener) hand(socket net.Conn, read []byte) {
+	c := l.take(socket, read)
+	if c == nil {
+		return
+	}
+	select {
+	case l.handed <- c:
+	default:
+		l.s.refuse()
+		drop(c)
+	}
 }
 
 // of gives the connection that one of the library's reads from, or nil once that is
@@ -130,43 +191,51 @@ func (l *listener) of(sc *gortsplib.ServerConn) *conn {
 	return nil
 }
 
-// Accept gives the next connection that there is room for.
+// Accept gives the next connection that there is room for, from either side.
 func (l *listener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.accepted:
+		return c, nil
+	case c := <-l.handed:
+		return c, nil
+	case <-l.closing.Done():
+		return nil, context.Cause(l.closing)
+	}
+}
+
+// accept takes what comes to the port of RTSP, until the listener is closed or an error that
+// does not pass.
+func (l *listener) accept() {
 	var pause time.Duration
 	for {
-		c, err := l.Listener.Accept()
+		socket, err := l.Listener.Accept()
 		if err != nil {
 			// As net/http.Server.Serve does: too few file descriptors, or a client that
 			// is gone already, is no reason to end.
 			var passing net.Error
 			if !errors.As(err, &passing) || !passing.Temporary() {
-				return nil, err
+				l.close(err) // which changes nothing once Close has
+				return
 			}
 			pause = min(max(2*pause, minAcceptPause), maxAcceptPause)
 			l.tell(err)
 			select {
 			case <-l.closing.Done():
-				return nil, net.ErrClosed
+				return
 			case <-time.After(pause):
 			}
 			continue
 		}
-		given := &conn{Conn: c, l: l}
-		if !l.take(given) {
-			l.s.refuse()
-			if err := c.Close(); err != nil {
-				utils.Logger.Debug().Err(err).Msg("RTSP connection refused, and not closed well")
-			}
+		pause = 0
+		c := l.take(socket, nil)
+		if c == nil {
 			continue
 		}
-		if c, ok := c.(*net.TCPConn); ok {
-			if err := c.SetWriteBuffer(l.s.writeBuffer); err != nil {
-				// The client is gone already, or the system has no such setting: the
-				// viewer is served all the same.
-				utils.Logger.Debug().Err(err).Msg("RTSP connection without a bound on its write buffer")
-			}
+		select {
+		case l.accepted <- c:
+		case <-l.closing.Done():
+			return // and Close closes it, for it has a place
 		}
-		return given, nil
 	}
 }
 
@@ -184,7 +253,8 @@ func (l *listener) tell(err error) {
 // v5.8.0. Nor does it give more than maxWithoutLogin.
 type conn struct {
 	net.Conn
-	l *listener
+	l  *listener
+	in io.Reader // the connection, after what the web has read of it if it comes from there
 
 	sent  atomic.Int64 // bytes, since the last request with a right login
 	plays atomic.Bool  // since the first PLAY, and for good: sent has no bound then
@@ -216,7 +286,7 @@ func (c *conn) Read(p []byte) (int, error) {
 		}
 		return n, nil
 	}
-	n, err := c.Conn.Read(p)
+	n, err := c.in.Read(p)
 	if c.sent.Add(int64(n)) > maxWithoutLogin && !c.plays.Load() {
 		return 0, errors.New("too much is sent without a login") // for which the library closes it
 	}
@@ -227,7 +297,7 @@ func (c *conn) Read(p []byte) (int, error) {
 // what it has read. The library has set the deadline.
 func (c *conn) look() error {
 	var read bytes.Buffer
-	in := io.TeeReader(c.Conn, &read)
+	in := io.TeeReader(c.in, &read)
 	// The library tells HTTP from RTSP by the same four bytes.
 	if _, err := io.ReadFull(in, make([]byte, 4)); err != nil {
 		return err

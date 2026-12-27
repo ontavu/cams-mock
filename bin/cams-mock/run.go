@@ -84,7 +84,7 @@ func run(ctx context.Context, cfg *config.Config, out io.Writer) error {
 		handler := requests.NewHandler(device.Guard(s.Camera), cfg.InsecureNoAuth,
 			device.New(s.Camera, mediaservice.Offered()), mediaservice.New(s.Camera, streams, checkFilter))
 		address := net.JoinHostPort(host, strconv.Itoa(cfg.Cameras[i].HTTPPort))
-		if servers[i], err = connections.Listen(address, handler); err != nil {
+		if servers[i], err = connections.Listen(address, streams.Tunnel(handler)); err != nil {
 			return fmt.Errorf("camera %q: web server: %w: want a port that can be listened on: "+
 				"--http-port is that of the first camera, and the others follow", s.Camera.Name(), err)
 		}

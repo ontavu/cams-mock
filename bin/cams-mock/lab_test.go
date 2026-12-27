@@ -371,6 +371,13 @@ func streamURL(cfg *config.Config, camera, profile string) string {
 	return "rtsp://" + port{"tcp", cfg.RTSPPort}.address() + "/" + camera + "/" + profile
 }
 
+// tunnelURL is the address of a profile for RTSP through HTTP, on the port of the web of a
+// camera, by its number.
+func tunnelURL(cfg *config.Config, camera int, profile string) string {
+	c := cfg.Cameras[camera]
+	return "http://" + port{"tcp", c.HTTPPort}.address() + "/" + c.Name + "/" + profile
+}
+
 // viewer plays a stream.
 type viewer struct {
 	*gortsplib.Client
@@ -378,16 +385,21 @@ type viewer struct {
 	packets chan *rtp.Packet
 }
 
-// watch plays the pictures of a stream, until the test ends.
+// watch plays the pictures of a stream, until the test ends. Its address may be one for
+// RTSP through HTTP, which has no scheme of its own.
 func watch(t testing.TB, address, password string, protocol gortsplib.Protocol) (*viewer, error) {
 	t.Helper()
+	var tunnel gortsplib.Tunnel
+	if rest, ok := strings.CutPrefix(address, "http://"); ok {
+		tunnel, address = gortsplib.TunnelHTTP, "rtsp://"+rest
+	}
 	u, err := base.ParseURL(address)
 	if err != nil {
 		t.Fatal(err)
 	}
 	u.User = url.UserPassword(user, password)
 	v := &viewer{
-		Client:  &gortsplib.Client{Scheme: u.Scheme, Host: u.Host, Protocol: &protocol},
+		Client:  &gortsplib.Client{Scheme: u.Scheme, Host: u.Host, Protocol: &protocol, Tunnel: tunnel},
 		packets: make(chan *rtp.Packet, 1<<10),
 	}
 	if err := v.Start(); err != nil {

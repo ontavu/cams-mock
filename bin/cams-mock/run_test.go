@@ -394,13 +394,58 @@ func said(t testing.TB, c net.Conn, request string) (*http.Response, error) {
 	return reply, reply.Body.Close()
 }
 
+// A client has all of a camera by the port of its web, which is what it is given for RTSP
+// through HTTP. Sixteen viewers there hold as many connections as the web has places, and it
+// answers beside them.
+func TestTunnelByTheWeb(t *testing.T) {
+	cfg := configure(t, "", "front,audio=aac", "back")
+	addresses := start(t, cfg)
+	front := connect(t, addresses[0])
+	given, err := media.Call_GetStreamUri(t.Context(), front.calls, media.GetStreamUri{
+		StreamSetup:  onvif.StreamSetup{Stream: "RTP-Unicast", Transport: onvif.Transport{Protocol: "HTTP"}},
+		ProfileToken: "main",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := string(given.MediaUri.Uri)
+	if want := tunnelURL(cfg, 0, "main"); address != want {
+		t.Fatalf("the address for HTTP is %s, want %s", address, want)
+	}
+	if v, err := watch(t, address, "wrong", gortsplib.ProtocolTCP); err == nil || !strings.Contains(err.Error(), "401") {
+		t.Errorf("a wrong password gives %v, %v, want the status 401", v, err)
+	}
+	var viewers []*viewer
+	for range 16 {
+		viewers = append(viewers, view(t, address))
+	}
+	if _, err := front.GetDeviceInformation(t.Context(), device.GetDeviceInformation{}); err != nil {
+		t.Errorf("the web of a camera that has its viewers: %v", err)
+	}
+	for _, v := range viewers {
+		v.keyFrame(t)
+	}
+	// The path says which camera, whatever the port.
+	view(t, strings.Replace(tunnelURL(cfg, 0, "main"), "/front/", "/back/", 1)).keyFrame(t)
+
+	if _, err := device.Call_SystemReboot(t.Context(), front.calls, device.SystemReboot{}); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "a camera that restarts and plays nothing", func() bool {
+		_, err := watch(t, address, password, gortsplib.ProtocolTCP)
+		return err != nil && strings.Contains(err.Error(), "503")
+	})
+}
+
 // Told to stop, run ends at once, with its clients there, silent ones included. Those of the
 // web who are slow are cut after three seconds: TestClose of the web package sees that.
 func TestStops(t *testing.T) {
 	cfg := configure(t, "", "front,audio=aac", "back")
 	r := launch(t, cfg)
-	v := view(t, streamURL(cfg, "front", "main"))
-	v.next(t)
+	viewers := []*viewer{view(t, streamURL(cfg, "front", "main")), view(t, tunnelURL(cfg, 0, "main"))}
+	for _, v := range viewers {
+		v.next(t)
+	}
 	if _, err := said(t, dial(t, cfg.Cameras[0].HTTPPort), post("<GetSystemDateAndTime/>", "")); err != nil { // and it stays
 		t.Fatal(err)
 	}
@@ -417,7 +462,9 @@ func TestStops(t *testing.T) {
 		t.Errorf("it ends after %v", took)
 	}
 	allFree(t, cfg)
-	v.Close()
+	for _, v := range viewers {
+		v.Close()
+	}
 	noneLeft(t, r.before)
 }
 

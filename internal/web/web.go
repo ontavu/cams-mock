@@ -302,6 +302,10 @@ func (c *conn) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// NetConn is the connection below, as that of crypto/tls.Conn, for a handler that takes this
+// one from net/http.
+func (c *conn) NetConn() net.Conn { return c.Conn }
+
 // CloseWrite is how net/http ends an answer when it closes without reading all of the
 // request, if the connection can: the client sees at once that the answer is whole.
 func (c *conn) CloseWrite() error {

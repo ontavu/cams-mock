@@ -212,14 +212,14 @@ func (c *Camera) ServiceURL(service string) string {
 }
 
 // StreamURL is the address of a profile's stream: rtsp://host:port/camera/profile,
-// or the same under http for RTSP tunnelled through HTTP, which is served on the
-// port of RTSP.
+// or the same under http for RTSP tunnelled through HTTP, on the port of the web
+// service, as ONVIF Media section 5.15.1 wants.
 func (c *Camera) StreamURL(profile string, tunnel bool) string {
-	scheme := "rtsp"
+	scheme, port := "rtsp", c.spec.RTSPPort
 	if tunnel {
-		scheme = "http"
+		scheme, port = "http", c.spec.HTTPPort
 	}
-	return c.address(scheme, c.spec.RTSPPort, "/"+c.spec.Name+"/"+profile)
+	return c.address(scheme, port, "/"+c.spec.Name+"/"+profile)
 }
 
 func (c *Camera) address(scheme string, port int, path string) string {

@@ -26,6 +26,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/http"
 	"os"
 	"runtime"
 	"slices"
@@ -1290,15 +1291,22 @@ func TestCloseWithClientsWhoReadNothing(t *testing.T) {
 func TestNewcomersAllAtOnce(t *testing.T) {
 	source := newSource(t, builtin(t, "bars"), "")
 	s := serve(t, setting{}, source)
+	on := front(t, s)
 	idle := runtime.NumGoroutine()
 	address := s.url(source, sd)
 	known := watch(t, address, byTCP)
-	// Three viewers come at a time, and twice the others that it takes to close every
-	// newcomer: 765 of them in all, however fast the machine is.
-	const others, viewers = 2 * stream.MaxNewcomers / 3, 3
+	// Four viewers come at a time, and twice the others that it takes to close every
+	// newcomer: 768 of them in all, however fast the machine is.
+	const others, viewers = 2 * stream.MaxNewcomers / 4, 3
 	var in, out atomic.Int32
 	t.Run("viewers", func(t *testing.T) {
-		for name, transport := range map[string]func(*gortsplib.Client){"TCP": byTCP, "UDP": byUDP, "HTTP": byHTTP} {
+		for name, by := range map[string]struct {
+			address   string
+			transport func(*gortsplib.Client)
+		}{
+			"TCP": {address, byTCP}, "UDP": {address, byUDP}, "HTTP": {address, byHTTP},
+			"HTTP by the web": {on.url(source, sd), byHTTP},
+		} {
 			t.Run(name, func(t *testing.T) {
 				t.Parallel()
 				for i := range viewers {
@@ -1314,7 +1322,7 @@ func TestNewcomersAllAtOnce(t *testing.T) {
 							t.Cleanup(func() { closeIt(t, c) })
 						}
 					})
-					v, err := tryWatch(t, address, transport)
+					v, err := tryWatch(t, by.address, by.transport)
 					flood.Wait()
 					if err != nil {
 						out.Add(1)
@@ -1380,22 +1388,28 @@ func TestMemoryBeforeLogin(t *testing.T) {
 	// Who is refused a SETUP has a session. The library keeps 255 headers of a request.
 	const setup = "SETUP rtsp://lab/lab/sd/trackID=0 RTSP/1.0\r\nCSeq: 1\r\n" +
 		"Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n"
+	inTunnel := []string{tunnelGet, tunnelPost + base64.StdEncoding.EncodeToString([]byte(setup+announced(253, 41)))}
 	for _, test := range []struct {
 		name    string
 		clients int
 		sent    []string // on a connection each
+		byWeb   bool
 	}{
-		{"a body", stream.MaxConnections, []string{announced(0, 0)}},
-		{"16 KB and a body", stream.MaxNewcomers, []string{setup + announced(253, 58)}},
-		{"16 KB and a body, in a tunnel", stream.MaxNewcomers, []string{tunnelGet,
-			tunnelPost + base64.StdEncoding.EncodeToString([]byte(setup+announced(253, 41)))}},
+		{"a body", stream.MaxConnections, []string{announced(0, 0)}, false},
+		{"16 KB and a body", stream.MaxNewcomers, []string{setup + announced(253, 58)}, false},
+		{"16 KB and a body, in a tunnel", stream.MaxNewcomers, inTunnel, false},
+		{"16 KB and a body, in a tunnel by the web", stream.MaxNewcomers, inTunnel, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			b := &busy{}
 			s := serve(t, setting{prepare: b.listen}, source)
+			to := s
+			if test.byWeb {
+				to = front(t, s)
+			}
 			before := settledHeap(t, "a heap that does not change", always)
 			sent := 0
-			read := func() bool { return int(b.read.Load()) == sent }
+			read := func() bool { return test.byWeb || int(b.read.Load()) == sent } // b does not see the web
 			// The two halves of a tunnel are two newcomers until they are joined, then one.
 			joined := func() bool { return s.Connections() == s.Newcomers()*len(test.sent) }
 			state := told(func() string {
@@ -1405,8 +1419,9 @@ func TestMemoryBeforeLogin(t *testing.T) {
 					read(), s.Newcomers(), s.Connections(), m.HeapAlloc>>10)
 			})
 			for i := range test.clients {
+				var first net.Conn
 				for _, text := range test.sent {
-					c, err := net.Dial("tcp4", s.host) // without the buffer of a raw
+					c, err := net.Dial("tcp4", to.host) // without the buffer of a raw
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -1414,6 +1429,12 @@ func TestMemoryBeforeLogin(t *testing.T) {
 					t.Cleanup(func() { closeIt(t, c) })
 					send(t, c, text)
 					sent += len(text)
+					if first == nil {
+						first = c
+					}
+				}
+				if test.byWeb {
+					answeredInTunnel(t, first)
 				}
 				// Before one of them makes room for another. A tunnel takes two places more
 				// until its halves are joined: the next one would then close three clients
@@ -1431,6 +1452,22 @@ func TestMemoryBeforeLogin(t *testing.T) {
 					s.Newcomers(), held>>10, heapBeforeLogin>>10)
 			}
 		})
+	}
+}
+
+// answeredInTunnel waits, on the GET of a tunnel, for an answer to its first request: the two
+// halves are joined then, wherever they came by.
+func answeredInTunnel(t testing.TB, get net.Conn) {
+	t.Helper()
+	if err := get.SetReadDeadline(time.Now().Add(patience)); err != nil {
+		t.Fatal(err)
+	}
+	in := bufio.NewReader(get)
+	if _, err := http.ReadResponse(in, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := new(base.Response).Unmarshal(in); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -1458,7 +1495,7 @@ func TestMemoryOfLongRequests(t *testing.T) {
 // stops reading.
 func TestWriteBufferIsBounded(t *testing.T) {
 	t.Parallel()
-	accepted := make(chan net.Conn, 1)
+	accepted := make(chan net.Conn, 3)
 	with := open
 	with.prepare = func(s *stream.Server) {
 		s.SetListen(func(network, address string) (net.Listener, error) {
@@ -1468,15 +1505,43 @@ func TestWriteBufferIsBounded(t *testing.T) {
 	}
 	source := newSource(t, builtin(t, "bars"), "")
 	s := serve(t, with, source)
-	r := dial(t, s)
-	r.do(base.StatusOK, base.Describe, s.url(source, sd), nil)
-	reference := r.Conn.(*net.TCPConn)
-	if err := reference.SetWriteBuffer(256 << 10); err != nil {
-		t.Fatal(err)
+	on := behind(t, s.Server, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.Tunnel(elsewhere).ServeHTTP(hijacked{w, accepted}, r)
+	}))
+	for name, connect := range map[string]func() *raw{
+		"TCP":              func() *raw { return dial(t, s) },
+		"HTTP":             func() *raw { get, _ := openTunnel(t, s, whole, ""); return get },
+		"HTTP, by the web": func() *raw { get, _ := openTunnel(t, on, whole, ""); return get },
+	} {
+		r := connect()
+		r.do(base.StatusOK, base.Describe, s.url(source, sd), nil)
+		reference := r.Conn.(*net.TCPConn)
+		if err := reference.SetWriteBuffer(256 << 10); err != nil {
+			t.Fatal(err)
+		}
+		if len(accepted) == 0 {
+			t.Errorf("no connection by %s", name)
+		}
+		for len(accepted) > 0 {
+			if got, want := writeBuffer(t, (<-accepted).(*net.TCPConn)), writeBuffer(t, reference); got != want {
+				t.Errorf("by %s, a write buffer of %d bytes, want %d", name, got, want)
+			}
+		}
 	}
-	if got, want := writeBuffer(t, (<-accepted).(*net.TCPConn)), writeBuffer(t, reference); got != want {
-		t.Errorf("a write buffer of %d bytes, want %d", got, want)
+}
+
+// hijacked shows the connections that a handler takes from the web, as spy does.
+type hijacked struct {
+	http.ResponseWriter
+	taken chan net.Conn
+}
+
+func (h hijacked) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	c, buffer, err := http.NewResponseController(h.ResponseWriter).Hijack()
+	if err == nil {
+		h.taken <- c.(interface{ NetConn() net.Conn }).NetConn()
 	}
+	return c, buffer, err
 }
 
 // spy is a listener that shows the connections it accepts.
@@ -2376,10 +2441,14 @@ func TestNoGoroutineIsLeft(t *testing.T) {
 	before := runtime.NumGoroutine()
 	t.Run("server", func(t *testing.T) {
 		s := serve(t, setting{}, source)
+		on := front(t, s)
 		idle := runtime.NumGoroutine()
 		for range 2 {
-			for _, transport := range []func(*gortsplib.Client){byTCP, byUDP, byHTTP} {
-				one, two := watch(t, s.url(source, sd), transport), watch(t, s.url(source, hd), transport)
+			for _, by := range []struct {
+				port      *server
+				transport func(*gortsplib.Client)
+			}{{s, byTCP}, {s, byUDP}, {s, byHTTP}, {on, byHTTP}} {
+				one, two := watch(t, by.port.url(source, sd), by.transport), watch(t, by.port.url(source, hd), by.transport)
 				one.next(0)
 				two.next(1)
 				one.Close()
@@ -2397,7 +2466,18 @@ func TestNoGoroutineIsLeft(t *testing.T) {
 		ended.ended()
 		ended.Close()
 		eventually(t, "no goroutine left by a change", settled(idle))
-		watch(t, s.url(source, sd), byTCP).next(0) // the server is closed with a viewer
+		// The server is closed with viewers.
+		left := []*viewer{watch(t, s.url(source, sd), byTCP), watch(t, on.url(source, sd), byHTTP)}
+		for _, v := range left {
+			v.next(0)
+		}
+		s.Close()
+		for _, v := range left {
+			v.ended()
+		}
+		if n := s.Connections(); n != 0 {
+			t.Errorf("%d connections once the server is closed", n)
+		}
 	})
 	eventually(t, "no goroutine left", settled(before+1)) // that of the subtest may be on its way out
 }

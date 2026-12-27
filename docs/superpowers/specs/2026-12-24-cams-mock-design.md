@@ -206,8 +206,10 @@ configuration file and then used as a built-in one is. **(call)** Illustration:
 * RTSP over TCP on one port, with a path per camera and profile:
   `rtsp://<host>:8554/<camera>/<profile token>`. RTP over UDP or interleaved, and RTCP
   sender reports, by `gortsplib`. RTSP uses the camera's own users, with digest.
-* `GetStreamUri` answers for RTP unicast over UDP, over RTSP, and over RTSP on HTTP, which
-  `gortsplib` v5.8.0 accepts on the RTSP port.
+* `GetStreamUri` answers for RTP unicast over UDP, over RTSP, and over RTSP on HTTP. That is
+  on the port of the camera's web service, as Media 5.15.1 wants: a client behind a firewall
+  needs that port alone. `gortsplib` v5.8.0 knows the tunnel, and also accepts it on the RTSP
+  port; the web server hands it the connections that open one.
 * Multicast streaming is conditional in Profile S, and not offered: the capabilities say
   so.
 * The metadata stream, mandatory in Profile S, is one more media of the session,

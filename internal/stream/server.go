@@ -56,7 +56,8 @@ const (
 	MaxSessionsPerCamera = 16
 	MaxSessions          = 128
 
-	// MaxConnections bounds the connections of TCP. A viewer through HTTP takes two.
+	// MaxConnections bounds the connections of TCP, whichever port they come by. A viewer
+	// through HTTP takes two.
 	MaxConnections = 3 * MaxSessions
 
 	// MaxNewcomers bounds those that have not logged in, since each costs goroutines

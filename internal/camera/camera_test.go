@@ -298,14 +298,14 @@ func TestIdentity(t *testing.T) {
 func TestURLs(t *testing.T) {
 	for _, tc := range []struct{ host, service, stream, tunnel string }{
 		{"cams.lan", "http://cams.lan:8081/onvif/device_service",
-			"rtsp://cams.lan:8554/lab-1/main", "http://cams.lan:8554/lab-1/main"},
+			"rtsp://cams.lan:8554/lab-1/main", "http://cams.lan:8081/lab-1/main"},
 		{"192.0.2.7", "http://192.0.2.7:8081/onvif/device_service",
-			"rtsp://192.0.2.7:8554/lab-1/main", "http://192.0.2.7:8554/lab-1/main"},
+			"rtsp://192.0.2.7:8554/lab-1/main", "http://192.0.2.7:8081/lab-1/main"},
 		{"fd00::1", "http://[fd00::1]:8081/onvif/device_service",
-			"rtsp://[fd00::1]:8554/lab-1/main", "http://[fd00::1]:8554/lab-1/main"},
+			"rtsp://[fd00::1]:8554/lab-1/main", "http://[fd00::1]:8081/lab-1/main"},
 		// RFC 6874 section 2: the percent sign before a zone is escaped.
 		{"fe80::1%eth0", "http://[fe80::1%25eth0]:8081/onvif/device_service",
-			"rtsp://[fe80::1%25eth0]:8554/lab-1/main", "http://[fe80::1%25eth0]:8554/lab-1/main"},
+			"rtsp://[fe80::1%25eth0]:8554/lab-1/main", "http://[fe80::1%25eth0]:8081/lab-1/main"},
 	} {
 		t.Run(tc.host, func(t *testing.T) {
 			c := newCamera(t, func(s *camera.Spec) { s.Host = tc.host })
