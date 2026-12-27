@@ -112,22 +112,24 @@ func networksOf(iface *net.Interface) ([]netip.Prefix, error) {
 
 // allowance is what a source may still ask for: refill for each request.
 type allowance struct {
-	credit time.Duration // when it was last heard
-	heard  time.Time
+	credit time.Duration // at since
+	since  time.Time
 }
 
-// allows tells whether a source may have one more request answered.
-func (s *session) allows(source netip.Addr, now time.Time) bool {
+// allowanceOf gives what a source has now, and whether it may have one more request
+// answered. It takes nothing from it.
+func (s *session) allowanceOf(source netip.Addr, now time.Time) (allowance, bool) {
 	// Of a source not known, the zero time is so long ago that it has all its credit.
 	a := s.sources[source]
-	a.credit = min(a.credit+now.Sub(a.heard), burst*refill)
-	a.heard = now
-	ok := a.credit >= refill
-	if ok {
-		a.credit -= refill
-	}
-	remember(s.sources, maxSources, source, a, func(a allowance) time.Time { return a.heard })
-	return ok
+	a.credit = min(a.credit+now.Sub(a.since), burst*refill)
+	a.since = now
+	return a, a.credit >= refill
+}
+
+// charge takes a request from what allowanceOf gave.
+func (s *session) charge(source netip.Addr, a allowance) {
+	a.credit -= refill
+	remember(s.sources, maxSources, source, a, func(a allowance) time.Time { return a.since })
 }
 
 // remember sets m[key]. When m has most entries already, the oldest is forgotten.

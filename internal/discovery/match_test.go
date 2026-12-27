@@ -285,6 +285,10 @@ func TestAnswer_ScopesChange(t *testing.T) {
 					{"all are removed", 3, scopes(), "all: 1, is/1: 1, is/2: 2, is/3: , new: , newer: "},
 					{"they come back", 3, scopes("a:all", "a:is/3"),
 						"all: 1 3, is/1: 1, is/2: 2, is/3: 3, new: , newer: "},
+					{"the first is changed into one as long", 1, scopes("a:new", "a:is/1"),
+						"all: 3, is/1: 1, is/2: 2, is/3: 3, new: 1, newer: "},
+					{"one is changed in its case alone", 1, scopes("a:NEW", "a:is/1"),
+						"all: 3, is/1: 1, is/2: 2, is/3: 3, new: , newer: "},
 				} {
 					cameras[step.camera-1].set(step.change)
 					var got []string

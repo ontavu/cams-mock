@@ -1157,6 +1157,7 @@ func TestDropped_Log(t *testing.T) {
 			}
 		}
 		flood(8)
+		b.receive(0, client, datagram("secret-8", `<d:Probe/>`)) // a copy, which is not one too many
 		lines()
 		flood(1) // at once, and the rest a minute later
 		lines(`"limited":1`)

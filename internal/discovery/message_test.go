@@ -105,6 +105,7 @@ func TestParse(t *testing.T) {
 			kind: probe, messageID: probeID, types: []xml.Name{device, transmitter},
 			scopes: []string{"onvif://www.onvif.org/type/video_encoder"}}},
 		{"for nothing", datagram("x", `<d:Probe/>`), request{kind: probe, messageID: "x"}},
+		{"between tabs", "\t" + datagram("x", `<d:Probe/>`) + "\t", request{kind: probe, messageID: "x"}},
 		{"for empty lists", datagram("x", `<d:Probe><d:Types> </d:Types><d:Scopes/></d:Probe>`),
 			request{kind: probe, messageID: "x"}},
 		{"an escaped identifier", datagram("&lt;a&gt; &amp; b", `<d:Probe/>`),

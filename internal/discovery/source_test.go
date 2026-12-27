@@ -23,6 +23,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -241,6 +242,62 @@ func TestLimiter_NextCopy(t *testing.T) {
 	})
 }
 
+// watched is a camera that counts how often it is asked for its scopes.
+type watched struct {
+	Target
+	asked atomic.Int64
+}
+
+func (w *watched) ScopeURIs() []string {
+	w.asked.Add(1)
+	return w.Target.ScopeURIs()
+}
+
+// To look at the cameras may take longer than to read a request. So a source that has
+// nothing left is refused before that, whatever it asks for, until its allowance comes back.
+// What no camera answers takes nothing from it, neither then nor before.
+func TestLimiter_BeforeTheMatch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// An answer asks for the scopes as well: with this delay, it leaves between two steps.
+		b := newBench(t, newCameras(1), setup{draw: fixed(100 * ms)})
+		w := &watched{Target: b.targets[0]}
+		b.targets[0] = w
+		b.startQuiet()
+		n := 0
+		send := func(what, body string, times int, looked bool) {
+			t.Helper()
+			before := w.asked.Load()
+			for range times {
+				n++
+				b.receive(0, client, datagram(fmt.Sprint("request-", n), body))
+			}
+			want := 0
+			if looked {
+				want = times
+			}
+			if got := int(w.asked.Load() - before); got != want {
+				t.Errorf("%s: the camera is asked for its scopes %d times for %d requests, want %d", what, got, times, want)
+			}
+		}
+		const forIt, forNone = `<d:Probe/>`, `<d:Probe><d:Scopes>a:nowhere</d:Scopes></d:Probe>`
+		send("for no camera, at first", forNone, 100, true)
+		send("its burst", forIt, 8, true)
+		send("with nothing left", forIt, 100, false)
+		send("for no camera, with nothing left", forNone, 100, false)
+		time.Sleep(500*ms - time.Nanosecond)
+		send("just before it may ask again", forIt, 1, false)
+		time.Sleep(time.Nanosecond)
+		send("for no camera, when it may ask again", forNone, 100, true)
+		send("when it may ask again", forIt, 1, true)
+		send("with nothing left again", forIt, 1, false)
+		time.Sleep(time.Minute)
+		if got := len(twice(t, b.in(0).take())); got != 9 {
+			t.Errorf("%d answers, want 9", got)
+		}
+		b.stop()
+	})
+}
+
 // nothing is a request that no camera answers.
 const nothing = `<d:Probe><d:Types>dn:NetworkVideoDisplay</d:Types></d:Probe>`
 
@@ -389,6 +446,11 @@ func TestMemory(t *testing.T) {
 		{"an identifier too old", once, others(256, 1), "request-0", true},
 		{"a source among the latest", spend, others(1023, 1), "new", false},
 		{"a source too old", spend, others(1024, 1), "new", true},
+		{"a source too old, refused since", spend, func(b *bench) {
+			others(1023, 1)(b)
+			b.receive(0, client, probe("refused"))
+			b.receive(0, neighbour(1023), probe("other"))
+		}, "new", true},
 		{"a source among some that find no room", spend, refused(1024), "new", false},
 		{"a source among some that ask again", spend, others(1023, 2), "new", false},
 		{"a source older than the client", func(b *bench) {

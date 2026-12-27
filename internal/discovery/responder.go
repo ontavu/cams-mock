@@ -411,9 +411,14 @@ func (s *session) announce(target int, k kind) {
 // and nothing taken from the allowance of its source. Otherwise a flood of requests for
 // no camera would have what is known of the others forgotten.
 //
+// The allowance is looked at before the match, which may take several times as long as the
+// reading, and taken from after it. So a source that has nothing left is refused at once,
+// whatever it asks for, or its flood would keep this goroutine from the requests of others.
+// One that only asks for what no camera has keeps its allowance, and is matched each time.
+//
 // Those that are answered hold places in the queue, which bounds how many there are, but
-// one that a single camera answers holds a single place. So a few hundred sources on the
-// link that ask for one camera each still have the copies of a Probe forgotten, and its
+// one that a single camera answers holds a single place. So 32 sources on the link that ask
+// for one camera, eight times each, still have the copies of a Probe forgotten, and its
 // client is sent its answers twice. A thousand have the allowances forgotten, and an address
 // is sent more than its own. This is accepted: it takes that many sources on the link, and
 // what it brings goes through the queue as well.
@@ -421,6 +426,12 @@ func (s *session) accept(q received) {
 	now := time.Now()
 	id := identity{messageID: q.messageID, source: q.source}
 	if first, ok := s.seen[id]; ok && now.Sub(first) < seenTime {
+		return
+	}
+	left, ok := s.allowanceOf(q.source.Addr(), now)
+	if !ok {
+		s.lost.limited++
+		s.lost.source = q.source
 		return
 	}
 	found := q.matching(s.targets, s.scopes)
@@ -434,11 +445,7 @@ func (s *session) accept(q received) {
 		s.lost.source = q.source
 		return
 	}
-	if !s.allows(q.source.Addr(), now) {
-		s.lost.limited++
-		s.lost.source = q.source
-		return
-	}
+	s.charge(q.source.Addr(), left)
 	remember(s.seen, maxSeen, id, now, func(first time.Time) time.Time { return first })
 	answer := probeMatches
 	if q.kind == resolve {
