@@ -1,0 +1,9 @@
+/cams-mock
+*.test
+*.out
+*.prof
+go.work
+go.work.sum
+
+# Written by ci/image.sh while it runs.
+/.cams-mock-image-*.iid

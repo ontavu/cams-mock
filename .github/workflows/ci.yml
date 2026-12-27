@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  # The checks live in ci/check.sh.
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # The floor, the go line of go.mod, and the pin. The pin is that of the
+        # Dockerfile too, its GO_VERSION: the two move together.
+        go: ['1.26.7', '1.27.1']
+    env:
+      # What runs is the release set up below, and no other is downloaded.
+      GOTOOLCHAIN: local
+    steps:
+      # This repository names its objects by SHA-256, which v4 cannot check out.
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.go }}
+      - run: ./ci/check.sh
+
+  # The image and what it does, which ci/image.sh tries.
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - run: ./ci/image.sh

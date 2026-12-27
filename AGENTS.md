@@ -6,9 +6,14 @@ the way a camera would, so that ONVIF clients can be tested without hardware. Re
 
 ## Commands
 
-[`ci/check.sh`](ci/check.sh) runs every check, and is the list of what is checked. It
-passes before a change is handed back, and it refuses a run that changed the working tree.
-Add a new check to the script, never to a CI workflow or a document alone.
+[`ci/check.sh`](ci/check.sh) runs every check that needs no Docker, and is the list of what
+is checked. It passes before a change is handed back, and it refuses a run that changed the
+working tree. It ends with the tests that were skipped: read them. Add a new check to the
+script, never to a CI workflow or a document alone.
+
+Two need Docker: [`ci/image.sh`](ci/image.sh) builds the image and tries it, and
+[`ci/try-agent.sh`](ci/try-agent.sh) has a real `cams-agent` find its 32 cameras.
+[`internal/media/clips/make.sh`](internal/media/clips/make.sh) makes the built-in clips.
 
 It sets `GOWORK=off`, to build this module alone against tagged versions. Do the same when
 running `go` by hand if a `go.work` in a parent directory gets in the way, and never
@@ -27,6 +32,24 @@ move together, and the floor stays at or below them.
 - **Everything else is under `internal/`**: this is a tool, and nothing imports it.
 - **Packages are named for what they do** (`discovery`, `soap`), never `common` or
   `helpers`. Create one when there is code for it, not before.
+
+| Under `internal/` | Holds |
+|---|---|
+| `camera` | the model of a camera, the one owner of its state |
+| `config` | the flags, the file and the environment, into one checked configuration |
+| `discovery` | WS-Discovery, for all the cameras |
+| `events` | the events of a camera, their filters and their subscriptions |
+| `media` | the clips, built in or the user's, split into frames |
+| `ns` | the XML namespaces and their prefixes |
+| `scene` | the event policies: what happens in front of a camera, and when |
+| `service/device`, `service/event`, `service/media` | the ONVIF operations, a package for each service |
+| `service/filter` | the filter of events, as two of the services read and write it |
+| `service/servicetest` | calls to the services as clients make them, for tests alone |
+| `soap` | envelopes, faults, logins, and dispatch to the operations |
+| `stream` | RTSP: a server for all, a player for each profile that is watched, the metadata |
+| `tz` | the time zones, by name |
+| `uuid` | UUIDs, versions 4 and 5 |
+| `web` | the HTTP servers, and what their clients can hold |
 
 ## Dependencies
 
@@ -185,10 +208,16 @@ What being a server on an untrusted network adds to the rules above.
   disables authentication or TLS: only an option that says so by name.
 * **A key is a path, and a camera's password an environment variable**, never a flag's
   value, and neither reaches a log or an error message.
-* MD5 and SHA-1 appear only where HTTP Digest and WS-UsernameToken require them.
+* MD5 and SHA-1 appear only where HTTP Digest, WS-UsernameToken and UUID version 5
+  require them.
 * Tests need no camera, no Internet and no fixed port: listen on `127.0.0.1:0`. One that
   needs multicast skips, saying why, where there is none.
 * Protocol code cites its source in a comment: `ONVIF Core section 7.3.6`.
+* A test waits for what it wants to see, never for a time, unless it shows that nothing comes
+  or measures while something lasts. It passes on a busy machine and on one processor
+  (`GOMAXPROCS=1`). A bound on memory is on what the load does not move.
+* A test of what works already is seen to fail once: break the code in a copy.
+* A test opens few connections: the kernel keeps each for minutes, in a table for the machine.
 * No real camera's credentials, serial number or address in the code or the fixtures.
 
 ## Licence header on every `.go` file
