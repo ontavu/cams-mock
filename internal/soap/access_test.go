@@ -174,7 +174,7 @@ func TestTokenNotAskedFor(t *testing.T) {
 				return w.Body.String(), says
 			}
 			answer, says := send(h, "")
-			right, late := newToken("admin", "s3cr3t", noon), newToken("admin", "s3cr3t", noon.Add(2*time.Minute))
+			right, late := newToken("admin", "s3cr3t", noon), newToken("admin", "s3cr3t", noon.Add(6*time.Minute))
 			wrong := right
 			wrong.nonce, wrong.password = rand64(), "wrong"
 			for what, header := range map[string]string{

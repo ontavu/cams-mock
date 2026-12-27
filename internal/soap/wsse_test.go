@@ -410,9 +410,9 @@ func TestNoName(t *testing.T) {
 	ok(t, post(h, envelope("", get), authorization(login{user: "u", password: "s3cr3t", nonce: nonce}.header())), in(ns.Device, "Done"))
 }
 
-// The time of a token is that of the camera's clock, up to a minute away.
+// The time of a token is that of the camera's clock, up to five minutes away.
 func TestToken_Time(t *testing.T) {
-	const minute = time.Minute
+	const most = 5 * time.Minute
 	d := &device{accounts: map[string]account{"admin": {"s3cr3t", soap.LevelAdministrator}}, offset: 3 * time.Hour}
 	shown := noon.Add(d.offset)
 	h := guarded(d, noonClock)
@@ -425,10 +425,14 @@ func TestToken_Time(t *testing.T) {
 		{"without a zone", shown.Format("2006-01-02T15:04:05"), ""},
 		{"without a zone, with a fraction", shown.Format("2006-01-02T15:04:05.0000000"), ""},
 		{"in another zone", shown.In(time.FixedZone("", 5*3600+1800)).Format(time.RFC3339), ""},
-		{"a minute before", shown.Add(-minute).Format(time.RFC3339), ""},
-		{"a minute after", shown.Add(minute).Format(time.RFC3339), ""},
-		{"over a minute before", shown.Add(-minute - 1).Format(time.RFC3339Nano), "-1m0.000000001s"},
-		{"over a minute after", shown.Add(minute + 1).Format(time.RFC3339Nano), "1m0.000000001s"},
+		{"4 min 59 s before", shown.Add(time.Second - most).Format(time.RFC3339), ""},
+		{"4 min 59 s after", shown.Add(most - time.Second).Format(time.RFC3339), ""},
+		{"five minutes before", shown.Add(-most).Format(time.RFC3339), ""},
+		{"five minutes after", shown.Add(most).Format(time.RFC3339), ""},
+		{"a nanosecond more before", shown.Add(-most - 1).Format(time.RFC3339Nano), "-5m0.000000001s"},
+		{"a nanosecond more after", shown.Add(most + 1).Format(time.RFC3339Nano), "5m0.000000001s"},
+		{"5 min 1 s before", shown.Add(-most - time.Second).Format(time.RFC3339), "-5m1s"},
+		{"5 min 1 s after", shown.Add(most + time.Second).Format(time.RFC3339), "5m1s"},
 		{"the host's time", noon.Format(time.RFC3339), "-3h0m0s"},
 		{"local time said to be UTC", shown.Add(-7 * time.Minute).Format(time.RFC3339), "-7m0s"},
 		{"the first year", "0001-01-01T00:00:00Z", "-2562047h47m16.854775808s"},
@@ -455,6 +459,9 @@ func TestToken_Time(t *testing.T) {
 			if got["user"] != "admin" || got["camera"] != "lab-1" || got["clock"] != "2027-01-06T15:00:00Z" || got["difference"] != tc.difference ||
 				created[:16] != tc.created[:16] {
 				t.Errorf("logged %v, want the difference %s", got, tc.difference)
+			}
+			if message := fmt.Sprint(got["message"]); !strings.HasSuffix(message, "the clock of the client over five minutes from the camera's") {
+				t.Errorf("logged %q", message)
 			}
 			// Without the password nobody learns of the clock, in the log either.
 			u.password = "wrong"
@@ -512,9 +519,9 @@ func TestToken_Replay(t *testing.T) {
 	t.Run("up to its last instant", func(t *testing.T) {
 		h := guarded(d, clock)
 		u := newToken("guest", "same", noon)
-		now = noon.Add(-time.Minute)
+		now = noon.Add(-5 * time.Minute)
 		ok(t, post(h, envelope(u.String(), get)), in(ns.Device, "Done"))
-		for _, now = range []time.Time{noon, noon.Add(time.Minute)} {
+		for _, now = range []time.Time{noon, noon.Add(5 * time.Minute)} {
 			refused(t, post(h, envelope(u.String(), get)))
 		}
 		if got := entries(t, "warn"); len(got) != 0 {
@@ -632,10 +639,10 @@ func TestUsedTokens(t *testing.T) {
 	if n := used.Len(); n != most {
 		t.Errorf("%d tokens are remembered, want %d", n, most)
 	}
-	add("one more", noon.Add(2*time.Minute), false)
-	add("one more", noon.Add(2*time.Minute+1), true)
+	add("one more", noon.Add(10*time.Minute), false)
+	add("one more", noon.Add(10*time.Minute+1), true)
 	if n := used.Len(); n != 1 {
-		t.Errorf("%d tokens are remembered after two minutes, want 1", n)
+		t.Errorf("%d tokens are remembered after ten minutes, want 1", n)
 	}
 }
 

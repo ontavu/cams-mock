@@ -37,14 +37,20 @@ const (
 	// UsernameToken Profile 1.0 section 3.1. A password without a Type is a text.
 	passwordDigestType = "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-username-token-profile-1.0#PasswordDigest"
 
-	// maxSkew is how far the time of a token may be from the camera's.
-	maxSkew = time.Minute
+	// maxSkew is how far the time of a token may be from the camera's, before or after.
+	// ONVIF Core has no figure for it. WS-Security UsernameToken Profile 1.0 section 3.1
+	// recommends five minutes, as a minimum.
+	maxSkew = 5 * time.Minute
 
-	// tokenMemory is how long a token that was used is remembered: from a minute
-	// before its time to a minute after, it would be good again.
+	// tokenMemory is how long a token that was used is remembered: from five minutes
+	// before its time to five minutes after, it would be good again. A camera's clock that an
+	// Administrator sets back makes a forgotten token good again: to remember all has no bound.
 	tokenMemory = 2 * maxSkew
 
-	maxUsedTokens = 4096 // for a camera
+	// maxUsedTokens is for a camera, and bounds the memory that they take. Past some 7
+	// logins by a token in a second, all through the ten minutes of tokenMemory, the oldest
+	// token of the busiest account is forgotten, and can be used again while its time is good.
+	maxUsedTokens = 4096
 )
 
 // findToken gives the wsse:UsernameToken of a request, a child of its
@@ -111,7 +117,7 @@ func (h *handler) checkToken(token *etree.Element, quiet bool) (identity, error)
 		if !quiet {
 			utils.Logger.Warn().Str("camera", h.device.Name()).Str("user", cut(user)).Time("clock", shown).Time("token", at).
 				Stringer("difference", difference).
-				Msg("login refused: the password is right, and the clock of the client over a minute from the camera's")
+				Msg("login refused: the password is right, and the clock of the client over five minutes from the camera's")
 		}
 		return refuse("the token is not of the camera's time")
 	}
