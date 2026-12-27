@@ -2116,19 +2116,44 @@ func TestAllAtOnce(t *testing.T) {
 // document is the next whole one of a media.
 func (v *viewer) document(media int) *stream.Document {
 	v.t.Helper()
-	for {
+	return wholeDocument(v.t, func() *rtp.Packet {
+		v.t.Helper()
+		return v.next(media)
+	})
+}
+
+// document is the next whole one of a channel.
+func (r *raw) document(channel int) *stream.Document {
+	r.t.Helper()
+	return wholeDocument(r.t, func() *rtp.Packet {
+		r.t.Helper()
+		p := &rtp.Packet{}
+		if err := p.Unmarshal(r.frame(channel)); err != nil {
+			r.t.Fatal(err)
+		}
+		return p
+	})
+}
+
+// wholeDocument puts together the next document of those whose packets next gives.
+func wholeDocument(t testing.TB, next func() *rtp.Packet) *stream.Document {
+	t.Helper()
+	rest := func() string { // up to the end of a document
+		t.Helper()
 		var text strings.Builder
 		for {
-			p := v.next(media)
+			p := next()
 			text.Write(p.Payload)
 			if p.Marker {
-				break
+				return text.String()
 			}
 		}
-		if strings.HasPrefix(text.String(), "<?xml ") { // the session may begin in the middle of one
-			return stream.ReadDocument(v.t, text.String())
-		}
 	}
+	text := rest()
+	if !strings.HasPrefix(text, "<?xml ") { // the session may begin in the middle of one
+		text = rest()
+	}
+	return stream.ReadDocument(t, text)
 }
 
 func TestMetadata(t *testing.T) {
@@ -2236,16 +2261,7 @@ func TestPictureWhenSomebodyComes(t *testing.T) {
 			if n == 10 { // documents, two seconds of them
 				t.Fatalf("no state in %d documents", n)
 			}
-			var p rtp.Packet
-			var text strings.Builder
-			for !p.Marker {
-				p = rtp.Packet{}
-				if err := p.Unmarshal(r.frame(2)); err != nil {
-					t.Fatal(err)
-				}
-				text.Write(p.Payload)
-			}
-			if len(stream.ReadDocument(t, text.String()).Events) > 0 {
+			if len(r.document(2).Events) > 0 {
 				break
 			}
 		}
@@ -2302,33 +2318,21 @@ func TestStateForEachViewer(t *testing.T) {
 	r := dial(t, s)
 	address := s.url(source, hd)
 	r.setup(base.StatusOK, address, 1)
-	document := func() *stream.Document {
-		var p rtp.Packet
-		var text strings.Builder
-		for !p.Marker {
-			p = rtp.Packet{}
-			if err := p.Unmarshal(r.frame(2)); err != nil {
-				t.Fatal(err)
-			}
-			text.Write(p.Payload)
-		}
-		return stream.ReadDocument(t, text.String())
-	}
 	r.do(base.StatusOK, base.Play, address, nil)
 	// The state comes with the player, then once more for who has come.
-	for n := 0; len(document().Events) == 0; n++ {
+	for n := 0; len(r.document(2).Events) == 0; n++ {
 		if n == most {
 			t.Fatalf("no state in %d documents", n)
 		}
 	}
-	for n := 0; len(document().Events) > 0; n++ {
+	for n := 0; len(r.document(2).Events) > 0; n++ {
 		if n == most {
 			t.Fatalf("the state in %d documents", n)
 		}
 	}
 	r.do(base.StatusOK, base.Play, address, nil)
 	for range 5 {
-		if d := document(); len(d.Events) != 0 {
+		if d := r.document(2); len(d.Events) != 0 {
 			t.Errorf("a second PLAY makes the events %+v", d.Events)
 		}
 	}

@@ -519,9 +519,11 @@ func watch(t testing.TB, address, password string, protocol gortsplib.Protocol) 
 				if document = append(document, p.Payload...); !p.Marker {
 					return
 				}
-				select {
-				case v.documents <- string(document):
-				default:
+				if bytes.HasPrefix(document, []byte("<?xml ")) { // the session may begin in the middle of one
+					select {
+					case v.documents <- string(document):
+					default:
+					}
 				}
 				document = nil
 			}
