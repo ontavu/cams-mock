@@ -10,9 +10,68 @@ It stands in for real cameras, with no hardware:
 
 It is a test tool, not a camera: do not expose it to the Internet.
 
-**Status:** not implemented yet.
+**Status:** in development. The cameras answer the ONVIF device and media services, and stream
+over RTSP.
+Not there yet: discovery, the event service and the metadata stream.
 
-[AGENTS.md](AGENTS.md) holds the rules for changing it.
+## Running it
+
+One process plays up to 32 cameras. [`ci/image.sh`](ci/image.sh) builds its image,
+`cams-mock:local`, and tries it. Without Docker, `go build ./bin/cams-mock` builds the program.
+
+An illustration, not to be run:
+
+```text
+docker run --rm -e CAMS_ONVIF_PASSWORD cams-mock:local serve --interface eth0 \
+    --camera home-1-front-door --camera home-1-garden,clip=test,audio=pcmu
+```
+
+Once the cameras can be reached, it prints a line for each on standard output: its name, its
+UUID, its ONVIF address and the RTSP address of its first stream. The log is on standard
+error, and `docker stop` ends it.
+
+The program takes the same arguments without Docker. It serves on `lo` by default, so
+`--interface` names the interface that others reach it by. `cams-mock serve --help` tells
+of the other flags. `--debug` has the log tell of each request that is refused, and why;
+without it the log starts at `info`.
+
+## The login
+
+Every camera has one account, an Administrator, for ONVIF and RTSP alike:
+
+| Variable | Meaning |
+|---|---|
+| `CAMS_ONVIF_USER` | its name, `admin` by default |
+| `CAMS_ONVIF_PASSWORD` | its password: without one, `serve` refuses to start |
+
+With `--insecure-no-auth`, no login is asked for, and no password is needed.
+
+## Ports
+
+| Port | Use | Flag |
+|---|---|---|
+| 8081 to 8112/tcp | ONVIF, one for each camera, in order | `--http-port`, the first |
+| 8554/tcp | RTSP, all cameras | `--rtsp-port` |
+| 8000 and 8001/udp | RTP and RTCP, all cameras | `--rtp-port`, RTP |
+
+## In a network
+
+- **Names are unique across a deployment.** A camera's UUID is made from its name, so two
+  cameras of one name are one camera to their clients, even when two processes play them:
+  give `--camera lab,count=4` to two, and both play `lab-1` to `lab-4`.
+- **Discovery does not cross published ports.** A client outside the cameras' network needs
+  the ports published under the same numbers, `--advertise` with the host that it reaches
+  them by, and the cameras' addresses given to it.
+
+## Configuration
+
+A JSON file, `--config`, says what flags cannot: the profiles of a camera, event policies
+and clips of your own. [docs/configuration.md](docs/configuration.md) describes it.
+
+## Changing it
+
+[AGENTS.md](AGENTS.md) holds the rules. [`ci/check.sh`](ci/check.sh) runs the checks, and
+[`ci/image.sh`](ci/image.sh) those of the image, which need Docker.
 
 ## Licence
 

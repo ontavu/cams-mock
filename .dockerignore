@@ -1,0 +1,18 @@
+# What the build does not read. None of it is embedded in the program.
+# Docker applies this to a directory given as the context, not to an archive given on its
+# standard input.
+.git
+.github
+.superpowers
+docs
+**/*.md
+
+# A workspace names modules outside the context, and go refuses to build in one whose
+# modules it cannot find. The image builds against the tagged versions go.mod requires.
+go.work*
+
+# What a build or a test leaves behind.
+cams-mock
+*.test
+*.out
+*.prof

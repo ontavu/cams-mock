@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Every check this repository has to pass, from anywhere in the clone.
+# Every check this repository has to pass, from anywhere in the clone, but for those of
+# the image, which need a Docker daemon: they are in ci/image.sh, which this does not call.
 
 set -euo pipefail
 
@@ -53,6 +54,36 @@ misnamed="$({ grep -rn --include='*.go' '^// Package ' . || [ $? -eq 1 ]; } | wh
     grep -qxE "package ${name}(_test)?( /.*)?" "$file" || printf '\n%s:%s: %s' "$file" "$line" "$comment"
 done)"
 [ -z "$misnamed" ] || die "these comments name another package than that of their file:$misnamed"
+
+# The header of AGENTS.md, "Licence header on every .go file". Without the blank line after
+# it, Go takes the notice for the comment of the package, and go vet says nothing.
+log "licence header"
+notice="$(cat <<'EOF'
+// Copyright (c) 2022-2024 The authors (see the AUTHORS file)
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as
+// published by the Free Software Foundation, either version 3 of the
+// License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <http://www.gnu.org/licenses/>.
+EOF
+)"
+# The dot keeps $(...) from dropping the blank line.
+expected="$notice"$'\n\n.'
+head_lines="$(($(wc -l <<<"$notice") + 1))"
+find . -name '*.go' -type f -print0 >"$scratch/go-files"
+unlicensed=""
+while IFS= read -r -d '' file; do
+    [ "$(head -n "$head_lines" "$file" && echo .)" = "$expected" ] || unlicensed+=" $file"
+done <"$scratch/go-files"
+[ -z "$unlicensed" ] || die "these files do not start with the licence notice and a blank line:$unlicensed"
 
 log "go build"
 CGO_ENABLED=0 go build -o "$scratch/cams-mock" ./bin/cams-mock
