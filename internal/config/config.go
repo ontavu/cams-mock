@@ -19,12 +19,14 @@ package config
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/netip"
 	"strings"
 	"time"
 
 	"github.com/ontavu/cams-go-utils/utils"
+	"github.com/ontavu/cams-mock/internal/camera"
 	"github.com/ontavu/cams-mock/internal/tz"
 	"github.com/ontavu/cams-mock/internal/uuid"
 )
@@ -50,6 +52,12 @@ const (
 	ErrInterface      = utils.ConstError("bad --interface")
 	ErrTimezone       = utils.ConstError("bad --timezone")
 	ErrNoPassword     = utils.ConstError("no password")
+)
+
+// The environment gives the login.
+const (
+	userVariable     = "CAMS_ONVIF_USER"
+	passwordVariable = "CAMS_ONVIF_PASSWORD"
 )
 
 const (
@@ -131,8 +139,8 @@ func Load(opts Options, getenv func(string) string) (*Config, error) {
 		RTSPPort:       opts.RTSPPort,
 		RTPPort:        opts.RTPPort,
 		Zone:           zone,
-		User:           getenv("CAMS_ONVIF_USER"),
-		Password:       getenv("CAMS_ONVIF_PASSWORD"),
+		User:           getenv(userVariable),
+		Password:       getenv(passwordVariable),
 		InsecureNoAuth: opts.InsecureNoAuth,
 		Policies:       file.Policies,
 		Clips:          file.Clips,
@@ -140,8 +148,19 @@ func Load(opts Options, getenv func(string) string) (*Config, error) {
 	if cfg.User == "" {
 		cfg.User = defaultUser
 	}
-	if cfg.Password == "" && !cfg.InsecureNoAuth {
-		return nil, fmt.Errorf("%w: set CAMS_ONVIF_PASSWORD, or give --insecure-no-auth", ErrNoPassword)
+	if cfg.Password == "" {
+		if !cfg.InsecureNoAuth {
+			return nil, fmt.Errorf("%w: set %s, or give --insecure-no-auth", ErrNoPassword, passwordVariable)
+		}
+		return cfg, nil // nobody logs in
+	}
+	// Every camera would refuse it, and the first one be named, which has nothing to do with it.
+	if err := (camera.User{Name: cfg.User, Password: cfg.Password, Level: camera.LevelAdministrator}).Check(); err != nil {
+		variable := userVariable
+		if errors.Is(err, camera.ErrLongPassword) {
+			variable = passwordVariable
+		}
+		return nil, fmt.Errorf("%s: %w", variable, err)
 	}
 	return cfg, nil
 }

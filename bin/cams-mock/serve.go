@@ -18,6 +18,7 @@ package main
 import (
 	"os"
 
+	"github.com/ontavu/cams-go-utils/utils"
 	"github.com/ontavu/cams-mock/internal/config"
 	"github.com/spf13/cobra"
 )
@@ -26,6 +27,7 @@ import (
 // "Using it".
 func newServeCommand() *cobra.Command {
 	var opts config.Options
+	var debug bool
 	cmd := &cobra.Command{
 		Use:   "serve",
 		Short: "Play the cameras until told to stop",
@@ -42,6 +44,9 @@ func newServeCommand() *cobra.Command {
 			}
 			// The command line was good: what fails now is not its usage.
 			cmd.SilenceUsage = true
+			if debug {
+				utils.Logger = utils.Logger.Level(debugLevel)
+			}
 			return run(cmd.Context(), cfg, cmd.OutOrStdout())
 		},
 	}
@@ -65,5 +70,7 @@ func newServeCommand() *cobra.Command {
 		"a JSON `FILE` of cameras, event policies, profiles and clips")
 	flags.BoolVar(&opts.InsecureNoAuth, "insecure-no-auth", false,
 		"accept any request without a credential")
+	flags.BoolVar(&debug, "debug", false,
+		"have the log tell of each request that is refused, and why")
 	return cmd
 }

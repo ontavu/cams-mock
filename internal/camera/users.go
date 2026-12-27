@@ -70,7 +70,8 @@ func (u User) GoString() string {
 	return fmt.Sprintf("camera.User{Name:%s, Level:%q}", quote(u.Name), string(u.Level))
 }
 
-func (u User) check() error {
+// Check gives an error when no camera would take the account.
+func (u User) Check() error {
 	switch {
 	case u.Name == "":
 		return fmt.Errorf("%w: it is empty", ErrShortName)
@@ -119,7 +120,7 @@ func (c *Camera) CreateUsers(users []User) error {
 func (c *Camera) SetUsers(users []User) error {
 	return c.setUsers(func(have []User) ([]User, error) {
 		for _, u := range users {
-			if err := u.check(); err != nil {
+			if err := u.Check(); err != nil {
 				return nil, err
 			}
 			i := findUser(have, u.Name)
@@ -166,7 +167,7 @@ func (c *Camera) setUsers(change func(have []User) ([]User, error)) error {
 // addUsers appends new accounts to have, one after the other.
 func addUsers(have, users []User) ([]User, error) {
 	for _, u := range users {
-		if err := u.check(); err != nil {
+		if err := u.Check(); err != nil {
 			return nil, err
 		}
 		if findUser(have, u.Name) >= 0 {

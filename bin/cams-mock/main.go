@@ -28,9 +28,13 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// infoLevel is zerolog.InfoLevel. What a client does wrong is logged at debug, and one that is
-// not trusted could else write to the log for as long as it likes.
-const infoLevel = 1
+// The levels of the log, zerolog.DebugLevel and zerolog.InfoLevel. What a client does wrong is
+// logged at debug, which --debug asks for: one that is not trusted could else write to the log
+// for as long as it likes.
+const (
+	debugLevel = 0
+	infoLevel  = 1
+)
 
 func main() {
 	utils.Logger = utils.Logger.Level(infoLevel)
@@ -50,9 +54,11 @@ func execute(ctx context.Context, cmd *cobra.Command) int {
 }
 
 // exitStatus is for the help. It is not utils.ExitStatusHelp, which is that of a client: a
-// signal stops one before it is done, and here it is how the command ends.
-const exitStatus = "serve exits 0 once it is told to stop, by SIGTERM or SIGINT, 1 when it cannot play the cameras " +
-	"or cannot go on, and 2 when the command line, or the configuration that it names, is wrong."
+// signal stops one before it is done, and here it is how the command ends. What config.Load
+// refuses gives 2, and what run finds gives 1.
+const exitStatus = "serve exits 0 once it is told to stop, by SIGTERM or SIGINT; 1 for a clip, a policy, a profile or " +
+	"an interface that is not there or cannot be used, a port that is taken, or a server that fails; and 2 when the flags, " +
+	"the file that they name or the login of the environment are refused."
 
 // newCommand is the command line of cams-mock.
 func newCommand() *cobra.Command {

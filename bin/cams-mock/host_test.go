@@ -33,8 +33,10 @@ func TestFirstAddress(t *testing.T) {
 		{"IPv6 alone", []string{"fe80::1/64", "2001:db8::7/64", "2001:db8::1/64"}, "2001:db8::7"},
 		{"a private one", []string{"fd00::7/8"}, "fd00::7"},
 		{"loopback", []string{"127.0.0.1/8", "::1/128"}, "127.0.0.1"},
-		{"IPv6 before a link-local one of IPv4", []string{"169.254.3.4/16", "2001:db8::7/64"}, "2001:db8::7"},
-		{"link-local alone", []string{"fe80::1/64", "169.254.3.4/16"}, ""},
+		{"IPv4 that is not link-local first", []string{"169.254.3.4/16", "192.0.2.7/24"}, "192.0.2.7"},
+		{"link-local of IPv4 before IPv6", []string{"2001:db8::7/64", "169.254.3.4/16", "169.254.3.5/16"}, "169.254.3.4"},
+		{"link-local alone", []string{"fe80::1/64", "169.254.3.4/16"}, "169.254.3.4"},
+		{"link-local of IPv6 alone", []string{"fe80::1/64", "fe80::2/64"}, ""},
 		{"none", nil, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -65,19 +67,27 @@ func TestHostOf(t *testing.T) {
 	says(t, err, `--interface "eth77"`, "no such", "lo")
 }
 
-func TestAddressOf(t *testing.T) {
+// The error says what is wrong with the interface, and lists those that will do alone.
+func TestHostAmong(t *testing.T) {
 	lo, err := net.InterfaceByName("lo")
 	if err != nil {
 		t.Fatal(err)
 	}
-	lo.Flags &^= net.FlagUp
-	if host, err := addressOf(*lo); err == nil || err.Error() != "it is down" {
-		t.Errorf("an interface that is down has the address %v, %v", host, err)
-	}
+	down := *lo
+	down.Name, down.Flags = "wlan7", lo.Flags&^net.FlagUp
 	// No interface has this number, and so no address.
-	if host, err := addressOf(net.Interface{Index: 1 << 30, Name: "bare", Flags: net.FlagUp}); err == nil {
-		t.Errorf("an interface without an address has %v", host)
-	} else {
-		says(t, err, "no address")
+	bare := net.Interface{Index: 1 << 30, Name: "tun7", Flags: net.FlagUp}
+	all := []net.Interface{down, *lo, bare}
+	for name, want := range map[string]string{
+		"wlan7": `--interface "wlan7": it is down: want one that is up and has an address, as: lo`,
+		"tun7":  `--interface "tun7": it has no address, but for link-local ones of IPv6: want one that is up and has an address, as: lo`,
+		"eth77": `--interface "eth77": there is no such interface: want one that is up and has an address, as: lo`,
+	} {
+		if host, err := hostAmong(all, name); err == nil || err.Error() != want {
+			t.Errorf("%s gives %q, %v, want the error %s", name, host, err, want)
+		}
+	}
+	if host, err := hostAmong(all, "lo"); err != nil || host != "127.0.0.1" {
+		t.Errorf("lo is at %q, %v", host, err)
 	}
 }

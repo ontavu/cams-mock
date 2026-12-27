@@ -237,8 +237,33 @@ type running struct {
 	before int        // the goroutines there were
 }
 
+// needsLinux skips a test elsewhere.
+func needsLinux(t testing.TB, why string) {
+	t.Helper()
+	if runtime.GOOS != "linux" {
+		t.Skip("needs Linux: " + why)
+	}
+}
+
 // launch runs a configuration, on ports that are free, and waits for its lines.
 func launch(t testing.TB, cfg *config.Config) *running {
+	t.Helper()
+	return launchBy(t, cfg, run)
+}
+
+// serveDebug is `cams-mock serve --debug` for a configuration that has one camera, the
+// login of the tests, and nothing else but its ports.
+func serveDebug(ctx context.Context, cfg *config.Config, out io.Writer) error {
+	cmd := newCommand()
+	cmd.SetArgs([]string{"serve", "--debug", "--camera", cfg.Cameras[0].Name, "--http-port", strconv.Itoa(cfg.Cameras[0].HTTPPort),
+		"--rtsp-port", strconv.Itoa(cfg.RTSPPort), "--rtp-port", strconv.Itoa(cfg.RTPPort)})
+	cmd.SetOut(out)
+	cmd.SetErr(&logged)
+	return cmd.ExecuteContext(ctx)
+}
+
+// launchBy is launch, by run or by what calls it.
+func launchBy(t testing.TB, cfg *config.Config, run func(context.Context, *config.Config, io.Writer) error) *running {
 	t.Helper()
 	r := &running{cfg: cfg, before: runtime.NumGoroutine()}
 	for range draws {
@@ -286,7 +311,12 @@ func (r *running) end(t testing.TB) error {
 // and checks that it does, without an error, and leaves no goroutine.
 func start(t testing.TB, cfg *config.Config) (addresses []string) {
 	t.Helper()
-	r := launch(t, cfg)
+	return launch(t, cfg).untilTheEnd(t)
+}
+
+// untilTheEnd is what start does with a run.
+func (r *running) untilTheEnd(t testing.TB) (addresses []string) {
+	t.Helper()
 	t.Cleanup(func() {
 		r.stop()
 		if err := r.end(t); err != nil {

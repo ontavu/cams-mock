@@ -38,6 +38,7 @@ import (
 	"time"
 
 	"github.com/bluenviron/gortsplib/v5"
+	"github.com/ontavu/cams-go-utils/utils"
 	"github.com/ontavu/cams-mock/internal/config"
 	"github.com/ontavu/onvif/v2/device"
 	"github.com/ontavu/onvif/v2/media"
@@ -80,7 +81,7 @@ func TestManyCameras(t *testing.T) {
 // streams are asked for a key frame, and a change of its users holds for all.
 func TestOneCamera(t *testing.T) {
 	cfg := configure(t, `{"clips": {"street": [`+strconv.Quote(filepath.Join(clips, "bars-h265-360p.mp4"))+`]},
-		"policies": {"mine": {"activities": []}}}`, "front,clip=street,events=mine", "back,audio=pcma")
+		"policies": {"mine": {"activities": []}}}`, "front,clip=street,events=mine,audio=aac", "back,audio=pcma")
 	addresses := start(t, cfg)
 
 	// The one file of the user's gives main, and the built-in bars mjpeg.
@@ -91,6 +92,13 @@ func TestOneCamera(t *testing.T) {
 	}
 	if want := map[string]string{"main": "H265", "mjpeg": "JPEG"}; fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Errorf("the profiles are %v, want %v", got, want)
+	}
+	// The sound of each is its own.
+	for i, want := range []string{"AAC", "G711"} {
+		main := connect(t, addresses[i]).FetchMediaProfiles(t.Context()).Profiles["main"].Profile
+		if got := fmt.Sprint(main.AudioEncoderConfiguration.Encoding); got != want {
+			t.Errorf("camera %d has the sound %q, want %s", i, got, want)
+		}
 	}
 	hevc := view(t, streamURL(cfg, "front", "main"))
 	if codec := hevc.format.Codec(); codec != "H265" {
@@ -161,6 +169,7 @@ func (f writer) Write(p []byte) (int, error) { return f(p) }
 
 // A line for each camera, in the order of the ports, once they are all bound.
 func TestOutput(t *testing.T) {
+	needsLinux(t, "127.0.0.2 is on its loopback, and not on that of others")
 	cfg := configure(t, `{"clips": {"still": [`+strconv.Quote(filepath.Join(clips, "bars-mjpeg-360p.mp4"))+`]},
 		"cameras": [{"name": "zoe", "clip": "still"}, {"name": "door", "profiles": [{"name": "small", "codec": "h264", "width": 640, "height": 360}]}]}`,
 		"attic,uuid=6F9619FF-8B86-4D01-B42D-00CF4FC964FF")
@@ -308,8 +317,10 @@ func TestRefused(t *testing.T) {
 				{"name": "huge", "codec": "h264", "width": 1920, "height": 1080}]}]}`,
 			says: []string{`camera "front":`, `profile "huge"`, `clip "bars"`, "h264 1920x1080",
 				"h264 1280x720, h264 640x360, h265 640x360, jpeg 640x360"}},
-		"a user that no camera takes": {camera: "front", change: func(cfg *config.Config) { cfg.User = strings.Repeat("a", 65) },
-			says: []string{`camera "front":`, "the name of the user is too long", "64"}},
+		"a mode that the clip has not, but for its height": {
+			file: `{"cameras": [{"name": "front", "profiles": [{"name": "tall", "codec": "h264", "width": 640, "height": 480}]}]}`,
+			says: []string{`camera "front":`, `profile "tall"`, `clip "bars"`, "h264 640x480",
+				"h264 1280x720, h264 640x360, h265 640x360, jpeg 640x360"}},
 		"no such interface": {camera: "front", change: func(cfg *config.Config) { cfg.Interface = "eth77" },
 			says: []string{"--interface", `"eth77"`, "lo"}},
 	} {
@@ -379,8 +390,8 @@ func said(t testing.TB, c net.Conn, request string) (*http.Response, error) {
 	return reply, reply.Body.Close()
 }
 
-// Told to stop, run ends within five seconds, with its clients there. Those who are slow or
-// silent are cut after three: TestClose of the web package sees that.
+// Told to stop, run ends at once, with its clients there, silent ones included. Those of the
+// web who are slow are cut after three seconds: TestClose of the web package sees that.
 func TestStops(t *testing.T) {
 	cfg := configure(t, "", "front,audio=aac", "back")
 	r := launch(t, cfg)
@@ -390,6 +401,7 @@ func TestStops(t *testing.T) {
 		t.Fatal(err)
 	}
 	dial(t, cfg.RTSPPort) // who says nothing
+	dial(t, cfg.Cameras[1].HTTPPort)
 	start := time.Now()
 	r.stop()
 	if err := r.end(t); err != nil {
@@ -397,13 +409,62 @@ func TestStops(t *testing.T) {
 	}
 	took := time.Since(start)
 	t.Logf("it ends after %v", took)
-	if took > 5*time.Second {
+	if took >= 3*time.Second {
 		t.Errorf("it ends after %v", took)
 	}
 	allFree(t, cfg)
 	v.Close()
 	noneLeft(t, r.before)
 }
+
+// Nobody is told of cameras that do not answer any more.
+func TestNoLineOnceItIsOver(t *testing.T) {
+	cfg := configure(t, "", "lab,count=32")
+	played := func(ctx context.Context) (string, error) {
+		for range draws {
+			draw(cfg)
+			var out text
+			if err := run(ctx, cfg, &out); !errors.Is(err, syscall.EADDRINUSE) {
+				return out.String(), err
+			}
+		}
+		t.Fatalf("one of the ports was taken, %d times", draws)
+		return "", nil
+	}
+	t.Run("told to stop before", func(t *testing.T) {
+		ctx, stop := context.WithCancel(t.Context())
+		stop()
+		if out, err := played(ctx); out != "" || err != nil {
+			t.Errorf("run gives %v, and writes %q", err, out)
+		}
+	})
+	// The first server fails as soon as it is started. It may be after the lines: not each time.
+	t.Run("a part has failed", func(t *testing.T) {
+		needsLinux(t, breaks)
+		before := utils.Logger
+		defer func() { utils.Logger = before }()
+		utils.Logger = utils.Logger.Output(writer(func(line []byte) (int, error) {
+			if strings.Contains(string(line), "no multicast") { // the last before the parts
+				breakListener(t, cfg.Cameras[0].HTTPPort)
+			}
+			return len(line), nil
+		}))
+		for end := time.Now().Add(patience); time.Now().Before(end); {
+			out, err := played(t.Context())
+			if err == nil {
+				t.Fatal("run gives no error")
+			}
+			says(t, err, `camera "lab-1": web server: `)
+			if out == "" {
+				return
+			}
+		}
+		t.Error("the lines are written each time")
+	})
+}
+
+// breaks is why breakListener needs Linux.
+const breaks = "a listener is found in /proc/self/fd"
 
 // breakListener has the system end a listener of this process, as if it had failed.
 func breakListener(t *testing.T, number int) {
@@ -435,6 +496,7 @@ func breakListener(t *testing.T, number int) {
 
 // When a server fails, all stop, and its error is given.
 func TestServerFails(t *testing.T) {
+	needsLinux(t, breaks)
 	for i, tc := range []struct {
 		name string
 		says []string
@@ -465,6 +527,7 @@ func TestServerFails(t *testing.T) {
 
 // The failures that come after the first may come from it.
 func TestFirstFailure(t *testing.T) {
+	needsLinux(t, breaks)
 	cfg := configure(t, "", "lab,count=2")
 	for range draws {
 		draw(cfg)
@@ -510,7 +573,8 @@ func TestOutputFails(t *testing.T) {
 	t.Fatalf("one of the ports was taken, %d times", draws)
 }
 
-// The connections of the web are bounded for all the cameras together.
+// The connections of the web are bounded for all the cameras together: one that waits at one
+// of them is closed for who comes to another.
 func TestConnectionsOfTheProcess(t *testing.T) {
 	const most = 256
 	cfg := configure(t, "", "lab,count=9")
@@ -520,6 +584,17 @@ func TestConnectionsOfTheProcess(t *testing.T) {
 		return err == nil && reply.StatusCode == http.StatusOK
 	}
 	var all []net.Conn
+	closed := func() (n int) {
+		for _, c := range all {
+			if err := c.SetReadDeadline(time.Now().Add(time.Millisecond)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := c.Read(make([]byte, 1)); !errors.Is(err, os.ErrDeadlineExceeded) {
+				n++
+			}
+		}
+		return n
+	}
 	for i := range most {
 		c := dial(t, cfg.Cameras[i%8].HTTPPort)
 		if !answered(c) {
@@ -527,14 +602,16 @@ func TestConnectionsOfTheProcess(t *testing.T) {
 		}
 		all = append(all, c)
 	}
-	last := cfg.Cameras[8].HTTPPort
-	if answered(dial(t, last)) {
-		t.Errorf("there are %d connections, and one more is answered", most)
+	if n := closed(); n != 0 {
+		t.Errorf("there are %d connections, and %d are closed", most, n)
 	}
-	if _, err := said(t, all[0], post("<GetSystemDateAndTime/>", "Connection: close\r\n")); err != nil {
-		t.Fatal(err)
+	if !answered(dial(t, cfg.Cameras[8].HTTPPort)) {
+		t.Errorf("there are %d connections that wait, and one more is not answered", most)
 	}
-	eventually(t, "a camera that answers in the place of another", func() bool { return answered(dial(t, last)) })
+	eventually(t, "a connection closed for one more", func() bool { return closed() > 0 })
+	if n := closed(); n > 1 {
+		t.Errorf("%d connections are closed for one more", n)
+	}
 }
 
 // So are the large requests that are in memory at once.
@@ -586,15 +663,22 @@ func digest(t *testing.T, number int, user, password string) int {
 	return reply.StatusCode
 }
 
-// No password goes to the output, to the log at any of its levels, nor into an error.
+// No password goes to the output, to the log, nor into an error, with --debug: the log then
+// tells of the requests refused, which it does not without, see TestProcess.
 func TestNoPasswordIsShown(t *testing.T) {
+	before := utils.Logger
+	defer func() { utils.Logger = before }()
+	utils.Logger = utils.Logger.Level(infoLevel) // as main does
+	t.Setenv("CAMS_ONVIF_USER", user)
+	t.Setenv("CAMS_ONVIF_PASSWORD", password)
 	logged.take()
 	const wrong, other = "Wr0ng-that-nothing-else-has", "0ther-that-nothing-else-has"
 	var shown strings.Builder
 	cfg := configure(t, "", "front")
 	t.Run("logins", func(t *testing.T) {
-		addresses := start(t, cfg)
-		shown.WriteString(fmt.Sprintln(addresses))
+		r := launchBy(t, cfg, serveDebug)
+		addresses := r.untilTheEnd(t)
+		shown.WriteString(fmt.Sprintln(r.lines))
 		for _, given := range []string{password, wrong} {
 			right := given == password
 			client, err := login(t, addresses[0], given)
@@ -614,10 +698,16 @@ func TestNoPasswordIsShown(t *testing.T) {
 		}
 	})
 	t.Run("refused", func(t *testing.T) {
-		cfg.User = strings.Repeat("a", 65)
-		shown.WriteString(refuses(t, cfg).Error())
-		cfg.User, cfg.Password = user, strings.Repeat(password, 5)
-		shown.WriteString(refuses(t, cfg).Error())
+		for name, value := range map[string]string{"CAMS_ONVIF_USER": strings.Repeat("a", 65), "CAMS_ONVIF_PASSWORD": strings.Repeat(password, 5)} {
+			t.Run(name, func(t *testing.T) {
+				t.Setenv(name, value)
+				status, out, said := runArgs(t, "serve", "--debug", "--camera", "front")
+				if status != utils.ExitUsage || !strings.Contains(said, name) {
+					t.Errorf("status %d, and it says %q", status, said)
+				}
+				shown.WriteString(out + said)
+			})
+		}
 	})
 	shown.WriteString(logged.take())
 	if !strings.Contains(shown.String(), "request refused") {

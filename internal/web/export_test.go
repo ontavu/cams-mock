@@ -26,5 +26,12 @@ func (l *Limits) On(ln net.Listener, handler http.Handler) *Server { return l.ne
 // Address is where a server listens.
 func (s *Server) Address() string { return s.listener.Addr().String() }
 
+// Count is how many connections have a place, and how many of them wait.
+func (l *Limits) Count() (open, waiting int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.open, len(l.waiting)
+}
+
 // Protocols is what a server speaks.
 func (s *Server) Protocols() *http.Protocols { return s.http.Protocols }

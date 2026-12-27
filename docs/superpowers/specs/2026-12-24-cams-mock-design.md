@@ -86,6 +86,7 @@ cams-mock serve --interface eth0 --timezone Europe/Paris \
 | `--timezone ZONE` | The zone of every camera, and of the policies' hours. | UTC |
 | `--config FILE` | The JSON file described below. | none |
 | `--insecure-no-auth` | Accept any request without a credential. | off |
+| `--debug` | Have the log tell of each request that is refused, and why. | off |
 
 * **The credentials** are `CAMS_ONVIF_USER` (default `admin`) and `CAMS_ONVIF_PASSWORD`,
   from the environment: the names the Lab already gives its agents. They make one

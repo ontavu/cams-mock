@@ -20,17 +20,21 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 )
 
-// hostOf gives the address of an interface that everything listens on: the first one, IPv4
-// first. One that is link-local will not do, as it needs a zone, and a URL that a camera
-// gives has none.
+// hostOf gives the address of an interface that everything listens on.
 func hostOf(iface string) (string, error) {
 	all, err := net.Interfaces()
 	if err != nil {
 		return "", fmt.Errorf("list the network interfaces: %w", err)
 	}
+	return hostAmong(all, iface)
+}
+
+// hostAmong is hostOf, for these interfaces.
+func hostAmong(all []net.Interface, iface string) (string, error) {
 	refusal := errors.New("there is no such interface")
 	var usable []string
 	for _, i := range all {
@@ -60,28 +64,29 @@ func addressOf(i net.Interface) (netip.Addr, error) {
 	}
 	host, ok := firstAddress(addrs)
 	if !ok {
-		return netip.Addr{}, errors.New("it has no address, but for link-local ones")
+		return netip.Addr{}, errors.New("it has no address, but for link-local ones of IPv6")
 	}
 	return host, nil
 }
 
-// firstAddress chooses among the addresses of an interface.
+// firstAddress chooses among the addresses of an interface: the first of IPv4 that is not
+// link-local, else the first of IPv4, else the first of IPv6 that is not link-local. One of
+// IPv6 that is will not do: it needs a zone, and a URL that a camera gives has none.
 func firstAddress(addrs []net.Addr) (first netip.Addr, ok bool) {
+	var all []netip.Addr
 	for _, a := range addrs {
-		prefix, err := netip.ParsePrefix(a.String())
-		if err != nil {
-			continue // it is no address of IP
-		}
-		ip := prefix.Addr()
-		if ip.IsLinkLocalUnicast() {
-			continue
-		}
-		if ip.Is4() {
-			return ip, true
-		}
-		if !ok {
-			first, ok = ip, true
+		if prefix, err := netip.ParsePrefix(a.String()); err == nil { // else it is no address of IP
+			all = append(all, prefix.Addr())
 		}
 	}
-	return first, ok
+	for _, wanted := range []func(netip.Addr) bool{
+		func(ip netip.Addr) bool { return ip.Is4() && !ip.IsLinkLocalUnicast() },
+		netip.Addr.Is4,
+		func(ip netip.Addr) bool { return !ip.IsLinkLocalUnicast() },
+	} {
+		if i := slices.IndexFunc(all, wanted); i >= 0 {
+			return all[i], true
+		}
+	}
+	return netip.Addr{}, false
 }

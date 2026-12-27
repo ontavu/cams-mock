@@ -25,6 +25,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ontavu/cams-mock/internal/camera"
 	"github.com/ontavu/cams-mock/internal/config"
 	"github.com/ontavu/cams-mock/internal/uuid"
 )
@@ -604,6 +605,31 @@ func TestAdvertise(t *testing.T) {
 			opts.Advertise = host
 			if got := load(t, opts).Advertise; got != host {
 				t.Errorf("advertise %q", got)
+			}
+		})
+	}
+}
+
+// A login that no camera would take is refused here, by the name of its variable.
+func TestBadCredentials(t *testing.T) {
+	long := strings.Repeat("a", 128)
+	for _, tc := range []struct {
+		name, user, password string
+		want                 error
+		says                 string // how it starts
+	}{
+		{"a user too long", long[:65], password, camera.ErrLongName, "CAMS_ONVIF_USER: "},
+		{"a user that is not allowed", "a\x00", password, camera.ErrBadSetting, "CAMS_ONVIF_USER: "},
+		{"a password too long", "", long + "b", camera.ErrLongPassword, "CAMS_ONVIF_PASSWORD: "},
+		{"both as long as they may be", long[:64], long, nil, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := config.Load(options("a"), env(map[string]string{"CAMS_ONVIF_USER": tc.user, "CAMS_ONVIF_PASSWORD": tc.password}))
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("error %v, want %v", err, tc.want)
+			}
+			if err != nil && (!strings.HasPrefix(err.Error(), tc.says) || strings.Contains(err.Error(), tc.password)) {
+				t.Errorf("it says %q, want it to start with %q, and no password", err, tc.says)
 			}
 		})
 	}

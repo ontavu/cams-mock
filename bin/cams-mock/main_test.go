@@ -18,6 +18,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -37,8 +39,13 @@ func runArgs(t *testing.T, args ...string) (int, string, string) {
 	return status, out.String(), said.String()
 }
 
-// A command line that is wrong, its configuration included, exits 2; what fails once it is good exits 1.
+// What the flags, the file and the login say by themselves exits 2 when it is wrong; what is
+// not there, or fails, exits 1.
 func TestExitStatus(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "cams.json")
+	if err := os.WriteFile(file, []byte(`{"policies": {"busy": {"activities": 3}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		name string
 		args []string
@@ -55,7 +62,11 @@ func TestExitStatus(t *testing.T) {
 		{"a port that is no number", []string{"serve", "--camera", "a", "--http-port", "x"},
 			utils.ExitUsage, "invalid argument"},
 		{"a word too many", []string{"serve", "--camera", "a", "b"}, utils.ExitUsage, `"b"`},
+		{"a file that there is not", []string{"serve", "--camera", "a", "--config", "/nowhere/cams.json"}, utils.ExitUsage, "no such file"},
 		{"a clip that there is not", []string{"serve", "--camera", "a,clip=bras"}, utils.ExitFailure, `no clip "bras"`},
+		{"a policy that there is not", []string{"serve", "--camera", "a,events=rurl"}, utils.ExitFailure, `no event policy "rurl"`},
+		{"a policy that cannot be used", []string{"serve", "--camera", "a", "--config", file}, utils.ExitFailure, `bad event policy "busy"`},
+		{"an interface that there is not", []string{"serve", "--camera", "a", "--interface", "eth77"}, utils.ExitFailure, "no such interface"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// Whatever the caller's environment holds.
@@ -77,25 +88,40 @@ func TestExitStatus(t *testing.T) {
 	}
 }
 
-// The credentials are read from the environment.
+// The credentials are read from the environment: an error on one names its variable, for it is
+// of no camera.
 func TestServeCredentials(t *testing.T) {
+	long := strings.Repeat("a", 129)
 	for _, tc := range []struct {
-		name string
-		args []string
-		want int
-		says string
+		name           string
+		user, password string
+		args           []string
+		want           int
+		says           string // how the error starts
 	}{
-		{"no password", []string{"serve", "--camera", "a"}, utils.ExitUsage, "CAMS_ONVIF_PASSWORD"},
+		{"no password", "", "", []string{"serve", "--camera", "a"}, utils.ExitUsage,
+			"no password: set CAMS_ONVIF_PASSWORD, or give --insecure-no-auth\n"},
 		// Past the configuration, which would exit 2.
-		{"none asked for", []string{"serve", "--camera", "a,clip=bras", "--insecure-no-auth"},
-			utils.ExitFailure, `no clip "bras"`},
+		{"none asked for", "", "", []string{"serve", "--camera", "a,clip=bras", "--insecure-no-auth"}, utils.ExitFailure,
+			`camera "a": there is no clip "bras"`},
+		{"a user too long", long[:65], "s3cr3t", []string{"serve", "--camera", "a"}, utils.ExitUsage,
+			"CAMS_ONVIF_USER: the name of the user is too long: "},
+		{"a user that is not allowed", "a\tb", "s3cr3t", []string{"serve", "--camera", "a"}, utils.ExitUsage,
+			`CAMS_ONVIF_USER: bad setting: user "a\tb": want a name in UTF-8, without control characters` + "\n"},
+		{"a password too long", "", long, []string{"serve", "--camera", "a"}, utils.ExitUsage,
+			`CAMS_ONVIF_PASSWORD: the password is too long: user "admin": want at most 128 characters` + "\n"},
+		{"a password too long, that is not asked for", "", long, []string{"serve", "--camera", "a", "--insecure-no-auth"}, utils.ExitUsage,
+			"CAMS_ONVIF_PASSWORD: the password is too long: "},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("CAMS_ONVIF_USER", "")
-			t.Setenv("CAMS_ONVIF_PASSWORD", "")
+			t.Setenv("CAMS_ONVIF_USER", tc.user)
+			t.Setenv("CAMS_ONVIF_PASSWORD", tc.password)
 			got, _, said := runArgs(t, tc.args...)
-			if got != tc.want || !strings.Contains(said, tc.says) {
+			if got != tc.want || !strings.HasPrefix(said, "Error: "+tc.says) {
 				t.Errorf("exit status %d and %q, want %d and %q", got, said, tc.want, tc.says)
+			}
+			if tc.password != "" && strings.Contains(said, tc.password) {
+				t.Errorf("the password is in %q", said)
 			}
 		})
 	}
@@ -109,7 +135,9 @@ func TestHelp(t *testing.T) {
 		if status != 0 || said != "" {
 			t.Errorf("%v: exit status %d, and it said %q", args, status, said)
 		}
-		if !strings.Contains(printed, "exits 0 once it is told to stop, by SIGTERM or SIGINT") || strings.Contains(printed, "130") {
+		if !strings.Contains(printed, "\n\nserve exits 0 once it is told to stop, by SIGTERM or SIGINT; 1 for a clip, a policy, a profile "+
+			"or an interface that is not there or cannot be used, a port that is taken, or a server that fails; and 2 when the flags, "+
+			"the file that they name or the login of the environment are refused.\n") || strings.Contains(printed, "130") {
 			t.Errorf("%v prints\n%s", args, printed)
 		}
 	}
@@ -131,6 +159,7 @@ func TestServeFlags(t *testing.T) {
 		{"timezone", "string", "UTC"},
 		{"config", "string", ""},
 		{"insecure-no-auth", "bool", "false"},
+		{"debug", "bool", "false"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := serve.Flags().Lookup(tc.name)

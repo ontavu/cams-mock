@@ -26,6 +26,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 
@@ -67,9 +68,21 @@ const (
 
 // Limits bounds the connections of all the servers of a process. The zero value is ready
 // for use.
+//
+// A connection waits when nothing has been said on it, or nothing since its last answer: a
+// client may leave one so for a minute, and take it again and again. When there is no place,
+// the one that has waited longest gives its own to who comes. One on which a request has begun
+// never does: the times above are what ends it.
+//
+// What holds, whenever mu is free: a connection that is in waiting is there once, and has a
+// place. It leaves when a request begins, and is back, behind the others, when that is
+// answered. Its place is given back once: by longest, which takes it from waiting and marks it
+// out, or else by leaves. Nothing of net/http is called, and no connection is closed, with mu
+// held.
 type Limits struct {
 	mu      sync.Mutex
-	open    int       // connections, of all the servers
+	open    int       // the places taken, of all the servers
+	waiting []*conn   // of all the servers, who has waited longest first
 	refused int       // since the last line of the log
 	next    time.Time // no line before
 }
@@ -80,9 +93,11 @@ type Server struct {
 	http     *http.Server
 	listener net.Listener
 	tell     context.CancelFunc // the requests under way that it is over
-	running  sync.WaitGroup     // the connections
+	running  sync.WaitGroup     // the connections, those that are out included until net/http has done
 
-	open int // connections, under the lock of the limits
+	// Under the lock of the limits:
+	open int  // the places taken
+	over bool // nobody waits here any more
 }
 
 // Listen opens a port for a handler. Until Serve, who connects waits.
@@ -111,7 +126,7 @@ func (l *Limits) newServer(ln net.Listener, handler http.Handler) *Server {
 		IdleTimeout:       idleTimeout,
 		MaxHeaderBytes:    maxHeader,
 		BaseContext:       func(net.Listener) context.Context { return requests },
-		ConnState:         s.leaves,
+		ConnState:         s.follows,
 		ErrorLog:          log.New(debugLog{}, "", 0),
 	}
 	return s
@@ -126,11 +141,16 @@ func (s *Server) Serve() error {
 	return nil
 }
 
-// Close ends the server, and waits for all that it has started. The requests under way are
-// told by their context, and have drainTime to be answered: the connections that are left
-// are then cut. It may be called again, and without Serve.
+// Close ends the server, and waits for all that it has started. The connections that wait are
+// closed at once. The requests under way are told by their context, and have drainTime to be
+// answered: the connections that are left are then cut. It may be called again, and without
+// Serve.
 func (s *Server) Close() {
 	s.tell()
+	// Shutdown would wait for those that have said nothing, as for a request.
+	for _, c := range s.ends() {
+		c.drop()
+	}
 	drained, cancel := context.WithTimeout(context.Background(), drainTime)
 	defer cancel()
 	err := s.http.Shutdown(drained)
@@ -148,8 +168,9 @@ func (s *Server) Close() {
 	s.running.Wait()
 }
 
-// bounded is a listener that gives the connections there is a place for, and closes the
-// others at once. The errors of Accept that pass are for net/http to wait for.
+// bounded is a listener that gives the connections there is a place for, or for which
+// another gives its own, and closes the others at once. The errors of Accept that pass are
+// for net/http to wait for.
 type bounded struct {
 	net.Listener
 	server *Server
@@ -157,47 +178,183 @@ type bounded struct {
 
 func (b *bounded) Accept() (net.Conn, error) {
 	for {
-		c, err := b.Listener.Accept()
+		accepted, err := b.Listener.Accept()
 		if err != nil {
 			return nil, err
 		}
-		if b.server.enters() {
+		c := &conn{Conn: accepted, server: b.server}
+		out, ok := b.server.enters()
+		if out != nil {
+			out.drop()
+			utils.Logger.Debug().Stringer("address", out.RemoteAddr()).
+				Msg("web connection closed: there are too many, and it has waited longest")
+		}
+		if ok {
 			return c, nil
 		}
+		c.drop()
 		b.server.limits.refuse(time.Now())
-		if err := c.Close(); err != nil {
-			utils.Logger.Debug().Err(err).Msg("web connection refused, and not closed well")
-		}
 	}
 }
 
-// enters takes a place for a connection, and is false when there is none.
-func (s *Server) enters() bool {
+// conn is a connection of a server. For net/http, one is active once the headers of a
+// request are all there: that a request has begun is seen here, by its first byte.
+type conn struct {
+	net.Conn
+	server *Server
+
+	// Under the lock of the limits:
+	out      bool // it has given its place, and is closed or about to be
+	answered bool // it waits for another request, of which nothing has come
+}
+
+func (c *conn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n == 0 {
+		return 0, err
+	}
+	out, another := c.server.limits.begins(c)
+	if out {
+		return 0, net.ErrClosed // too late: the answer would be lost
+	}
+	if another {
+		// net/http leaves it idleTimeout until the fourth byte: whoever stops before that would
+		// hold, for as long, a place that nobody can have.
+		if err := c.SetReadDeadline(time.Now().Add(headerTimeout)); err != nil {
+			return 0, err
+		}
+	}
+	return n, err
+}
+
+// CloseWrite is how net/http ends an answer when it closes without reading all of the
+// request, if the connection can: the client sees at once that the answer is whole.
+func (c *conn) CloseWrite() error {
+	if half, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return half.CloseWrite()
+	}
+	return errors.ErrUnsupported
+}
+
+// drop closes a connection that has no place. net/http may have closed it already.
+func (c *conn) drop() {
+	if err := c.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+		utils.Logger.Debug().Err(err).Msg("web connection not closed well")
+	}
+}
+
+// enters takes a place for a connection. When there is none, the one that has waited longest
+// gives its own, and is for the caller to close: where the places of the server are taken,
+// one of this server, for that of another would not do. It is false when none waits.
+func (s *Server) enters() (out *conn, ok bool) {
 	l := s.limits
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if s.open >= MaxConnectionsPerServer || l.open >= MaxConnections {
-		return false
+	var among *Server // of all
+	if s.open >= MaxConnectionsPerServer {
+		among = s
+	}
+	if among != nil || l.open >= MaxConnections {
+		if out = l.longest(among); out == nil {
+			return nil, false
+		}
 	}
 	s.open++
 	l.open++
 	s.running.Add(1)
-	return true
+	return out, true
 }
 
-// leaves gives a place back when net/http has done with its connection, which it says once
-// for each: its goroutine is over, or its handler has taken it, and answers for it from
-// then on.
-func (s *Server) leaves(_ net.Conn, state http.ConnState) {
-	if state != http.StateClosed && state != http.StateHijacked {
-		return
-	}
+// ends has nobody wait at a server any more, and gives those who did, for the caller to
+// close.
+func (s *Server) ends() (out []*conn) {
 	l := s.limits
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	s.open--
+	s.over = true
+	for c := l.longest(s); c != nil; c = l.longest(s) {
+		out = append(out, c)
+	}
+	return out
+}
+
+// longest takes the place of the connection that has waited longest, among those of a server
+// or, for nil, of all. It gives nil when none waits. The lock is held.
+func (l *Limits) longest(among *Server) *conn {
+	i := slices.IndexFunc(l.waiting, func(c *conn) bool { return among == nil || c.server == among })
+	if i < 0 {
+		return nil
+	}
+	c := l.waiting[i]
+	l.waiting = slices.Delete(l.waiting, i, i+1)
+	c.out = true
+	c.server.open--
 	l.open--
-	s.running.Done()
+	return c
+}
+
+// follows is what net/http calls when the state of a connection changes, on the goroutine
+// that serves it or, for a new one, that of Accept. It may hold a lock of the connection
+// then, which nobody takes with that of the limits held.
+func (s *Server) follows(accepted net.Conn, state http.ConnState) {
+	c := accepted.(*conn) // as Accept gives them
+	switch state {
+	case http.StateNew, http.StateIdle:
+		if !s.limits.waits(c, state == http.StateIdle) {
+			c.drop()
+		}
+	case http.StateActive:
+		// It is known already, but for a request that was read along with the one before it: the
+		// connection has waited in between, all the same. A client that sends requests ahead has
+		// to expect that it is closed before they are all answered: RFC 9112 section 9.3.2.
+		s.limits.begins(c)
+	case http.StateHijacked, http.StateClosed:
+		// Once for each: its goroutine is over, or its handler has taken it, and answers for
+		// it from then on.
+		s.limits.leaves(c)
+		s.running.Done()
+	}
+}
+
+// waits puts a connection behind those that wait. It is false when it may not wait, and is
+// to be closed.
+func (l *Limits) waits(c *conn, answered bool) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if c.out || c.server.over {
+		return false
+	}
+	c.answered = answered
+	l.waiting = append(l.waiting, c)
+	return true
+}
+
+// begins has a connection wait no more, if it did: something is said on it. It tells whether
+// it is out, and whether this is the first of another request.
+func (l *Limits) begins(c *conn) (out, another bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	another, c.answered = c.answered, false
+	l.waitsNoMore(c)
+	return c.out, another
+}
+
+// leaves gives back the place of a connection, unless it was taken from it.
+func (l *Limits) leaves(c *conn) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.waitsNoMore(c)
+	if !c.out {
+		c.server.open--
+		l.open--
+	}
+}
+
+// waitsNoMore takes a connection from those that wait, if it is there. The lock is held.
+func (l *Limits) waitsNoMore(c *conn) {
+	if i := slices.Index(l.waiting, c); i >= 0 {
+		l.waiting = slices.Delete(l.waiting, i, i+1)
+	}
 }
 
 // refuse counts a connection refused, for a log that nobody can flood: the first is told

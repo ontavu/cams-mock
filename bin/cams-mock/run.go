@@ -88,12 +88,14 @@ func run(ctx context.Context, cfg *config.Config, out io.Writer) error {
 	warn(cfg, host, sources)
 
 	// The parts: as soon as one ends, for whatever reason, all are told to.
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
 	parts := swarm.NewEnsemble(ctx)
 	var once sync.Once
 	var failure error // the first: the others may come from it
 	fail := func(err error) {
 		once.Do(func() { failure = err })
-		parts.Cancel()
+		stop()
 	}
 	for i, s := range sources {
 		parts.Run(s.Camera.Run)
@@ -116,8 +118,10 @@ func run(ctx context.Context, cfg *config.Config, out io.Writer) error {
 			fail(err)
 		}
 	})
-	if _, err := io.WriteString(out, lines(sources)); err != nil {
-		fail(fmt.Errorf("write the lines of the cameras: %w", err))
+	if ctx.Err() == nil { // or they answer no more: it is over already, or a part has failed
+		if _, err := io.WriteString(out, lines(sources)); err != nil {
+			fail(fmt.Errorf("write the lines of the cameras: %w", err))
+		}
 	}
 	parts.Wait()
 	return failure
