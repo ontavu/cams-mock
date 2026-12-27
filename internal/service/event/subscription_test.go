@@ -692,7 +692,7 @@ func TestPullBeforeTheBrokerRuns(t *testing.T) {
 		cam := servicetest.Camera(t)
 		l := &lab{cam: cam, broker: events.New(cam, builtin(t, "steady"))}
 		l.setClock(t, began)
-		l.server = servicetest.Serve(t, cam, event.New(cam, l.broker, event.NewClient())...)
+		l.server = servicetest.Serve(t, cam, event.New(cam, l.broker, event.NewClient(1))...)
 		manager := l.subscriptionPath(t, createPullPoint)
 		l.pulls(t, manager, 9, began+" MotionAlarm Initialized State=true")
 		var running sync.WaitGroup

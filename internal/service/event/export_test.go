@@ -25,7 +25,7 @@ import (
 func TopicSet(topics []events.Topic) any { return topicSet(topics) }
 
 // NewClientBy is NewClient, which opens its connections, those of TLS too, by dial.
-func NewClientBy(dial dial) *http.Client { return newClient(dial, dial) }
+func NewClientBy(cameras int, dial dial) *http.Client { return newClient(cameras, dial, dial) }
 
 // HasProxy tells whether a client of NewClient may go through a proxy.
 func HasProxy(c *http.Client) bool { return c.Transport.(transport).Proxy != nil }

@@ -19,11 +19,14 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
+	stdlog "log"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strconv"
 	"strings"
@@ -33,6 +36,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/ontavu/cams-mock/internal/events"
 	"github.com/ontavu/cams-mock/internal/service/event"
 	"github.com/ontavu/cams-mock/internal/service/servicetest"
 )
@@ -44,15 +48,15 @@ type network struct {
 	read   atomic.Int64 // how much it has read of them all
 }
 
-// connect gives the client of the program, whose connections are those of dial, or lead to
-// the handler when it is nil.
-func connect(t testing.TB, dial func(ctx context.Context, network, address string) (net.Conn, error), handler http.Handler) *network {
+// connect gives the client of the program for that many cameras, whose connections are those
+// of dial, or lead to the handler when it is nil.
+func connect(t testing.TB, cameras int, dial func(ctx context.Context, network, address string) (net.Conn, error), handler http.Handler) *network {
 	t.Helper()
 	if dial == nil {
 		dial = servicetest.Listen(t, handler).Transport.(*http.Transport).DialContext
 	}
 	n := &network{}
-	n.client = event.NewClientBy(func(ctx context.Context, network, address string) (net.Conn, error) {
+	n.client = event.NewClientBy(cameras, func(ctx context.Context, network, address string) (net.Conn, error) {
 		c, err := dial(ctx, network, address)
 		if err != nil {
 			return nil, err
@@ -158,7 +162,7 @@ func TestLongAnswers(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			inABubble(t, func(t *testing.T, l *lab) {
-				n := connect(t, nil, tc.answer)
+				n := connect(t, 1, nil, tc.answer)
 				l.server = servicetest.Serve(t, l.cam, event.New(l.cam, l.broker, n.client)...)
 				logged.lines(t, "")
 				l.subscriptionPath(t, subscribeTo(consumerURL))
@@ -197,7 +201,7 @@ func TestConsumerThatIsNotThere(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
 					began := time.Now()
 					var gaveUp time.Duration
-					n := connect(t, func(ctx context.Context, _, _ string) (net.Conn, error) {
+					n := connect(t, 1, func(ctx context.Context, _, _ string) (net.Conn, error) {
 						<-ctx.Done()
 						gaveUp = time.Since(began)
 						return nil, ctx.Err()
@@ -247,7 +251,7 @@ func TestHandshakeWithoutEnd(t *testing.T) {
 			return nil, errors.Join(err, io.EOF)
 		}}).Handshake()
 	}()
-	n := &network{client: event.NewClient()}
+	n := &network{client: event.NewClient(1)}
 	began := time.Now()
 	if err := n.ask(ctx, "https://"+consumer.Addr().String()); !errors.Is(err, context.Canceled) {
 		t.Errorf("the call gives %v", err)
@@ -263,34 +267,88 @@ func TestHandshakeWithoutEnd(t *testing.T) {
 	}
 }
 
+// The certificate of a consumer is verified: with one that no authority has signed, the call
+// fails and nothing is sent. With that certificate among the roots, the Notify arrives. The
+// connections are real ones, outside a bubble.
+func TestConsumerOverTLS(t *testing.T) {
+	var asked atomic.Int64
+	notified := make(chan string, 1)
+	consumer := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked.Add(1)
+		text, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("a notification is cut: %v", err)
+		}
+		select {
+		case notified <- string(text):
+		default: // one is enough
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	consumer.Config.ErrorLog = stdlog.New(io.Discard, "", 0) // which tells of the handshake refused
+	consumer.StartTLS()
+	defer consumer.Close()
+
+	n := &network{client: event.NewClient(1)}
+	defer n.client.CloseIdleConnections()
+	var unknown x509.UnknownAuthorityError
+	if err := n.ask(t.Context(), consumer.URL); !errors.As(err, &unknown) {
+		t.Errorf("the call gives %v", err)
+	}
+	if n := asked.Load(); n != 0 {
+		t.Errorf("a consumer whose certificate is not known has %d requests", n)
+	}
+
+	roots := x509.NewCertPool()
+	roots.AddCert(consumer.Certificate())
+	trusting := connect(t, 1, (&tls.Dialer{Config: &tls.Config{RootCAs: roots}}).DialContext, nil)
+	cam := servicetest.Camera(t)
+	broker := events.New(cam, builtin(t, "quiet"))
+	var running sync.WaitGroup
+	running.Go(func() { broker.Run(t.Context()) })
+	t.Cleanup(running.Wait)
+	l := &lab{server: servicetest.Serve(t, cam, event.New(cam, broker, trusting.client)...)}
+	l.subscriptionPath(t, subscribeTo(consumer.URL))
+	select {
+	case text := <-notified:
+		if !strings.Contains(text, "<wsnt:Notify>") {
+			t.Errorf("the consumer has %s", text)
+		}
+	case <-time.After(10 * time.Second):
+		t.Error("no notification comes over TLS")
+	}
+}
+
 // A consumer is called straight, whatever proxy the environment has. net/http reads that once
 // for the process, so a test that sets one would only hold when it comes first.
 func TestNoProxy(t *testing.T) {
-	if event.HasProxy(event.NewClient()) {
+	if event.HasProxy(event.NewClient(1)) {
 		t.Error("the client looks for a proxy")
 	}
 }
 
-// The connections that wait for a next call are 32 for a consumer and 320 in all, and are
-// closed after 30 seconds. All the subscriptions of 32 cameras may call at once: each call
-// has its answer, though net/http closes a connection over that number, be it one whose
-// answer is about to be given.
+// The connections that wait for a next call are as many as the subscriptions of the cameras,
+// be they all of one consumer, and are closed after 30 seconds. All those subscriptions may
+// call at once: each call has its answer, though net/http closes a connection over that
+// number, be it one whose answer is about to be given.
 func TestIdleConnections(t *testing.T) {
 	one := func(int) string { return "consumer.invalid" }
 	each := func(i int) string { return strconv.Itoa(i) + ".consumer.invalid" }
 	for name, tc := range map[string]struct {
-		calls int
-		host  func(i int) string
-		lasts time.Duration // of a call; they all begin at once, unless it is 0
-		kept  int64
+		cameras, calls int
+		host           func(i int) string
+		lasts          time.Duration // of a call; they all begin at once, unless it is 0
+		kept           int64
 	}{
-		"one consumer":         {100, one, time.Second, 32},
-		"as many as the calls": {320, each, time.Second, 320},
-		"one after the other":  {400, each, 0, 320},
+		"one consumer of many subscriptions": {32, 128, one, time.Second, 128},
+		"one consumer of them all":           {32, 320, one, time.Second, 320},
+		"as many as the calls":               {32, 320, each, time.Second, 320},
+		"one after the other":                {32, 400, each, 0, 320},
+		"those of two cameras":               {2, 100, each, 0, 20},
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				n := connect(t, nil, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				n := connect(t, tc.cameras, nil, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 					time.Sleep(tc.lasts)
 					w.WriteHeader(http.StatusNoContent)
 				}))

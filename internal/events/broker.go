@@ -87,6 +87,7 @@ type Broker struct {
 	properties    []property
 	subscriptions map[string]*Subscription
 	stopped       bool // Run has returned, or is about to
+	losses        losses
 }
 
 // property is a state that events tell of, ONVIF Core section 9.4.2.
@@ -248,7 +249,8 @@ func (b *Broker) publish(e *Event, now time.Time) {
 }
 
 // sweep closes the subscriptions that have expired, which nobody may ever ask for again,
-// and logs what the others have dropped, each once a minute at most.
+// logs what the others have dropped, each once a minute at most, and tells of those lost to
+// their consumers that no line has told of yet.
 func (b *Broker) sweep(now time.Time) {
 	dropped := map[string]int{}
 	b.mu.Lock()
@@ -266,6 +268,7 @@ func (b *Broker) sweep(now time.Time) {
 		utils.Logger.Warn().Str("camera", b.cam.Name()).Str("subscription", id).Int("dropped", n).
 			Msg("events dropped, the oldest first: the client is too slow to take them")
 	}
+	b.tellLosses(now)
 }
 
 // closeAll closes every subscription, for good when the broker stops. It waits for no

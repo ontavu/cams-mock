@@ -83,7 +83,7 @@ func play(ctx context.Context, cfg *config.Config, host string, iface *net.Inter
 		return err
 	}
 
-	consumers := event.NewClient()
+	consumers := event.NewClient(len(sources))
 	defer consumers.CloseIdleConnections() // the brokers have returned: nobody is called any more
 
 	// All the ports are open before anything is served: a client that finds a camera finds

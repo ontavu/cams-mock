@@ -34,27 +34,28 @@ const (
 	// openTimeout is for a connection to be there, its handshake of TLS included.
 	openTimeout = 5 * time.Second
 
-	// The connections that wait for the next Notify, of all consumers and of one, and for
-	// how long. Those of all are as many as the subscriptions of 32 cameras: over that,
-	// net/http closes the oldest, be it one whose answer is there and not yet given, and the
-	// call fails.
-	maxIdle        = 32 * events.MaxSubscriptions
-	maxIdlePerHost = 32
-	idleTimeout    = 30 * time.Second
+	// idleTimeout is how long a connection waits for the next Notify.
+	idleTimeout = 30 * time.Second
 )
 
-// NewClient is the client for the consumers of all the cameras, to be given to New. It goes
-// to them straight, whatever proxy the environment has, and speaks HTTP/1.1 alone.
+// NewClient is the client for the consumers of all the cameras, of which there are so many,
+// to be given to New. It goes to them straight, whatever proxy the environment has, and
+// speaks HTTP/1.1 alone.
 //
 // A connection that waits has goroutines: whoever makes the client calls its
 // CloseIdleConnections at the end.
-func NewClient() *http.Client {
-	return newClient(new(net.Dialer).DialContext, new(tls.Dialer).DialContext)
+func NewClient(cameras int) *http.Client {
+	return newClient(cameras, new(net.Dialer).DialContext, new(tls.Dialer).DialContext)
 }
 
 type dial = func(ctx context.Context, network, address string) (net.Conn, error)
 
-func newClient(plain, secure dial) *http.Client {
+func newClient(cameras int, plain, secure dial) *http.Client {
+	// The connections that wait, of all consumers and of one, which may have every
+	// subscription: as many as the subscriptions there may be, and so as the calls at once.
+	// Over that, net/http closes one, be it one whose answer is there and not yet given, and
+	// the call fails; and under it for one consumer, its calls open connections again and again.
+	maxIdle := cameras * events.MaxSubscriptions
 	protocols := new(http.Protocols)
 	protocols.SetHTTP1(true)
 	return &http.Client{Transport: transport{&http.Transport{
@@ -62,7 +63,7 @@ func newClient(plain, secure dial) *http.Client {
 		DialTLSContext:         forCall(secure),
 		MaxResponseHeaderBytes: maxAnswerHeader,
 		MaxIdleConns:           maxIdle,
-		MaxIdleConnsPerHost:    maxIdlePerHost,
+		MaxIdleConnsPerHost:    maxIdle,
 		IdleConnTimeout:        idleTimeout,
 		Protocols:              protocols,
 		// maxAnswer counts what is read once decompressed, which may be nothing for ever.

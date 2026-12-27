@@ -253,24 +253,28 @@ func says(t *testing.T, err error, texts ...string) {
 	}
 }
 
-// One port that is taken stops all, and the others are free again.
+// One port that is taken stops all, and those opened before it are free again. Those after it
+// were never opened, and any other run of the machine may have them.
 func TestPortTaken(t *testing.T) {
-	for i, tc := range []struct {
-		name string
-		says []string
+	for _, tc := range []struct {
+		name  string
+		taken int // in the order in which they are opened
+		says  []string
 	}{
-		{"of the first camera", []string{`camera "lab-1":`, "--http-port"}},
-		{"of the last camera", []string{`camera "lab-3":`, "--http-port"}},
-		{"of RTSP", []string{"RTSP", "--rtsp-port"}},
-		{"of RTP", []string{"RTSP", "--rtp-port"}},
-		{"of RTCP", []string{"RTSP", "--rtp-port"}},
+		{"of the first camera", 0, []string{`camera "lab-1":`, "--http-port"}},
+		{"of the last camera", 2, []string{`camera "lab-3":`, "--http-port"}},
+		{"of RTSP", 5, []string{"RTSP", "--rtsp-port"}},
+		{"of RTP", 3, []string{"RTSP", "--rtp-port"}},
+		{"of RTCP", 4, []string{"RTSP", "--rtp-port"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := configure(t, "", "lab,count=3")
 			for range draws {
 				draw(cfg)
 				all := portsOf(cfg)
-				taken := []port{all[0], all[2], all[3], all[4], all[5]}[i]
+				// The web of each camera, then, as gortsplib has it, RTP and RTCP before RTSP.
+				opened := []port{all[0], all[1], all[2], all[4], all[5], all[3]}
+				taken := opened[tc.taken]
 				free, err := taken.take()
 				if err != nil {
 					continue
@@ -282,7 +286,7 @@ func TestPortTaken(t *testing.T) {
 				ours := strings.Contains(err.Error(), taken.address())
 				if ours {
 					says(t, err, tc.says...)
-					allFree(t, cfg, taken)
+					allFree(t, cfg, opened[tc.taken:]...)
 				}
 				if err := free(); err != nil {
 					t.Error(err)
@@ -876,7 +880,7 @@ func TestProcess(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := cmd.Start(); err != nil {
+		if err := startSelf(t, cmd); err != nil {
 			t.Fatal(err)
 		}
 		defer func() { // a test that fails leaves no process behind

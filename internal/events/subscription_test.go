@@ -51,12 +51,25 @@ func (l *lines) Write(p []byte) (int, error) {
 // line is one of the log about a subscription.
 type line struct {
 	Level, Camera, Subscription, Error, Message string
-	Dropped, Failures                           int
+	Dropped, Failures, Count                    int
 	Time                                        time.Time
 }
 
 // of gives the lines about a subscription, those of a level alone.
 func (l *lines) of(t testing.TB, s *events.Subscription, level string) []line {
+	t.Helper()
+	return l.where(t, func(got line) bool { return got.Subscription == s.ID() && got.Level == level })
+}
+
+// forget empties the log, for a test that reads more than the lines of its subscriptions.
+func (l *lines) forget() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.text.Reset()
+}
+
+// where gives the lines that are wanted.
+func (l *lines) where(t testing.TB, wanted func(line) bool) []line {
 	t.Helper()
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -66,7 +79,7 @@ func (l *lines) of(t testing.TB, s *events.Subscription, level string) []line {
 		if err := json.Unmarshal([]byte(text), &got); err != nil {
 			t.Fatalf("log line %q: %v", text, err)
 		}
-		if got.Subscription == s.ID() && got.Level == level {
+		if wanted(got) {
 			all = append(all, got)
 		}
 	}
@@ -613,6 +626,58 @@ func TestPush_FiveFailures(t *testing.T) {
 		got := logged.of(t, gone, "warn")
 		if len(got) != 1 || got[0].Failures != 5 || !strings.HasPrefix(got[0].Error, "refused!") || len(got[0].Error) > 500 {
 			t.Errorf("logged %+v, want one line with the five failures and the start of the last error", got)
+		}
+	})
+}
+
+// Whoever subscribes a consumer that is not there, again and again, does not fill the log: the
+// first subscription that is closed for it is told at once, then the number of the others, once
+// in ten seconds at most. Each call that fails is there at debug.
+func TestPush_ClosedToldInNumber(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		logged.forget()
+		_, b := serve(t, builtin(t, "quiet"))
+		absent := &consumer{answer: func(context.Context, int) error { return errors.New("refused") }}
+		var closed []*events.Subscription
+		lose := func(n int) {
+			for range n {
+				s := push(t, b, events.MaxLife, absent)
+				for range 4 { // a call for the state at first, then one for each time it is told again
+					synctest.Wait()
+					s.Synchronize()
+				}
+				synctest.Wait()
+				if _, ok := b.Find(s.ID()); ok {
+					t.Fatal("five failures did not close the subscription")
+				}
+				closed = append(closed, s)
+			}
+		}
+		sleepUntil(time.Second)
+		lose(3)
+		sleepUntil(11*time.Second - 1)
+		lose(1)
+		sleepUntil(11 * time.Second)
+		lose(1)
+		sleepUntil(12 * time.Second)
+		lose(2)
+		sleepUntil(5 * time.Minute) // the loop of the broker looks every minute
+
+		var got []string
+		for _, l := range logged.where(t, func(l line) bool { return l.Level == "warn" }) {
+			last := slices.IndexFunc(closed, func(s *events.Subscription) bool { return s.ID() == l.Subscription })
+			got = append(got, fmt.Sprintf("%v: %d, the last is %d: %s %s %d", l.Time.Sub(start), l.Count, last, l.Camera, l.Error, l.Failures))
+		}
+		want := []string{
+			"1s: 1, the last is 0: lab-1 refused 5",
+			"11s: 4, the last is 4: lab-1 refused 5", // with the first that comes ten seconds after
+			"1m0s: 2, the last is 6: lab-1 refused 5",
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("logged\n\t%s\nwant\n\t%s", strings.Join(got, "\n\t"), strings.Join(want, "\n\t"))
+		}
+		if n := len(logged.of(t, closed[0], "debug")); n != 5 {
+			t.Errorf("%d calls of the first are told at debug, want 5", n)
 		}
 	})
 }

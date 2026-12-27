@@ -32,7 +32,20 @@ const (
 
 	// wakeUps is room for the one signal it takes: whoever gets it looks at the queue.
 	wakeUps = 1
+
+	// lossPeriod is the least time between two lines of the log on the subscriptions that
+	// the failures of their consumers have closed.
+	lossPeriod = 10 * time.Second
 )
+
+// losses are the subscriptions that the failures of their consumers have closed, for a log
+// that nobody can flood by subscribing, again and again, a consumer that is not there: the
+// first is told at once, then their number, a line for each lossPeriod at most.
+type losses struct {
+	count                int       // since the last line
+	subscription, reason string    // of the last of them
+	next                 time.Time // no line before
+}
 
 // Subscription is a queue of the events that a client asked for. It ends when it is
 // closed, when its life is over unless renewed, or when the camera reboots. The oldest
@@ -215,14 +228,37 @@ func (s *Subscription) push(deliver func(context.Context, []*Event) error) {
 		}
 		failures++
 		text := fmt.Sprintf("%.256s", err) // it may quote an address of any length
+		log.Debug().Int("failures", failures).Str("error", text).Msg("events not delivered")
 		if failures == maxFailures {
-			log.Warn().Int("failures", failures).Str("error", text).
-				Msg("subscription closed: its consumer has failed too many times in a row")
+			s.broker.lose(s.id, text)
 			s.Close()
 			return
 		}
-		log.Debug().Int("failures", failures).Str("error", text).Msg("events not delivered")
 	}
+}
+
+// lose counts a subscription that is closed for the failures of its consumer, and tells of it.
+func (b *Broker) lose(subscription, reason string) {
+	b.mu.Lock()
+	b.losses.count++
+	b.losses.subscription, b.losses.reason = subscription, reason
+	b.mu.Unlock()
+	b.tellLosses(time.Now())
+}
+
+// tellLosses logs the subscriptions lost since the last line, unless it is too soon.
+func (b *Broker) tellLosses(now time.Time) {
+	b.mu.Lock()
+	lost := b.losses
+	if lost.count == 0 || now.Before(lost.next) {
+		b.mu.Unlock()
+		return
+	}
+	b.losses = losses{next: now.Add(lossPeriod)}
+	b.mu.Unlock()
+	utils.Logger.Warn().Str("camera", b.cam.Name()).Int("count", lost.count).Str("subscription", lost.subscription).
+		Int("failures", maxFailures).Str("error", lost.reason).
+		Msg("subscriptions closed: their consumers have failed too many times in a row")
 }
 
 // The methods below are called with the lock of the broker held.

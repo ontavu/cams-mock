@@ -113,6 +113,11 @@ func consume(t testing.TB, answer http.HandlerFunc) *consumer {
 		if err != nil {
 			t.Errorf("a notification is cut: %v", err)
 		}
+		// The client of the program asks for no compression, which the default one does. This
+		// stands for the whole client, whose bounds are held by the tests of the event service.
+		if asked := r.Header.Values("Accept-Encoding"); len(asked) > 0 {
+			t.Errorf("a notification asks for %q: it is not sent by the client of the program", asked)
+		}
 		select {
 		case c.notifies <- string(text):
 		default: // the test has seen enough
@@ -411,6 +416,39 @@ func withoutLogin(t testing.TB, file string, cameras ...string) *config.Config {
 	cfg := configure(t, file, cameras...)
 	cfg.InsecureNoAuth, cfg.Password = true, ""
 	return cfg
+}
+
+// The hours of a policy are those of the zone of the cameras, for one built in as for one of
+// the file, unless it names a zone of its own.
+func TestPoliciesZone(t *testing.T) {
+	const noon = `"activities": [{"kind": "vehicle", "lasts": "1m", "when": [{"from": "12:00", "to": "13:00", "every": "10m"}]}]`
+	cfg := configure(t, `{"policies": {"noon": {`+noon+`}, "japan": {"timezone": "Asia/Tokyo", `+noon+`}}}`,
+		"a,events=front-door", "b,events=noon", "c,events=japan")
+	cfg.Zone = time.FixedZone("UTC+12", 12*3600)
+	policies, err := policiesOf(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	week := time.Date(2026, time.January, 5, 0, 0, 0, 0, time.UTC)
+	for name, tc := range map[string]struct {
+		zone     *time.Location
+		from, to int // the hours in which all starts, in that zone
+	}{
+		"front-door": {cfg.Zone, 8, 20},
+		"noon":       {cfg.Zone, 12, 13},
+		"japan":      {time.FixedZone("UTC+9", 9*3600), 12, 13},
+	} {
+		all := policies[name].Starting("a", week, week.AddDate(0, 0, 7))
+		if len(all) == 0 {
+			t.Errorf("%s: nothing happens in a week", name)
+		}
+		for _, a := range all {
+			if at := a.Start.In(tc.zone); at.Hour() < tc.from || at.Hour() >= tc.to {
+				t.Errorf("%s: something starts at %v, want between %d and %d h", name, at, tc.from, tc.to)
+				break
+			}
+		}
+	}
 }
 
 // Each camera tells of the topics of its own policy, takes a filter on them alone, and has
