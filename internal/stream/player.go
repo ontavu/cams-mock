@@ -69,9 +69,11 @@ type played interface {
 	take() ([]*rtp.Packet, error) // gives them, if there are any then, and goes on
 	show(at time.Duration)        // goes to what is due at a time that is long after due
 
-	// synchronize is ONVIF Media section 5.18.1, for a viewer to begin with what comes
-	// next. The tracks are asked in the order of the player.
-	synchronize(now time.Duration)
+	// synchronize has what comes next tell a viewer what there is to know: the metadata give
+	// the state of the properties again. With jump it is the synchronization point of ONVIF
+	// Media section 5.18.1, and a picture goes to a key frame; without, a clip goes on as it
+	// was. The tracks are asked in the order of the player.
+	synchronize(now time.Duration, jump bool)
 
 	close() // the player ends, and another may begin
 }
@@ -84,8 +86,11 @@ type player struct {
 	tracks []played // the picture first
 	losses *tally
 
-	jump  atomic.Bool // to a synchronization point
-	burst int         // packets written since the last pause
+	// What is asked of the player, for its goroutine to take:
+	jump atomic.Bool // a synchronization point, of all the tracks
+	tell atomic.Bool // the state again, for somebody who comes: the clips go on
+
+	burst int // packets written since the last pause
 
 	cancel context.CancelFunc
 	done   chan struct{} // closed when the player has ended
@@ -120,6 +125,10 @@ func (p *player) stop() {
 // blocks.
 func (p *player) synchronize() { p.jump.Store(true) }
 
+// retell has the state of the properties told again, and leaves the picture and the sound
+// as they are. It never blocks.
+func (p *player) retell() { p.tell.Store(true) }
+
 func (p *player) run(ctx context.Context) error {
 	begin := p.clock.at(time.Now())
 	for _, t := range p.tracks {
@@ -127,10 +136,10 @@ func (p *player) run(ctx context.Context) error {
 		defer t.close()
 	}
 	for {
-		if p.jump.Swap(false) {
+		if jump, tell := p.jump.Swap(false), p.tell.Swap(false); jump || tell {
 			now := p.clock.at(time.Now())
 			for _, t := range p.tracks {
-				t.synchronize(now)
+				t.synchronize(now, jump)
 			}
 		}
 		t := p.tracks[0]
@@ -272,13 +281,15 @@ func (t *track) take() ([]*rtp.Packet, error) {
 	return packets, nil
 }
 
-// synchronize puts the next key frame of the picture in the place of its next
-// frame, at the time that one was due, so that however many jumps are asked for,
+// synchronize, for a jump, puts the next key frame of the picture in the place of its
+// next frame, at the time that one was due, so that however many jumps are asked for,
 // nothing is sent faster. The sound of the clip jumps with the picture, which comes
-// before it. The time goes on for them both, and with it their timestamps.
-func (t *track) synchronize(time.Duration) {
+// before it. The time goes on for them both, and with it their timestamps. Without a
+// jump a clip has nothing to tell.
+func (t *track) synchronize(_ time.Duration, jump bool) {
 	due := t.due()
 	switch {
+	case !jump:
 	case t.follows != nil:
 		t.start = t.follows.start
 		t.seek(due)

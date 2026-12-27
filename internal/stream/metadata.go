@@ -63,8 +63,11 @@ type metadata struct {
 	src    Source
 	config string     // the token of its configuration
 	names  []xml.Attr // the namespaces of a document
-	text   bytes.Buffer
-	number uint16 // of the next packet
+	number uint16     // of the next packet
+
+	// text is where a document is written. It keeps the room that the longest one has taken,
+	// about 80 KB with 100 events.
+	text bytes.Buffer
 
 	next  time.Duration // when to look again
 	sent  time.Duration // when the last document was due
@@ -115,10 +118,10 @@ func (m *metadata) due() time.Duration { return m.next }
 // show passes over what was due before, since a document tells how things are.
 func (m *metadata) show(at time.Duration) { m.next = at }
 
-// synchronize sends a document at once, with the state of the properties. When the last one
-// has just gone it waits for lookPeriod, so that however many are asked for, nothing is sent
-// faster.
-func (m *metadata) synchronize(now time.Duration) {
+// synchronize sends a document at once, with the state of the properties, jump or not. When
+// the last one has just gone it waits for lookPeriod, so that however many are asked for,
+// nothing is sent faster.
+func (m *metadata) synchronize(now time.Duration, _ bool) {
 	m.next, m.asked = max(now, m.sent+lookPeriod), true
 }
 
@@ -199,7 +202,8 @@ func classOf(kind scene.Kind) (candidate, class string) {
 
 // pull gives the events that wait, if the configuration wants them, up to the most that a
 // subscription holds: it leaves none for later. Another subscription is made when the
-// filter has changed, for it begins with the state of the properties.
+// filter has changed, for it begins with the state of the properties. The events that the
+// one before still had, those since the last look, lookPeriod at most, are not told.
 func (m *metadata) pull(config camera.Metadata, wanted bool) ([]any, error) {
 	if !config.Events {
 		m.unwatch()

@@ -59,8 +59,13 @@ type service struct {
 
 // New is the media service of a camera, whose streams are those of the Synchronizer. The
 // check is what tells whether the events of the metadata can have a filter: what is wrong
-// with it, for the client to be told.
+// with it, for the client to be told. New panics if it is nil, as events.Broker.Push does for
+// a nil deliver: it is a mistake of the program, which the first request of a client would
+// else meet.
 func New(cam *camera.Camera, streams Synchronizer, checkFilter func(camera.FilterSpec) error) soap.Service {
+	if checkFilter == nil {
+		panic("media: New with a nil checkFilter")
+	}
 	s := &service{cam: cam, streams: streams, checkFilter: checkFilter}
 	all := map[string]soap.Operation{
 		"GetServiceCapabilities": operation(soap.PreAuth, s.getServiceCapabilities),

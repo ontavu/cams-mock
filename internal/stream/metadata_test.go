@@ -28,6 +28,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/bluenviron/gortsplib/v5"
 	"github.com/ontavu/cams-mock/internal/camera"
 	"github.com/ontavu/cams-mock/internal/events"
 	"github.com/ontavu/cams-mock/internal/media"
@@ -46,7 +47,7 @@ func newCamera(t testing.TB, name string) *camera.Camera {
 	mode := camera.VideoMode{Codec: camera.H264, Profile: "Main", Width: 640, Height: 360, FPS: 25, GOP: 25}
 	cam, err := camera.New(camera.Spec{
 		Name: name, Host: "127.0.0.1", UUID: "0f0e0d0c-0b0a-4908-8706-3f12abcdef01", HTTPPort: 8081, RTSPPort: 8554,
-		Modes: []camera.VideoMode{mode}, Profiles: []camera.ProfileSpec{{Name: "sd", Mode: mode}},
+		Modes: []camera.VideoMode{mode}, Profiles: []camera.ProfileSpec{{Name: "sd", Mode: mode}, {Name: "hd", Mode: mode}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -592,9 +593,14 @@ func TestMetadataFilterRefused(t *testing.T) {
 		l.set(t, with(true, true, onTopic("VideoSource/MotionAlarm")))
 		time.Sleep(500 * ms)
 		wantLines(t, "events of a filter that can be read", l.events(l.told(t)), "7.2s 7.25s MotionAlarm Initialized State=false")
+		watch := l.watch
 		l.set(t, with(true, true, onTopic("Device/Trigger/DigitalInput"))) // which this policy never has
 		time.Sleep(time.Second)
 		wantLines(t, "events of another that is refused", l.events(l.told(t)))
+		// The subscription of the filter before is of no use any more.
+		if _, err := watch.Pull(context.Background(), 0, 1); !errors.Is(err, events.ErrClosed) || l.watch != nil {
+			t.Errorf("the subscription before gives %v, the track has %v: want it closed, and none", err, l.watch)
+		}
 		if all := lines(); len(all) != 2 {
 			t.Errorf("the log has %+v, want a line more", all)
 		}
@@ -673,6 +679,243 @@ func TestManySynchronizationPoints(t *testing.T) {
 		}
 		if crossed != 2 || states != 2*len(docs) {
 			t.Errorf("%d crossings, and %d properties in %d documents: want 2, and the two in each", crossed, states, len(docs))
+		}
+	})
+}
+
+// Who comes to watch a profile has its metadata tell the state of the properties again, and
+// changes nothing else: no packet of the picture or of the sound, and nothing of another
+// profile. A synchronization point, ONVIF Media section 5.18.1, is whole all the same.
+func TestMetadataForWhoComes(t *testing.T) {
+	pictures, tone := builtin(t, "test", media.H264), builtin(t, "", media.PCMU)
+	synctest.Test(t, func(t *testing.T) {
+		l := newLab(t, "who-comes", "motion 1h 1h")
+		l.set(t, with(true, true))
+		src := &source{Source: l.Source, streams: map[string]*stream{}}
+		src.Clip = &media.Clip{Video: []*media.Track{pictures}}
+		s := &Server{clock: l.clock, cameras: map[string]*source{l.Camera.Name(): src}}
+
+		// Two profiles alike, each with its player: who comes, comes to sd, and hd shows what
+		// the player of sd would have written without them.
+		out := map[string]*recorder{"sd": {}, "hd": {}}
+		for profile, written := range out {
+			position := at(210*ms, time.Duration(time.Now().UnixNano()))
+			picture, err := newTrack(pictures, nil, position)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sound, err := newTrack(tone, picture, position) // as if it came with the clip
+			if err != nil {
+				t.Fatal(err)
+			}
+			told, err := newMetadata(l.Source, l.Camera.MetadataConfigs()[0].Token, l.clock)
+			if err != nil {
+				t.Fatal(err)
+			}
+			st := &stream{tracks: []played{whole(picture), whole(sound), told}, viewers: map[*viewer]bool{{}: true}}
+			st.player = startPlayer(nil, l.clock, written, st.tracks, &src.losses, func(err error) { t.Error(err) })
+			t.Cleanup(st.player.stop)
+			src.streams[profile] = st
+		}
+		// comes is what the library does when somebody has begun to watch sd.
+		comes := func() {
+			conn := &gortsplib.ServerConn{}
+			conn.SetUserData(&viewer{source: src, stream: src.streams["sd"], profile: "sd"})
+			handler{s}.OnResponse(conn, nil)
+		}
+
+		began := time.Now()
+		// take gives what each player wrote since the last call: the packets of the picture and
+		// of the sound, and the events with when their document came.
+		take := func() (clips, told map[string][]string) {
+			t.Helper()
+			synctest.Wait()
+			clips, told = map[string][]string{}, map[string][]string{}
+			for profile, written := range out {
+				tracks := src.streams[profile].tracks
+				all := written.take()
+				for i, track := range tracks[:2] {
+					for _, w := range of(all, track.describe()) {
+						clips[profile] = append(clips[profile], fmt.Sprintf("%v %d: %d %d %p %v",
+							w.at.Sub(began), i, w.SequenceNumber, w.Timestamp, &w.Payload[0], w.ntp.Sub(began)))
+					}
+				}
+				for _, d := range documents(t, of(all, tracks[2].describe())) {
+					for _, e := range d.Events {
+						m := e.Message.Message
+						told[profile] = append(told[profile], fmt.Sprintf("%v %s %s %s", d.at.Sub(began),
+							e.Topic[strings.LastIndex(e.Topic, "/")+1:], m.Operation, m.Data[0].Value))
+					}
+				}
+				slices.Sort(clips[profile]) // two tracks may be due at once
+			}
+			return clips, told
+		}
+		unchanged := func(what string, clips map[string][]string) {
+			t.Helper()
+			if len(clips["sd"]) == 0 || !slices.Equal(clips["sd"], clips["hd"]) {
+				t.Errorf("%s: the picture and the sound of who is watched are\n\t%s\nwant\n\t%s", what,
+					strings.Join(clips["sd"], "\n\t"), strings.Join(clips["hd"], "\n\t"))
+			}
+		}
+		step := func(what string, lasts time.Duration, want ...string) {
+			t.Helper()
+			time.Sleep(lasts)
+			clips, told := take()
+			unchanged(what, clips)
+			wantLines(t, what+": sd", told["sd"], want...)
+		}
+
+		time.Sleep(1500 * ms)
+		take()
+		// Half a second after the last document: the state is told with the next picture.
+		comes()
+		step("somebody comes", 200*ms, "1.51s MotionAlarm Initialized true")
+		// Just after a document: at the end of lookPeriod from it.
+		comes()
+		step("somebody just after", 200*ms, "1.71s MotionAlarm Initialized true")
+		for range 100 { // and however many come
+			comes()
+			time.Sleep(10 * ms)
+		}
+		synctest.Wait()
+		clips, told := take()
+		unchanged("a hundred come", clips)
+		if n := len(told["sd"]); n != 5 {
+			t.Errorf("a hundred come in a second: the state %d times, want 5: %v", n, told["sd"])
+		}
+		if len(told["hd"]) != 0 {
+			t.Errorf("who comes to sd has hd tell %v", told["hd"])
+		}
+
+		// A synchronization point is whole, whether somebody comes at the same moment or not,
+		// and whichever is first.
+		point := func() { s.Synchronize(l.Camera.Name(), "sd") }
+		picture := src.streams["sd"].tracks[0].(*track)
+		for _, test := range []struct {
+			what string
+			ask  []func()
+		}{
+			{"a synchronization point", []func(){point}},
+			{"a synchronization point, then somebody", []func(){point, comes}},
+			{"somebody, then a synchronization point", []func(){comes, point}},
+		} {
+			// Far from a key frame, one every 25, for it to be a jump that brings the next one.
+			for time.Sleep(2500 * ms); ; time.Sleep(40 * ms) {
+				synctest.Wait()
+				if picture.next%25 > 1 {
+					break
+				}
+			}
+			out["sd"].take()
+			out["hd"].take()
+			for _, ask := range test.ask {
+				ask()
+			}
+			time.Sleep(200 * ms)
+			synctest.Wait()
+			all := out["sd"].take()
+			if got := frames(t, all, picture); len(got) == 0 || got[0]%25 != 0 {
+				t.Errorf("%s: the next pictures are %v, want a key frame first", test.what, got)
+			}
+			docs := documents(t, of(all, src.streams["sd"].tracks[2].describe()))
+			if len(docs) != 1 || len(docs[0].Events) != 1 || docs[0].Events[0].Message.Message.Operation != "Initialized" {
+				t.Errorf("%s: %d documents, want one with the state", test.what, len(docs))
+			}
+		}
+	})
+}
+
+// A synchronization point that is asked for long after the last document gives one of that
+// moment, and not of when the next one could have followed the last.
+func TestMetadataLongAfterTheLast(t *testing.T) {
+	picture := builtin(t, "test", media.H264)
+	synctest.Test(t, func(t *testing.T) {
+		l := newLab(t, "long-after")
+		p := l.play(t, whole(tracksAt(t, 0, picture)[0])) // a picture each 40 ms
+		time.Sleep(1710 * ms)
+		l.told(t) // those of 0 and of 1 s
+		p.synchronize()
+		time.Sleep(100 * ms)
+		docs := l.told(t)
+		if len(docs) != 1 {
+			t.Fatalf("%d documents, want one", len(docs))
+		}
+		d := docs[0]
+		if at := l.since(d.at); at != 1720*ms {
+			t.Errorf("the document came at %v, want 1.72s, with the next picture", at)
+		}
+		if got, want := d.Frames[0].Time, "2000-01-01T00:00:01.770Z"; got != want {
+			t.Errorf("its frame has the time %s, want %s", got, want)
+		}
+		// 90000 a second, of the time since 1970 and modulo 2^32.
+		if want := uint32(2365908548); d.timestamp != want {
+			t.Errorf("its timestamp is %d, want %d", d.timestamp, want)
+		}
+		if want := time.Date(2000, 1, 1, 0, 0, 1, 770e6, time.UTC); !d.ntp.Equal(want) {
+			t.Errorf("it is of %v for the host, want %v", d.ntp.UTC(), want)
+		}
+	})
+}
+
+// A document that is written late tells where the objects were when it was due, which is
+// the time that it has.
+func TestMetadataWrittenLate(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := newLab(t, "late", "vehicle 4s 10s") // from left -1, 0.4 further each second
+		l.out.slow = func(n int) error {
+			if n == 2 { // that of 200 ms
+				time.Sleep(830 * ms)
+			}
+			return nil
+		}
+		l.play(t)
+		time.Sleep(1100 * ms)
+		var got []string
+		for _, d := range l.told(t) {
+			got = append(got, fmt.Sprintf("%v %s %v", l.since(d.at), d.Frames[0].Time[len("2000-01-01T00:00:"):],
+				float32(d.Frames[0].Objects[0].Shape.Box.Left)))
+		}
+		wantLines(t, "when each came, its time, and the left of the box", got,
+			"0s 00.050Z -0.98",
+			"200ms 00.250Z -0.9",
+			"1.03s 00.450Z -0.82",
+			"1.03s 00.650Z -0.74",
+			"1.03s 00.850Z -0.66",
+			"1.03s 01.050Z -0.58")
+	})
+}
+
+// After a document that is written late, the next ones are due a second after it was, not
+// after it was written.
+func TestMetadataCadenceAfterLate(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := newLab(t, "cadence")
+		l.out.slow = func(n int) error {
+			if n == 1 { // that of 1 s is due while this one is written
+				time.Sleep(1100 * ms)
+			}
+			return nil
+		}
+		l.play(t)
+		time.Sleep(3500 * ms)
+		if got, want := l.pace(l.told(t)), "0s:0 1.1s:0 2s:0 3s:0"; got != want {
+			t.Errorf("documents at %s, want %s", got, want)
+		}
+	})
+}
+
+// The analytics are turned off while an object is there: no document tells of that, and the
+// next one is that of each second.
+func TestMetadataAnalyticsTurnedOff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := newLab(t, "analytics-off", "vehicle 10s 10s")
+		l.play(t)
+		time.Sleep(500 * ms)
+		l.set(t, with(false, false))
+		time.Sleep(2 * time.Second)
+		if got, want := l.pace(l.told(t)), "0s:1 200ms:1 400ms:1 1.4s:- 2.4s:-"; got != want {
+			t.Errorf("documents at %s, want %s", got, want)
 		}
 	})
 }

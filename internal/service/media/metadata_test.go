@@ -115,6 +115,17 @@ tt:SessionTimeout "`+timeout+"\"\n")))
 	}
 }
 
+// A check of the filter that is not given is a mistake of the program, told when it is made
+// and not at the first request of a client.
+func TestNewWithoutACheckOfTheFilter(t *testing.T) {
+	defer func() {
+		if got, want := recover(), "media: New with a nil checkFilter"; got != want {
+			t.Errorf("New with no check panics with %v, want %q", got, want)
+		}
+	}()
+	media.New(servicetest.Camera(t), &streams{}, nil)
+}
+
 // A filter that the stream could not honour is refused, by what the events say of it: here as
 // the program is wired.
 func TestMetadataFilterIsChecked(t *testing.T) {

@@ -2038,6 +2038,68 @@ func TestMetadata(t *testing.T) {
 	}
 }
 
+// Who comes by RTSP, with the events on, is told the state of the camera, and changes nothing
+// for who watches the picture: its key frames stay where the clip has them, one a second. The
+// sound of a clip jumps with its picture alone.
+func TestPictureWhenSomebodyComes(t *testing.T) {
+	t.Parallel()
+	source := newSource(t, builtin(t, "test"), "", "vehicle 1h 1h") // for documents to come at their fastest
+	setMetadata(t, source, withEvents)
+	run(t, source)
+	s := serve(t, open, source)
+	address := s.url(source, sd)
+	v := watch(t, address, byTCP)
+	var first uint32 // the timestamp of the first key frame
+	keys := 0
+	picture := func() {
+		t.Helper()
+		units, _, timestamp := v.picture()
+		key := h264.IsRandomAccess(units)
+		if keys == 0 {
+			if !key {
+				return
+			}
+			first = timestamp
+		}
+		// A second is 90000 ticks, and the loop a whole number of them.
+		if due := (timestamp-first)%90000 == 0; key != due {
+			t.Fatalf("a picture %d ticks after the first key frame, key: %v", timestamp-first, key)
+		}
+		if key {
+			keys++
+		}
+	}
+	for range 5 {
+		r := dial(t, s)
+		r.setup(base.StatusOK, address, 1) // the metadata alone
+		r.do(base.StatusOK, base.Play, address, nil)
+		for n := 0; ; n++ {
+			if n == 10 { // documents, two seconds of them
+				t.Fatalf("no state in %d documents", n)
+			}
+			var p rtp.Packet
+			var text strings.Builder
+			for !p.Marker {
+				p = rtp.Packet{}
+				if err := p.Unmarshal(r.frame(2)); err != nil {
+					t.Fatal(err)
+				}
+				text.Write(p.Payload)
+			}
+			if len(stream.ReadDocument(t, text.String()).Events) > 0 {
+				break
+			}
+		}
+		r.do(base.StatusOK, base.Teardown, address, nil)
+	}
+	for len(v.packets[0]) > 0 { // those of the time when they came
+		picture()
+	}
+	for after := keys + 2; keys < after; {
+		picture()
+	}
+}
+
 // Whoever comes is told the state of the properties, which nothing tells again until it
 // changes: the first viewer of a stream, and those who find it playing.
 func TestStateForEachViewer(t *testing.T) {
@@ -2094,7 +2156,7 @@ func TestStateForEachViewer(t *testing.T) {
 		return stream.ReadDocument(t, text.String())
 	}
 	r.do(base.StatusOK, base.Play, address, nil)
-	// The state comes with the player, then with the synchronization point.
+	// The state comes with the player, then once more for who has come.
 	for n := 0; len(document().Events) == 0; n++ {
 		if n == most {
 			t.Fatalf("no state in %d documents", n)

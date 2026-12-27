@@ -19,8 +19,9 @@
 // The lock of a Server guards what its handlers share. That of a camera is taken
 // under it, never the other way round. A player never takes the first, so that nothing
 // holds it back, and nobody waits for a player with that lock held. For the metadata it
-// takes that of the camera and that of its broker, each for an instant and with no other
-// held. The lock of the listener is taken with none of them held.
+// asks the camera and the broker of its events, holding no lock when it does; each takes
+// its own for an instant, and the broker takes that of the camera under its own. The lock
+// of the listener is taken with none of them held.
 package stream
 
 import (
@@ -292,6 +293,17 @@ func (s *Server) Synchronize(camera, profile string) {
 	defer s.mu.Unlock()
 	if st := src.streams[profile]; st != nil && st.player != nil {
 		st.player.synchronize()
+	}
+}
+
+// retell has the metadata of the stream of a viewer tell the state of the camera again. Its
+// picture and its sound go on: a viewer of the lowest level comes as often as they like, and
+// those who watch already are not to get a key frame for each time.
+func (s *Server) retell(v *viewer) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if p := v.stream.player; p != nil {
+		p.retell()
 	}
 }
 
@@ -579,18 +591,17 @@ func (h handler) OnPlay(ctx *gortsplib.ServerHandlerOnPlayCtx) (*base.Response, 
 }
 
 // OnResponse is called for each answer, before it is sent. The one to the first PLAY of a
-// viewer is when a synchronization point is asked for, if the metadata have events: what
-// tells the state of the camera was sent to others, or before this viewer was there. In
-// OnPlay it would be too soon, for the library sends it nothing yet.
+// viewer is when the state of the camera is asked to be told again, if the metadata have
+// events: it was told to others, or before this viewer was there. In OnPlay it would be
+// too soon, for the library sends it nothing yet.
 func (h handler) OnResponse(conn *gortsplib.ServerConn, _ *base.Response) {
 	v, ok := conn.UserData().(*viewer)
 	if !ok {
 		return
 	}
 	conn.SetUserData(nil)
-	c := v.source.Camera
-	if _, _, metadata := v.source.feed(v.profile); metadataConfig(c, metadata).Events {
-		h.s.Synchronize(c.Name(), v.profile)
+	if _, _, metadata := v.source.feed(v.profile); metadataConfig(v.source.Camera, metadata).Events {
+		h.s.retell(v)
 	}
 }
 
