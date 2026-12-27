@@ -50,6 +50,9 @@ const (
 	// time.
 	maxHanded = MaxSessions
 
+	// maxAccepted is the room for those of the port of RTSP that wait for the library: none.
+	maxAccepted = 0
+
 	// The pause after an error of Accept, which doubles: that of net/http.
 	minAcceptPause = 5 * time.Millisecond
 	maxAcceptPause = time.Second
@@ -94,7 +97,7 @@ func (s *Server) listen(network, address string) (net.Listener, error) {
 
 func newListener(s *Server, ln net.Listener) *listener {
 	l := &listener{Listener: ln, s: s, given: map[*conn]struct{}{},
-		accepted: make(chan *conn), handed: make(chan *conn, maxHanded)}
+		accepted: make(chan *conn, maxAccepted), handed: make(chan *conn, maxHanded)}
 	l.closing, l.close = context.WithCancelCause(context.Background())
 	l.accepting.Go(l.accept)
 	return l
@@ -319,8 +322,10 @@ func (c *conn) look() error {
 	return nil
 }
 
-// opensTunnel tells whether a request is one of the two that open a tunnel of RTSP
-// through HTTP, by the rule of the library: ONVIF Streaming section 5.1.1.4.
+// opensTunnel tells whether a request is one of the two that open a tunnel of RTSP through
+// HTTP. The rule is that of the library, isHTTPTunnel of gortsplib v5.8.0, which reads the
+// request again. ONVIF Streaming section 5.1.1.4 names no header: for the tunnel it refers to
+// "RTSP over HTTP" of Apple.
 func opensTunnel(req *http.Request) bool {
 	const tunnelled = "application/x-rtsp-tunnelled"
 	return req.Header.Get("X-Sessioncookie") != "" &&

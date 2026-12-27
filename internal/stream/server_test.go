@@ -462,15 +462,60 @@ func dial(t testing.TB, s *server) *raw {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return rawOn(t, c)
+}
+
+// rawOn is a connection that a test has, until it ends.
+func rawOn(t testing.TB, c net.Conn) *raw {
+	t.Helper()
 	t.Cleanup(func() {
 		if err := c.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
 			t.Error(err)
 		}
 	})
 	if err := c.SetDeadline(time.Now().Add(patience)); err != nil {
-		t.Fatal(err)
+		t.Error(err)
 	}
 	return &raw{Conn: c, t: t, conn: conn.NewConn(bufio.NewReader(c), c)}
+}
+
+// unseen is dial for those whose way to the server does not matter: by a pair of sockets that
+// are not of TCP, of which the server is handed one as the web does. The system keeps each
+// connection of TCP for two minutes after its end, in a table that all the machine shares.
+//
+// The server holds only so many that it has not taken: whoever makes many, and needs all of
+// them, waits for an answer on each.
+func unseen(t testing.TB, s *server) *raw {
+	t.Helper()
+	r, err := pair(t, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+// pair is unseen for a goroutine that is not that of the test.
+func pair(t testing.TB, s *server) (*raw, error) {
+	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return nil, os.NewSyscallError("socketpair", err)
+	}
+	var ends [2]net.Conn
+	for i, fd := range fds {
+		file := os.NewFile(uintptr(fd), "socketpair")
+		end, failed := net.FileConn(file) // which takes a copy
+		ends[i], err = end, errors.Join(err, failed, file.Close())
+	}
+	if err != nil {
+		return nil, err
+	}
+	s.Hand(ofTCP(ends[1]))
+	return rawOn(t, ends[0]), nil
+}
+
+// ofTCP has a connection say that it is of TCP, as one of a web does: the library takes no other.
+func ofTCP(c net.Conn) net.Conn {
+	return fromOnePort{c, &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5000}}
 }
 
 func (r *raw) try(method base.Method, address string, header base.Header) (*base.Response, error) {
@@ -1053,7 +1098,7 @@ func TestConnections(t *testing.T) {
 	before, already := refusals()
 	var all []*raw
 	for range stream.MaxConnections {
-		r := dial(t, s)
+		r := unseen(t, s)
 		r.do(base.StatusOK, base.Describe, address, nil)
 		all = append(all, r)
 	}
@@ -1111,7 +1156,7 @@ func TestNewcomers(t *testing.T) {
 	}
 
 	for range 2 * stream.MaxNewcomers {
-		dial(t, s)
+		unseen(t, s).do(base.StatusOK, base.Options, address, nil)
 	}
 	for _, r := range waiting[1:] {
 		r.closed()
@@ -1146,8 +1191,7 @@ func roomIn(t *testing.T, s *server, goroutines int) {
 	var others []*raw
 	// On a busy machine, one that was there before may be noted after the first of these.
 	for range stream.MaxNewcomers + 32 {
-		r := dial(t, s)
-		freesPort(t, r.Conn)
+		r := unseen(t, s)
 		r.do(base.StatusOK, base.Options, "rtsp://"+s.host, nil)
 		others = append(others, r)
 	}
@@ -1313,13 +1357,15 @@ func TestNewcomersAllAtOnce(t *testing.T) {
 					var flood sync.WaitGroup
 					flood.Go(func() {
 						for range others {
-							c, err := net.Dial("tcp4", s.host)
+							r, err := pair(t, s)
+							if err == nil {
+								// It waits for the answer, as unseen says to.
+								_, err = r.try(base.Options, "rtsp://"+s.host, nil)
+							}
 							if err != nil {
 								t.Error(err)
 								return
 							}
-							freesPort(t, c)
-							t.Cleanup(func() { closeIt(t, c) })
 						}
 					})
 					v, err := tryWatch(t, by.address, by.transport)
@@ -1395,7 +1441,7 @@ func TestMemoryBeforeLogin(t *testing.T) {
 		sent    []string // on a connection each
 		byWeb   bool
 	}{
-		{"a body", stream.MaxConnections, []string{announced(0, 0)}, false},
+		{"a body", 2 * stream.MaxNewcomers, []string{announced(0, 0)}, false},
 		{"16 KB and a body", stream.MaxNewcomers, []string{setup + announced(253, 58)}, false},
 		{"16 KB and a body, in a tunnel", stream.MaxNewcomers, inTunnel, false},
 		{"16 KB and a body, in a tunnel by the web", stream.MaxNewcomers, inTunnel, true},

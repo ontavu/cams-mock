@@ -167,6 +167,9 @@ func (s *Server) Listener(ln net.Listener) net.Listener {
 
 const MaxHanded = maxHanded
 
+// Hand gives the server a connection as the web does, of which nothing has been read.
+func (s *Server) Hand(c net.Conn) { s.listener.hand(c, nil) }
+
 // OpensTunnel tells whether a request is for the server.
 func OpensTunnel(r *http.Request) bool { return opensTunnel(r) }
 

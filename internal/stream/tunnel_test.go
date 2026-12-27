@@ -115,8 +115,15 @@ func TestPlayByTheWeb(t *testing.T) {
 	}
 	eventually(t, "two connections counted", func() bool { return s.Connections() == 2 })
 
-	// The rest of the web answers beside, as to who wants a tunnel by a WebSocket.
-	for _, request := range []string{"GET /onvif HTTP/1.1\r\nHost: lab\r\n\r\n", upgradeOf("lab")} {
+	// The rest of the web answers beside, as to who wants a tunnel by a WebSocket, and as to
+	// what has the cookie of a tunnel and is none.
+	for _, request := range []string{
+		"GET /onvif HTTP/1.1\r\nHost: lab\r\n\r\n",
+		upgradeOf("lab"),
+		strings.Replace(upgradeWithCookie, "\r\n", "\r\nHost: lab\r\n", 1),
+		"POST /onvif/device_service HTTP/1.1\r\nHost: lab\r\nContent-Type: application/soap+xml\r\n" +
+			"X-Sessioncookie: a1\r\nContent-Length: 0\r\n\r\n",
+	} {
 		if got := status(t, dial(t, s), request); got != http.StatusTeapot {
 			t.Errorf("status %d for %.40q, want that of the web", got, request)
 		}
@@ -291,7 +298,7 @@ func TestBytesOfATunnel(t *testing.T) {
 		})
 	})
 	client, server := net.Pipe()
-	from <- server
+	from <- ofTCP(server)
 	send(t, client, tunnelGet, "w")
 	close(ahead)
 	c := accept(t, ln)
@@ -312,7 +319,7 @@ func TestBytesOfATunnel(t *testing.T) {
 func handed(t testing.TB, ln net.Listener, from offer, pieces []string) string {
 	t.Helper()
 	client, server := net.Pipe()
-	from <- server
+	from <- ofTCP(server)
 	var wg sync.WaitGroup
 	wg.Go(func() {
 		for _, piece := range pieces {
@@ -352,7 +359,7 @@ func ask(t testing.TB, from offer, request string) *raw {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { closeIt(t, client) })
-	from <- server
+	from <- ofTCP(server)
 	send(t, client, request)
 	return &raw{Conn: client, t: t}
 }
@@ -411,6 +418,36 @@ func TestTunnelThatNobodyTakes(t *testing.T) {
 			r.closed()
 		}
 	})
+	// The library takes one as it comes, and the web hands each over at once: the halves of
+	// all the viewers that a camera may have are kept, when the library has taken none.
+	t.Run("the viewers of a camera at once", func(t *testing.T) {
+		const halves = 2 * stream.MaxSessionsPerCamera
+		s, ln, _ := offered(t)
+		defer closeIt(t, ln)
+		from := arrivals(t, s, alone)
+		for range halves / 2 {
+			ask(t, from, tunnelGet)
+			ask(t, from, tunnelPost)
+		}
+		eventually(t, told(func() string { return fmt.Sprintf("%d halves kept, %d are", halves, s.Connections()) }),
+			func() bool { return s.Connections() == halves })
+	})
+	// A web may listen on what is not TCP, on which the library would end the process.
+	t.Run("not of TCP", func(t *testing.T) {
+		s := serve(t, setting{}, source)
+		from := arrivals(t, s.Server, alone)
+		client, pipe := net.Pipe()
+		defer closeIt(t, client)
+		if err := client.SetDeadline(time.Now().Add(patience)); err != nil {
+			t.Fatal(err)
+		}
+		from <- pipe
+		send(t, client, tunnelGet)
+		(&raw{Conn: client, t: t}).closed()
+		if n := s.Connections(); n != 0 {
+			t.Errorf("%d connections, want none", n)
+		}
+	})
 	t.Run("by a server that cannot", func(t *testing.T) {
 		s, ln, _ := offered(t)
 		defer closeIt(t, ln)
@@ -429,7 +466,7 @@ func TestTunnelThatNobodyTakes(t *testing.T) {
 func TestCloseAsTunnelsCome(t *testing.T) {
 	t.Parallel()
 	source := newSource(t, builtin(t, "bars"), "")
-	for range 10 {
+	for range 16 {
 		s := serve(t, setting{}, source)
 		on := front(t, s)
 		var clients sync.WaitGroup
@@ -438,7 +475,8 @@ func TestCloseAsTunnelsCome(t *testing.T) {
 			clients.Go(func() {
 				first := sync.OnceFunc(func() { come <- struct{}{} })
 				defer first()
-				for range 8 {
+				// The first is under way as the server is closed, the second comes then or after.
+				for range 2 {
 					c, err := net.Dial("tcp4", on.host)
 					if err != nil {
 						t.Error(err)
@@ -474,9 +512,9 @@ func TestCloseAsTunnelsCome(t *testing.T) {
 	}
 }
 
-// A thousand halves that never meet, by the ports of three cameras. Their client leaves most
-// of them open, and goes from the others. Not parallel: it counts the goroutines of the
-// process.
+// Twice as many halves as may wait, that never meet, by the ports of three cameras. Their
+// client leaves most of them open, and goes from the others. Not parallel: it counts the
+// goroutines of the process.
 func TestHalvesLeftOpen(t *testing.T) {
 	const each = 32 // places on the web of a camera
 	source := newSource(t, builtin(t, "bars"), "")
@@ -495,7 +533,7 @@ func TestHalvesLeftOpen(t *testing.T) {
 	known := watch(t, ports[0].url(source, sd), byHTTP)
 	known.next(0)
 
-	for i := range 1000 {
+	for i := range 2 * stream.MaxNewcomers {
 		request := tunnelGet
 		if i%2 == 0 {
 			request = tunnelPost
@@ -558,7 +596,7 @@ func TestTunnelsLeaveTheWeb(t *testing.T) {
 	for range stream.MaxSessionsPerCamera {
 		viewers = append(viewers, watch(t, s.url(source, sd), byHTTP))
 	}
-	if n := s.Connections(); n < 32 {
+	if n := s.Connections(); n != 2*stream.MaxSessionsPerCamera {
 		t.Errorf("%d connections, want 2 for each of %d viewers", n, len(viewers))
 	}
 	if got := status(t, dial(t, s), "GET / HTTP/1.1\r\nHost: lab\r\n\r\n"); got != http.StatusTeapot {
@@ -570,6 +608,71 @@ func TestTunnelsLeaveTheWeb(t *testing.T) {
 	var full liberrors.ErrClientBadStatusCode
 	if _, err := tryWatch(t, s.url(source, sd), byHTTP); !errors.As(err, &full) || full.Code != base.StatusNotEnoughBandwidth {
 		t.Errorf("one viewer more gives %v, want status 453", err)
+	}
+}
+
+// Who has no password holds as many tunnels as may wait, and leaves them. Then come as many
+// viewers as there may be, through HTTP too: each is let in, for a newcomer that waits is
+// closed before anybody is refused. So is one by TCP after them.
+func TestIdleTunnelsGiveWay(t *testing.T) {
+	t.Parallel()
+	var sources []stream.Source
+	for range stream.MaxSessions / stream.MaxSessionsPerCamera {
+		sources = append(sources, newSource(t, builtin(t, "bars"), ""))
+	}
+	s := serve(t, setting{}, sources...)
+	tunnel := func(name string) (r *raw, to io.Writer) {
+		get, post := unseen(t, s), unseen(t, s)
+		join(t, get, post, whole(called(name, tunnelGet)), whole(called(name, tunnelPost)))
+		return get, encoded{post.Conn}
+	}
+	for i := range stream.MaxNewcomers {
+		r, _ := tunnel(fmt.Sprint("idle", i))
+		r.do(base.StatusOK, base.Options, "rtsp://"+s.host, nil) // which is no login
+	}
+	var pictures, reading sync.WaitGroup
+	t.Cleanup(reading.Wait) // until the cleanups of the connections, which run before
+	for i := range stream.MaxSessions {
+		t.Logf("viewer %d comes, with %d connections there", i+1, s.Connections())
+		r, _ := tunnel(fmt.Sprint("viewer", i))
+		address := s.url(sources[i/stream.MaxSessionsPerCamera], sd)
+		r.authenticate(address, admin.Name, password)
+		r.setup(base.StatusOK, address, 0)
+		r.do(base.StatusOK, base.Play, address, nil)
+		// A picture is a while coming, so they are not waited for one after the other. It
+		// reads on, for the server to have no reason to leave it.
+		pictures.Add(1)
+		reading.Go(func() {
+			seen := func() bool {
+				defer pictures.Done()
+				for {
+					f, err := r.conn.ReadInterleavedFrame()
+					if err != nil {
+						t.Errorf("viewer %d has no picture: %v", i+1, err)
+						return false
+					}
+					if f.Channel == 0 {
+						return true
+					}
+				}
+			}
+			if !seen() {
+				return
+			}
+			if err := r.SetDeadline(time.Time{}); err != nil {
+				t.Error(err)
+			}
+			if _, err := io.Copy(io.Discard, r.Conn); err != nil && !errors.Is(err, net.ErrClosed) {
+				t.Log(err)
+			}
+		})
+	}
+	pictures.Wait()
+	one := dial(t, s)
+	one.authenticate(s.url(sources[0], sd), admin.Name, password)
+	one.do(base.StatusOK, base.Describe, s.url(sources[0], sd), nil)
+	if _, all := s.Sessions(sources[0].Camera.Name()); all != stream.MaxSessions {
+		t.Errorf("%d viewers play, want %d", all, stream.MaxSessions)
 	}
 }
 

@@ -374,6 +374,34 @@ func TestCloseWaitsForAccept(t *testing.T) {
 	})
 }
 
+// Close ends the wait of accept for the library, with a connection of the port of RTSP.
+func TestCloseWithOneThatWaits(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, ln, from := offered(t)
+		client, server := net.Pipe()
+		defer closeIt(t, client)
+		from <- server
+		synctest.Wait()
+		if n := s.Connections(); n != 1 {
+			t.Fatalf("%d connections wait with their place, want 1", n)
+		}
+		closed := make(chan struct{})
+		go func() {
+			closeIt(t, ln)
+			close(closed)
+		}()
+		synctest.Wait()
+		select {
+		case <-closed:
+		default:
+			t.Fatal("Close waits for ever for the goroutine of accept, which waits for the library")
+		}
+		if n := s.Connections(); n != 0 {
+			t.Errorf("%d connections once the listener is closed", n)
+		}
+	})
+}
+
 // short is a listener of a process that has too few file descriptors for a while.
 type short struct {
 	net.Listener
@@ -459,6 +487,13 @@ func openTunnel(t testing.TB, s *server, cut func(string) []string, body string)
 func joined(t testing.TB, toGet, toPost *server, asksGet, asksPost []string) (get, post *raw) {
 	t.Helper()
 	get, post = dial(t, toGet), dial(t, toPost)
+	join(t, get, post, asksGet, asksPost)
+	return get, post
+}
+
+// join makes a tunnel of two connections.
+func join(t testing.TB, get, post *raw, asksGet, asksPost []string) {
+	t.Helper()
 	send(t, get.Conn, asksGet...)
 	in := bufio.NewReader(get.Conn)
 	res, err := http.ReadResponse(in, nil)
@@ -470,7 +505,6 @@ func joined(t testing.TB, toGet, toPost *server, asksGet, asksPost []string) (ge
 	}
 	get.conn = conn.NewConn(in, encoded{post.Conn})
 	send(t, post.Conn, asksPost...)
-	return get, post
 }
 
 func whole(text string) []string { return []string{text} }

@@ -400,18 +400,25 @@ func said(t testing.TB, c net.Conn, request string) (*http.Response, error) {
 func TestTunnelByTheWeb(t *testing.T) {
 	cfg := configure(t, "", "front,audio=aac", "back")
 	addresses := start(t, cfg)
-	front := connect(t, addresses[0])
-	given, err := media.Call_GetStreamUri(t.Context(), front.calls, media.GetStreamUri{
-		StreamSetup:  onvif.StreamSetup{Stream: "RTP-Unicast", Transport: onvif.Transport{Protocol: "HTTP"}},
-		ProfileToken: "main",
-	})
-	if err != nil {
-		t.Fatal(err)
+	front, back := connect(t, addresses[0]), connect(t, addresses[1])
+	// given is the address that a camera tells for RTSP through HTTP: that of its own port.
+	given := func(c client, number int) string {
+		t.Helper()
+		reply, err := media.Call_GetStreamUri(t.Context(), c.calls, media.GetStreamUri{
+			StreamSetup:  onvif.StreamSetup{Stream: "RTP-Unicast", Transport: onvif.Transport{Protocol: "HTTP"}},
+			ProfileToken: "main",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		address := string(reply.MediaUri.Uri)
+		if want := tunnelURL(cfg, number, "main"); address != want {
+			t.Fatalf("the address for HTTP is %s, want %s", address, want)
+		}
+		return address
 	}
-	address := string(given.MediaUri.Uri)
-	if want := tunnelURL(cfg, 0, "main"); address != want {
-		t.Fatalf("the address for HTTP is %s, want %s", address, want)
-	}
+	address := given(front, 0)
+	view(t, given(back, 1)).keyFrame(t) // by the port of the second camera
 	if v, err := watch(t, address, "wrong", gortsplib.ProtocolTCP); err == nil || !strings.Contains(err.Error(), "401") {
 		t.Errorf("a wrong password gives %v, %v, want the status 401", v, err)
 	}

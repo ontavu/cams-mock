@@ -38,7 +38,8 @@ import (
 //   - The listener's, from take on, where it holds a place as any other: a viewer has two,
 //     one for each half of its tunnel. The library closes it, or Close of the listener does
 //     when the server ends, and that gives the place back. A connection that gets no place
-//     is closed at once, as is one that comes before Start or after Close.
+//     is closed at once, as is one that comes before Start or after Close, or that is not of
+//     TCP.
 //
 // The path and the login say what is played, not the port: the halves of a tunnel may come by
 // those of two cameras.
@@ -50,7 +51,8 @@ func (s *Server) Tunnel(next http.Handler) http.Handler {
 		}
 		socket, buffer, err := http.NewResponseController(w).Hijack()
 		if err != nil {
-			// The server is not one of the web package.
+			// Only a server of HTTP/1 hands its connection over: that of HTTP/2 cannot, nor
+			// a ResponseWriter that hides its Hijacker.
 			utils.Logger.Debug().Err(err).Msg("RTSP through HTTP is not possible here")
 			http.Error(w, "this server opens no tunnel", http.StatusInternalServerError)
 			return
@@ -63,7 +65,8 @@ func (s *Server) Tunnel(next http.Handler) http.Handler {
 		// What net/http has read ahead, the byte that it reads in the background included. Peek
 		// has no error for what is buffered.
 		ahead, err := buffer.Reader.Peek(buffer.Reader.Buffered())
-		if err != nil || !s.started.Load() {
+		_, tcp := socket.RemoteAddr().(*net.TCPAddr) // the library panics on another address
+		if err != nil || !tcp || !s.started.Load() {
 			drop(socket)
 			return
 		}
