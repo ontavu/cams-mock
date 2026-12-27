@@ -438,6 +438,24 @@ var ways = map[string]func(testing.TB, *server) (*raw, io.Writer){
 	},
 }
 
+// kilobyte is a request of 1 KB for a stream, without a login.
+func kilobyte(s *server, source stream.Source, method base.Method) string {
+	request := fmt.Sprintf("%s rtsp://%s/%s/%s RTSP/1.0\r\nCSeq: 1\r\nX-Padding: ",
+		method, s.host, source.Camera.Name(), sd)
+	return request + strings.Repeat("x", 1<<10-len(request)-4) + "\r\n\r\n"
+}
+
+// answered sends a request a number of times, each once the last one is answered.
+func answered(t testing.TB, r *raw, to io.Writer, request string, times int, status base.StatusCode) {
+	t.Helper()
+	for n := range times {
+		send(t, to, request)
+		if res, err := r.conn.ReadResponse(); err != nil || res.StatusCode != status {
+			t.Fatalf("after %d requests: %v, %v, want status %d", n, res, err, status)
+		}
+	}
+}
+
 // Who does not log in may send 16 KB, in however many requests.
 func TestBoundWithoutLogin(t *testing.T) {
 	t.Parallel()
@@ -445,25 +463,33 @@ func TestBoundWithoutLogin(t *testing.T) {
 	s := serve(t, setting{}, source)
 	// Requests of 1 KB. In a tunnel they are of 1368 bytes, and the POST came before.
 	for way, most := range map[string]int{"TCP": 16, "HTTP": 11} {
-		for method, status := range map[string]base.StatusCode{
-			"OPTIONS": base.StatusOK, "DESCRIBE": base.StatusUnauthorized,
+		for method, status := range map[base.Method]base.StatusCode{
+			base.Options: base.StatusOK, base.Describe: base.StatusUnauthorized,
 		} {
-			t.Run(method+" by "+way, func(t *testing.T) { // not parallel: every tunnel has the same cookie
+			t.Run(string(method)+" by "+way, func(t *testing.T) { // not parallel: every tunnel has the same cookie
 				r, to := ways[way](t, s)
-				request := fmt.Sprintf("%s rtsp://%s/%s/%s RTSP/1.0\r\nCSeq: 1\r\nX-Padding: ",
-					method, s.host, source.Camera.Name(), sd)
-				request += strings.Repeat("x", 1<<10-len(request)-4) + "\r\n\r\n"
-				for n := range most {
-					send(t, to, request)
-					if res, err := r.conn.ReadResponse(); err != nil || res.StatusCode != status {
-						t.Fatalf("after %d requests: %v, %v, want status %d", n, res, err, status)
-					}
-				}
+				request := kilobyte(s, source, method)
+				answered(t, r, to, request, most, status)
 				send(t, to, request)
 				r.closed()
 			})
 		}
 	}
+}
+
+// A login starts the count again, and does not end the bound.
+func TestBoundAfterALogin(t *testing.T) {
+	t.Parallel()
+	source := newSource(t, builtin(t, "bars"), "")
+	s := serve(t, setting{}, source)
+	address := s.url(source, sd)
+	r := dial(t, s)
+	r.authenticate(address, admin.Name, password)
+	r.do(base.StatusOK, base.Describe, address, nil)
+	request := kilobyte(s, source, base.Options)
+	answered(t, r, r.Conn, request, 16, base.StatusOK)
+	send(t, r.Conn, request)
+	r.closed()
 }
 
 // goesOn has a client log in, ask for a stream again and again, then play it and send
@@ -535,7 +561,14 @@ func TestClientsFromOnePort(t *testing.T) {
 		closeIt(t, other.Conn)
 	}
 	eventually(t, "half of the others closed", func() bool { return s.Connections() == len(others)/2+1 })
+	// Neither a login nor a PLAY of one frees another: what that one sent before counts
+	// with what it sends after, and the seventeenth KB closes it.
+	other := others[len(others)-1]
+	request := kilobyte(s, source, base.Options)
+	answered(t, other, other.Conn, request, 16, base.StatusOK)
 	goesOn(t, r, r.Conn, s.url(source, sd), 100, 32<<10)
+	send(t, other.Conn, request)
+	other.closed()
 }
 
 func TestTunnelInPieces(t *testing.T) {

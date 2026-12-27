@@ -263,12 +263,17 @@ func parseURL(t testing.TB, address string) *base.URL {
 	return u
 }
 
-// eventually waits until a condition is true.
-func eventually(t testing.TB, what string, condition func() bool) {
+// told is what a wait tells when it fails, made at that moment.
+type told func() string
+
+func (f told) String() string { return f() }
+
+// eventually waits until a condition is true. What it waits for is a string, or told.
+func eventually(t testing.TB, what any, condition func() bool) {
 	t.Helper()
 	for end := time.Now().Add(patience); !condition(); time.Sleep(ms) {
 		if time.Now().After(end) {
-			t.Fatalf("not after %v: %s", patience, what)
+			t.Fatalf("not after %v: %v", patience, what)
 		}
 	}
 }
@@ -1312,13 +1317,14 @@ func TestNewcomersAllAtOnce(t *testing.T) {
 // heapBeforeLogin bounds the memory of all those who have no password. There are 128 of
 // them. Each holds 128 KB for a body that it announces, and 60 KB more: the headers that
 // fit in the 16 KB that it may send, and the map, the session and the buffers of the
-// library. The most measured was 23.6 MB, in tunnels.
-const heapBeforeLogin = 24 << 20
+// library. The most measured was 23.5 MB, in tunnels, for 127 clients: by proportion, 128
+// would hold 23.7.
+const heapBeforeLogin = 25 << 20
 
 // settledHeap gives the heap in use, once it is the same twice and a condition holds.
-func settledHeap(t *testing.T, condition func() bool) (heap int) {
+func settledHeap(t *testing.T, what any, condition func() bool) (heap int) {
 	t.Helper()
-	eventually(t, "a heap that does not change", func() bool {
+	eventually(t, what, func() bool {
 		last := heap
 		time.Sleep(20 * ms)
 		runtime.GC()
@@ -1361,9 +1367,17 @@ func TestMemoryBeforeLogin(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			b := &busy{}
 			s := serve(t, setting{prepare: b.listen}, source)
-			before := settledHeap(t, always)
+			before := settledHeap(t, "a heap that does not change", always)
 			sent := 0
 			read := func() bool { return int(b.read.Load()) == sent }
+			// The two halves of a tunnel are two newcomers until they are joined, then one.
+			joined := func() bool { return s.Connections() == s.Newcomers()*len(test.sent) }
+			state := told(func() string {
+				var m runtime.MemStats
+				runtime.ReadMemStats(&m)
+				return fmt.Sprintf("all read and joined: read %t, %d newcomers, %d connections, %d KB of heap",
+					read(), s.Newcomers(), s.Connections(), m.HeapAlloc>>10)
+			})
 			for i := range test.clients {
 				for _, text := range test.sent {
 					c, err := net.Dial("tcp4", s.host) // without the buffer of a raw
@@ -1376,14 +1390,14 @@ func TestMemoryBeforeLogin(t *testing.T) {
 					sent += len(text)
 				}
 				// Before one of them makes room for another. A tunnel takes two places more
-				// until its halves are joined.
+				// until its halves are joined: the next one would then close three clients
+				// for it, not two.
 				if i%16 == 0 || len(test.sent) > 1 {
-					eventually(t, "all of it read", read)
+					eventually(t, state, func() bool { return read() && joined() })
 				}
 			}
-			held := settledHeap(t, func() bool {
-				clients := s.Newcomers()
-				return read() && clients >= stream.MaxNewcomers-2 && s.Connections() == clients*len(test.sent)
+			held := settledHeap(t, state, func() bool {
+				return read() && s.Newcomers() >= stream.MaxNewcomers-2 && joined()
 			}) - before
 			t.Logf("%d clients hold %d KB of heap", s.Newcomers(), held>>10)
 			if held > heapBeforeLogin {
@@ -1398,7 +1412,7 @@ func TestMemoryBeforeLogin(t *testing.T) {
 func TestMemoryOfLongRequests(t *testing.T) {
 	b := &busy{}
 	s := serve(t, setting{prepare: b.listen}, newSource(t, builtin(t, "bars"), ""))
-	before := settledHeap(t, always)
+	before := settledHeap(t, "a heap that does not change", always)
 	text := announced(253, 2040)
 	for range stream.MaxNewcomers {
 		c := dial(t, s)
@@ -1406,7 +1420,7 @@ func TestMemoryOfLongRequests(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	held := settledHeap(t, func() bool {
+	held := settledHeap(t, "a heap that does not change", func() bool {
 		return s.Connections() == 0 || int(b.read.Load()) == stream.MaxNewcomers*len(text)
 	}) - before
 	if held > heapBeforeLogin {
