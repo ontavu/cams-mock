@@ -79,10 +79,10 @@ func (s *Server) SetWriteBuffer(size int) { s.writeBuffer = size }
 func (s *Server) SetListen(f func(network, address string) (net.Listener, error)) { s.listenTCP = f }
 
 // Listener is what the library accepts from, over a listener of a test.
-func (s *Server) Listener(ln net.Listener) net.Listener { return newListener(s, ln) }
-
-// MaxTunnelRequest is the most bytes of a request that opens a tunnel.
-const MaxTunnelRequest = maxTunnelRequest
+func (s *Server) Listener(ln net.Listener) net.Listener {
+	s.listener = newListener(s, ln)
+	return s.listener
+}
 
 // Locked calls f while nobody else can take the lock of the server.
 func (s *Server) Locked(f func()) {
@@ -113,8 +113,12 @@ func (s *Server) Sessions(camera string) (its, all int) {
 	return s.cameras[camera].sessions, s.sessions
 }
 
-// Connections is the number of the connections that are counted.
-func (s *Server) Connections() int { return int(s.connections.Load()) }
+// Connections is the number of the connections that hold a place.
+func (s *Server) Connections() int {
+	s.listener.mu.Lock()
+	defer s.listener.mu.Unlock()
+	return len(s.listener.given)
+}
 
 // Newcomers is the number of the connections that have not logged in.
 func (s *Server) Newcomers() int {
@@ -132,6 +136,20 @@ func (s *Server) Playing(camera, profile string) bool {
 	defer s.mu.Unlock()
 	st := s.cameras[camera].streams[profile]
 	return st != nil && st.player != nil
+}
+
+// Loses tells whether a viewer of a camera has lost packets, told in the log or not.
+func (s *Server) Loses(camera string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, st := range s.cameras[camera].streams {
+		for v := range st.viewers {
+			if v.loses.Load() {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Losses is the number of the packets lost by the viewers of a camera since the

@@ -18,7 +18,8 @@
 //
 // The lock of a Server guards what its handlers share. That of a camera is taken
 // under it, never the other way round. A player takes neither, so that nothing
-// holds it back, and nobody waits for a player with the lock held.
+// holds it back, and nobody waits for a player with the lock held. The lock of the
+// listener is taken with none of them held.
 package stream
 
 import (
@@ -102,8 +103,8 @@ type Server struct {
 	clock       clock
 	cameras     map[string]*source // by name; the map is never written to after New
 	listenTCP   func(network, address string) (net.Listener, error)
-	connections atomic.Int64 // of TCP, that are open
-	refused     tally        // connections
+	listener    *listener // since Start
+	refused     tally     // connections
 	writeBuffer int
 	started     atomic.Bool
 
@@ -445,6 +446,10 @@ func (s *Server) leave(v *viewer) *player {
 // arrive notes a connection that has not logged in. When it is one too many, the
 // one that has waited longest is told to end, and given back. That is done with the
 // lock held, so that it is never one that has logged in meanwhile.
+//
+// But it may be half of a tunnel that has: the halves stay here until the library ends
+// their goroutines, an instant after it has joined them. That takes a login in the same
+// write as the POST, which NoAuth alone allows, and 128 others within microseconds.
 func (s *Server) arrive(c *gortsplib.ServerConn) (oldest *gortsplib.ServerConn) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -542,6 +547,10 @@ func (h handler) OnPlay(ctx *gortsplib.ServerHandlerOnPlayCtx) (*base.Response, 
 		return answer(base.StatusMethodNotValidInThisState), nil
 	}
 	h.s.play(v)
+	// Its reports come by the same connection, for as long as it plays.
+	if c := h.s.listener.of(ctx.Conn); c != nil {
+		c.plays.Store(true)
+	}
 	return answer(base.StatusOK), nil
 }
 
@@ -603,6 +612,9 @@ func (h handler) admit(conn *gortsplib.ServerConn, req *base.Request, path strin
 		return nil, "", answer(base.StatusUnauthorized), liberrors.ErrServerAuth{}
 	}
 	h.s.settle(conn)
+	if c := h.s.listener.of(conn); c != nil {
+		c.sent.Store(0)
+	}
 	return src, profile, nil, nil
 }
 

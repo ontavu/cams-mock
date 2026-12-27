@@ -22,12 +22,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/bluenviron/gortsplib/v5"
 	"github.com/ontavu/cams-go-utils/utils"
 )
 
@@ -35,6 +39,11 @@ const (
 	// maxTunnelRequest bounds the request that opens a tunnel, up to the end of its
 	// headers. The library, which reads it again, would take 64 KB.
 	maxTunnelRequest = 8 << 10
+
+	// maxWithoutLogin bounds what a connection sends from one request with a right login
+	// to the next: the library keeps up to 800 KB of a request that has not ended. A
+	// viewer sends under 3 KB before it plays, and has no bound from then on.
+	maxWithoutLogin = 16 << 10
 
 	// The pause after an error of Accept, which doubles: that of net/http.
 	minAcceptPause = 5 * time.Millisecond
@@ -44,15 +53,18 @@ const (
 // badRequest is the answer to a request of HTTP that opens no tunnel.
 const badRequest = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
 
-// listener gives the library its connections. It bounds their number, looks at the
-// first request of each, and goes on after an error that passes, with which the
-// library would end the server.
+// listener gives the library its connections, and keeps them until they are closed. It
+// bounds their number, looks at the first request of each, and goes on after an error
+// that passes, with which the library would end the server.
 type listener struct {
 	net.Listener
 	s *Server
 
 	closing context.Context // ends the pause of Accept
 	close   context.CancelFunc
+
+	mu    sync.Mutex // nothing else is locked, nor waited for, with it held
+	given map[*conn]struct{}
 
 	// Of the goroutine that accepts:
 	told time.Time // the last line of the log on an error
@@ -64,18 +76,58 @@ func (s *Server) listen(network, address string) (net.Listener, error) {
 	if err != nil {
 		return nil, err
 	}
-	return newListener(s, ln), nil
+	s.listener = newListener(s, ln)
+	return s.listener, nil
 }
 
 func newListener(s *Server, ln net.Listener) *listener {
-	l := &listener{Listener: ln, s: s}
+	l := &listener{Listener: ln, s: s, given: map[*conn]struct{}{}}
 	l.closing, l.close = context.WithCancel(context.Background())
 	return l
 }
 
+// Close closes the connections too. The library, which calls it when the server ends,
+// would else wait ten seconds for each client who reads nothing of what it is written.
+// It closes by itself one that is accepted meanwhile.
 func (l *listener) Close() error {
 	l.close()
-	return l.Listener.Close()
+	err := l.Listener.Close()
+	l.mu.Lock()
+	given := slices.Collect(maps.Keys(l.given))
+	l.mu.Unlock()
+	for _, c := range given {
+		if err := c.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			utils.Logger.Debug().Err(err).Msg("RTSP connection not closed well")
+		}
+	}
+	return err
+}
+
+// take keeps a connection, when there is room for it.
+func (l *listener) take(c *conn) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.given) >= MaxConnections {
+		return false
+	}
+	l.given[c] = struct{}{}
+	return true
+}
+
+// of gives the connection that one of the library's reads from, or nil once that is
+// closed. For a viewer through HTTP it is the half that sends the requests, whose address
+// the library gives. The addresses are compared as pointers, each of one connection: a
+// client may be back from the same port before its last connection is closed here.
+func (l *listener) of(sc *gortsplib.ServerConn) *conn {
+	address := sc.NetConn().RemoteAddr()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for c := range l.given {
+		if c.RemoteAddr() == address {
+			return c
+		}
+	}
+	return nil
 }
 
 // Accept gives the next connection that there is room for.
@@ -99,8 +151,8 @@ func (l *listener) Accept() (net.Conn, error) {
 			}
 			continue
 		}
-		if l.s.connections.Add(1) > MaxConnections {
-			l.s.connections.Add(-1)
+		given := &conn{Conn: c, l: l}
+		if !l.take(given) {
 			l.s.refuse()
 			if err := c.Close(); err != nil {
 				utils.Logger.Debug().Err(err).Msg("RTSP connection refused, and not closed well")
@@ -114,7 +166,7 @@ func (l *listener) Accept() (net.Conn, error) {
 				utils.Logger.Debug().Err(err).Msg("RTSP connection without a bound on its write buffer")
 			}
 		}
-		return &conn{Conn: c, leave: sync.OnceFunc(func() { l.s.connections.Add(-1) })}, nil
+		return given, nil
 	}
 }
 
@@ -129,10 +181,13 @@ func (l *listener) tell(err error) {
 // conn is a connection that holds a place until it is closed, however often that is.
 // It gives the library nothing of a first request in HTTP that opens no tunnel: one
 // for a WebSocket would end the process, by a panic in a goroutine of gortsplib
-// v5.8.0.
+// v5.8.0. Nor does it give more than maxWithoutLogin.
 type conn struct {
 	net.Conn
-	leave func() // gives the place back, once
+	l *listener
+
+	sent  atomic.Int64 // bytes, since the last request with a right login
+	plays atomic.Bool  // since the first PLAY, and for good: sent has no bound then
 
 	// Of the goroutine that reads:
 	seen bool   // the first request has been looked at
@@ -141,7 +196,9 @@ type conn struct {
 
 func (c *conn) Close() error {
 	err := c.Conn.Close()
-	c.leave()
+	c.l.mu.Lock()
+	defer c.l.mu.Unlock()
+	delete(c.l.given, c)
 	return err
 }
 
@@ -159,7 +216,11 @@ func (c *conn) Read(p []byte) (int, error) {
 		}
 		return n, nil
 	}
-	return c.Conn.Read(p)
+	n, err := c.Conn.Read(p)
+	if c.sent.Add(int64(n)) > maxWithoutLogin && !c.plays.Load() {
+		return 0, errors.New("too much is sent without a login") // for which the library closes it
+	}
+	return n, err
 }
 
 // look reads enough of the first request to tell whether it may pass, and holds
@@ -184,6 +245,7 @@ func (c *conn) look() error {
 		}
 	}
 	c.held = read.Bytes()
+	c.sent.Add(int64(len(c.held)))
 	return nil
 }
 

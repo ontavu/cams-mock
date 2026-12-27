@@ -48,6 +48,14 @@ const (
 		"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: rtsp.onvif.org\r\n\r\n"
 )
 
+var (
+	// What a WebSocket is asked for with, and the cookie of a tunnel.
+	upgradeWithCookie = strings.TrimSuffix(upgrade, "\r\n") + "X-Sessioncookie: a1\r\n\r\n"
+
+	// The library looks for a tunnel through HTTP first.
+	tunnelAndUpgrade = strings.TrimSuffix(tunnelGet, "\r\n") + strings.TrimPrefix(upgrade, "GET / HTTP/1.1\r\n")
+)
+
 // padded is a request that opens a tunnel, of a size up to the end of its headers.
 func padded(size int) string {
 	start := strings.TrimSuffix(tunnelGet, "\r\n") + "X-Padding: "
@@ -86,6 +94,7 @@ func TestNoWebSocket(t *testing.T) {
 		"byte by byte":       strings.Split(upgrade, ""),
 		"with a frame":       {upgrade + "\x82\x85\x00\x00\x00\x00hello"},
 		"without a key":      {strings.Replace(upgrade, "Key", "Kez", 1)},
+		"with a cookie":      {upgradeWithCookie + "x"},
 		"any other GET":      {"GET / HTTP/1.1\r\nHost: lab\r\n\r\n"},
 	} {
 		r := dial(t, s)
@@ -96,6 +105,12 @@ func TestNoWebSocket(t *testing.T) {
 		closeIt(t, other.Conn)
 	}
 	eventually(t, "every place given back", func() bool { return s.Connections() == 0 && s.Newcomers() == 0 })
+
+	r := dial(t, s)
+	send(t, r.Conn, tunnelAndUpgrade+"x")
+	if res, err := http.ReadResponse(bufio.NewReader(r.Conn), nil); err != nil || res.StatusCode != http.StatusOK {
+		t.Errorf("a tunnel that asks for an upgrade as well: %v, %v, want 200", res, err)
+	}
 }
 
 // offer is a listener that gives what a test puts in it: connections and errors.
@@ -148,11 +163,13 @@ func TestFirstRequest(t *testing.T) {
 		{"a frame", "$\x00\x00\x04abcd", true},
 		{"GET", tunnelGet, true},
 		{"POST", tunnelPost, true},
-		{"POST and a long body", tunnelPost + strings.Repeat("T1BU", stream.MaxTunnelRequest/2), true},
-		{"headers at the bound", padded(stream.MaxTunnelRequest), true},
-		{"headers over the bound", padded(stream.MaxTunnelRequest + 1), false},
+		{"POST and a long body", tunnelPost + strings.Repeat("T1BU", 2<<10), true},
+		{"headers of 8 KB", padded(8 << 10), true},
+		{"headers of a byte more", padded(8<<10 + 1), false},
 		{"upgrade", upgrade, false},
 		{"upgrade and more", upgrade + "x", false},
+		{"upgrade with a cookie", upgradeWithCookie, false},
+		{"tunnel that asks for an upgrade", tunnelAndUpgrade, true},
 		{"a page", "GET / HTTP/1.1\r\nHost: lab\r\n\r\n", false},
 		{"no cookie", strings.Replace(tunnelGet, "X-Sessioncookie", "X-Other", 1), false},
 		{"GET with the type of a POST", strings.Replace(tunnelGet, "Accept", "Content-Type", 1), false},
@@ -284,10 +301,14 @@ func TestAcceptTriesAgain(t *testing.T) {
 			}
 		}
 
-		broken := errors.New("broken")
-		from <- broken
-		if _, err := ln.Accept(); !errors.Is(err, broken) {
-			t.Errorf("error %v, want the one that does not pass", err)
+		for _, lasting := range []error{
+			errors.New("broken"),
+			&net.OpError{Op: "accept", Net: "tcp", Err: os.NewSyscallError("accept4", syscall.EBADF)},
+		} {
+			from <- lasting
+			if _, err := ln.Accept(); !errors.Is(err, lasting) {
+				t.Errorf("error %v, want %v, which does not pass", err, lasting)
+			}
 		}
 
 		for range 20 {
@@ -359,7 +380,6 @@ func TestFirstRequestThatDoesNotEnd(t *testing.T) {
 			send(t, r.Conn, start)
 			all = append(all, r)
 		}
-		eventually(t, "every connection counted", func() bool { return s.Newcomers() == len(starts) })
 		return all
 	}
 	s := serve(t, with, source)
@@ -370,6 +390,7 @@ func TestFirstRequestThatDoesNotEnd(t *testing.T) {
 
 	s = serve(t, open, source)
 	all := begin(s)
+	eventually(t, "every connection counted", func() bool { return s.Newcomers() == len(starts) })
 	s.Close()
 	for _, r := range all {
 		r.closed()
@@ -379,8 +400,16 @@ func TestFirstRequestThatDoesNotEnd(t *testing.T) {
 	}
 }
 
+// encoded is how a client writes in a tunnel.
+type encoded struct{ io.Writer }
+
+func (e encoded) Write(p []byte) (int, error) {
+	_, err := io.WriteString(e.Writer, base64.StdEncoding.EncodeToString(p))
+	return len(p), err
+}
+
 // openTunnel sends the two requests of a tunnel, and what the client then has to
-// say, in pieces. It gives a connection to read what the server answers.
+// say, in pieces. The first of the two connections makes requests in the tunnel.
 func openTunnel(t testing.TB, s *server, cut func(string) []string, body string) (get, post *raw) {
 	t.Helper()
 	get, post = dial(t, s), dial(t, s)
@@ -393,9 +422,120 @@ func openTunnel(t testing.TB, s *server, cut func(string) []string, body string)
 	if res.StatusCode != http.StatusOK { // its body is the tunnel, and is not closed
 		t.Fatalf("status %d for the GET of a tunnel", res.StatusCode)
 	}
-	get.conn = conn.NewConn(in, post.Conn)
+	get.conn = conn.NewConn(in, encoded{post.Conn})
 	send(t, post.Conn, cut(tunnelPost+body)...)
 	return get, post
+}
+
+func whole(text string) []string { return []string{text} }
+
+// ways are those by which a client is connected: to read from, and to write to.
+var ways = map[string]func(testing.TB, *server) (*raw, io.Writer){
+	"TCP": func(t testing.TB, s *server) (*raw, io.Writer) { r := dial(t, s); return r, r.Conn },
+	"HTTP": func(t testing.TB, s *server) (*raw, io.Writer) {
+		get, post := openTunnel(t, s, whole, "")
+		return get, encoded{post.Conn}
+	},
+}
+
+// Who does not log in may send 16 KB, in however many requests.
+func TestBoundWithoutLogin(t *testing.T) {
+	t.Parallel()
+	source := newSource(t, builtin(t, "bars"), "")
+	s := serve(t, setting{}, source)
+	// Requests of 1 KB. In a tunnel they are of 1368 bytes, and the POST came before.
+	for way, most := range map[string]int{"TCP": 16, "HTTP": 11} {
+		for method, status := range map[string]base.StatusCode{
+			"OPTIONS": base.StatusOK, "DESCRIBE": base.StatusUnauthorized,
+		} {
+			t.Run(method+" by "+way, func(t *testing.T) { // not parallel: every tunnel has the same cookie
+				r, to := ways[way](t, s)
+				request := fmt.Sprintf("%s rtsp://%s/%s/%s RTSP/1.0\r\nCSeq: 1\r\nX-Padding: ",
+					method, s.host, source.Camera.Name(), sd)
+				request += strings.Repeat("x", 1<<10-len(request)-4) + "\r\n\r\n"
+				for n := range most {
+					send(t, to, request)
+					if res, err := r.conn.ReadResponse(); err != nil || res.StatusCode != status {
+						t.Fatalf("after %d requests: %v, %v, want status %d", n, res, err, status)
+					}
+				}
+				send(t, to, request)
+				r.closed()
+			})
+		}
+	}
+}
+
+// goesOn has a client log in, ask for a stream again and again, then play it and send
+// the reports of a long session: those of ffmpeg are 0.5% of what it receives, hundreds
+// of KB a minute.
+func goesOn(t *testing.T, r *raw, to io.Writer, address string, requests, reports int) {
+	t.Helper()
+	r.authenticate(address, admin.Name, password)
+	for range requests {
+		r.do(base.StatusOK, base.Describe, address, nil)
+	}
+	r.setup(base.StatusOK, address, 0)
+	r.do(base.StatusOK, base.Play, address, nil)
+	// One more login does not bring the bound back.
+	r.do(base.StatusOK, base.Describe, address, nil)
+	report := "$\x01\x00\x20\x81\xc9\x00\x07" + strings.Repeat("\x00", 28)
+	send(t, to, strings.Repeat(report, reports/len(report)+1))
+	r.do(base.StatusOK, base.GetParameter, address, nil)
+	r.frame(0)
+}
+
+// The bound is for what comes between two requests with a login, and ends with PLAY.
+func TestNoBoundForAViewer(t *testing.T) {
+	t.Parallel()
+	source := newSource(t, builtin(t, "bars"), "")
+	s := serve(t, setting{}, source)
+	for way, requests := range map[string]int{"TCP": 1000, "HTTP": 100} {
+		t.Run(way, func(t *testing.T) {
+			t.Parallel()
+			r, to := ways[way](t, s)
+			goesOn(t, r, to, s.url(source, sd), requests, 1<<20)
+		})
+	}
+}
+
+// onePort is a listener whose clients all come from one port, as two do for a moment
+// when a client is back before the end of its last connection has been seen.
+type onePort struct{ net.Listener }
+
+type fromOnePort struct {
+	net.Conn
+	address *net.TCPAddr
+}
+
+func (c fromOnePort) RemoteAddr() net.Addr { return c.address }
+
+func (l onePort) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	return fromOnePort{c, &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5000}}, err
+}
+
+// A login counts for the connection that it came by, and for no other of its address.
+func TestClientsFromOnePort(t *testing.T) {
+	t.Parallel()
+	source := newSource(t, builtin(t, "bars"), "")
+	s := serve(t, setting{prepare: func(s *stream.Server) {
+		s.SetListen(func(network, address string) (net.Listener, error) {
+			ln, err := net.Listen(network, address)
+			return onePort{ln}, err
+		})
+	}}, source)
+	var others []*raw
+	for range 20 {
+		others = append(others, dial(t, s))
+	}
+	r := dial(t, s)
+	eventually(t, "every connection counted", func() bool { return s.Connections() == len(others)+1 })
+	for _, other := range others[:10] {
+		closeIt(t, other.Conn)
+	}
+	eventually(t, "half of the others closed", func() bool { return s.Connections() == len(others)/2+1 })
+	goesOn(t, r, r.Conn, s.url(source, sd), 100, 32<<10)
 }
 
 func TestTunnelInPieces(t *testing.T) {
@@ -464,6 +604,7 @@ func FuzzServer(f *testing.F) {
 		{false, request("DESCRIBE", "", "Require: www.onvif.org/ver20/backchannel")},
 		{false, request("DESCRIBE", "", "Content-Length: 131072") + "x"},
 		{false, "OPTIONS * RTSP/1.0\r\nCSeq: 1\r\n\r\n"},
+		{false, strings.Repeat("OPTIONS * RTSP/1.0\r\nCSeq: 1\r\n\r\n", 600)},
 		{false, "RTSP/1.0 200 OK\r\nCSeq: 1\r\n\r\n"},
 		{true, request("DESCRIBE", "")},
 		{true, request("SETUP", "/trackID=1", its, tcp)},

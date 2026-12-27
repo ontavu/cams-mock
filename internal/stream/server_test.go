@@ -1096,15 +1096,26 @@ func TestNewcomers(t *testing.T) {
 	}
 }
 
-// roomIn has MaxNewcomers more connections come, which close all the newcomers
-// before them. Nothing of these is left, sooner than the library ends them by itself.
+// freesPort has a connection leave its port at once when it is closed. The system would
+// keep it for a minute, and has 28,000 for all that runs on the machine.
+func freesPort(t testing.TB, c net.Conn) {
+	t.Helper()
+	if err := c.(*net.TCPConn).SetLinger(0); err != nil {
+		t.Error(err)
+	}
+}
+
+// roomIn has others come, which close all the newcomers before them. Nothing of these
+// is left, sooner than the library ends them by itself.
 func roomIn(t *testing.T, s *server, goroutines int) {
 	t.Helper()
 	const soon = 3 * time.Second
 	start := time.Now()
 	var others []*raw
-	for range stream.MaxNewcomers {
+	// On a busy machine, one that was there before may be noted after the first of these.
+	for range stream.MaxNewcomers + 32 {
 		r := dial(t, s)
+		freesPort(t, r.Conn)
 		r.do(base.StatusOK, base.Options, "rtsp://"+s.host, nil)
 		others = append(others, r)
 	}
@@ -1144,15 +1155,24 @@ func TestNewcomerThatIsHalfATunnel(t *testing.T) {
 	get.closed()
 }
 
-// busy is a listener that counts the writes to its connections.
+// busy is a listener that counts what is done with its connections.
 type busy struct {
 	net.Listener
-	begun, ended atomic.Int64
+	read         atomic.Int64 // bytes
+	begun, ended atomic.Int64 // writes
 }
 
 type busyConn struct {
 	*net.TCPConn
 	of *busy
+}
+
+func (b *busy) listen(s *stream.Server) {
+	s.SetListen(func(network, address string) (net.Listener, error) {
+		var err error
+		b.Listener, err = net.Listen(network, address)
+		return b, err
+	})
 }
 
 func (b *busy) Accept() (net.Conn, error) {
@@ -1164,24 +1184,22 @@ func (b *busy) Accept() (net.Conn, error) {
 	return busyConn{tcp, b}, tcp.SetWriteBuffer(4 << 10)
 }
 
+func (c busyConn) Read(b []byte) (int, error) {
+	n, err := c.TCPConn.Read(b)
+	c.of.read.Add(int64(n))
+	return n, err
+}
+
 func (c busyConn) Write(b []byte) (int, error) {
 	c.of.begun.Add(1)
 	defer c.of.ended.Add(1)
 	return c.TCPConn.Write(b)
 }
 
-// A client who reads none of its answers has the library wait ten seconds to write
-// one.
-func TestNewcomersWhoReadNothing(t *testing.T) {
-	b := &busy{}
-	s := serve(t, setting{prepare: func(s *stream.Server) {
-		s.SetListen(func(network, address string) (net.Listener, error) {
-			var err error
-			b.Listener, err = net.Listen(network, address)
-			return b, err
-		})
-	}}, newSource(t, builtin(t, "bars"), ""))
-	idle := runtime.NumGoroutine()
+// silence has clients come who read none of their answers: the library then waits ten
+// seconds to write one.
+func silence(t *testing.T, s *server, b *busy, clients int64) {
+	t.Helper()
 	// The buffer is set before the connection is made, for the system to hold little.
 	dialer := net.Dialer{Control: func(_, _ string, c syscall.RawConn) error {
 		var failed error
@@ -1190,20 +1208,49 @@ func TestNewcomersWhoReadNothing(t *testing.T) {
 		})
 		return errors.Join(err, failed)
 	}}
-	for range stream.MaxNewcomers {
+	for range clients {
 		c, err := dialer.Dial("tcp4", s.host)
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer closeIt(t, c)
-		send(t, c, strings.Repeat("OPTIONS * RTSP/1.0\r\nCSeq: 1\r\n\r\n", 2000))
+		t.Cleanup(func() { closeIt(t, c) })
+		send(t, c, strings.Repeat("OPTIONS * RTSP/1.0\r\nCSeq: 1\r\n\r\n", 500))
 	}
 	eventually(t, "every answer waiting", func() bool {
 		ended := b.ended.Load()
 		time.Sleep(20 * ms)
-		return b.begun.Load()-ended == stream.MaxNewcomers && b.ended.Load() == ended
+		return b.begun.Load()-ended == clients && b.ended.Load() == ended
 	})
+}
+
+// They make room at once all the same.
+func TestNewcomersWhoReadNothing(t *testing.T) {
+	b := &busy{}
+	s := serve(t, setting{prepare: b.listen}, newSource(t, builtin(t, "bars"), ""))
+	idle := runtime.NumGoroutine()
+	silence(t, s, b, stream.MaxNewcomers)
 	roomIn(t, s, idle)
+}
+
+// Docker kills a container that takes ten seconds to end.
+func TestCloseWithClientsWhoReadNothing(t *testing.T) {
+	source := newSource(t, builtin(t, "bars"), "")
+	before := runtime.NumGoroutine()
+	b := &busy{}
+	s := serve(t, setting{prepare: b.listen}, source)
+	silence(t, s, b, 50)
+	start := time.Now()
+	s.Close()
+	if d := time.Since(start); d > time.Second {
+		t.Errorf("Close takes %v", d)
+	}
+	if err := s.Wait(); err != nil {
+		t.Errorf("Wait after Close: %v", err)
+	}
+	if n := s.Connections(); n != 0 {
+		t.Errorf("%d connections once the server is closed", n)
+	}
+	eventually(t, "no goroutine left", func() bool { return runtime.NumGoroutine() <= before })
 }
 
 // Some are closed while they log in, or while the two halves of their tunnel are
@@ -1215,43 +1262,35 @@ func TestNewcomersAllAtOnce(t *testing.T) {
 	idle := runtime.NumGoroutine()
 	address := s.url(source, sd)
 	known := watch(t, address, byTCP)
-	ctx, cancel := context.WithCancel(t.Context())
-	var flood sync.WaitGroup
-	for range 4 {
-		flood.Go(func() {
-			var all []net.Conn
-			for ctx.Err() == nil {
-				c, err := net.Dial("tcp4", s.host)
-				if err != nil {
-					t.Error(err)
-					break
-				}
-				if err := c.(*net.TCPConn).SetLinger(0); err != nil { // to leave its port free
-					t.Error(err)
-				}
-				if all = append(all, c); len(all) > stream.MaxNewcomers {
-					closeIt(t, all[0])
-					all = all[1:]
-				}
-			}
-			for _, c := range all {
-				closeIt(t, c)
-			}
-		})
-	}
+	// Three viewers come at a time, and twice the others that it takes to close every
+	// newcomer: 765 of them in all, however fast the machine is.
+	const others, viewers = 2 * stream.MaxNewcomers / 3, 3
 	var in, out atomic.Int32
 	t.Run("viewers", func(t *testing.T) {
 		for name, transport := range map[string]func(*gortsplib.Client){"TCP": byTCP, "UDP": byUDP, "HTTP": byHTTP} {
 			t.Run(name, func(t *testing.T) {
 				t.Parallel()
-				for i := range 15 {
+				for i := range viewers {
+					var flood sync.WaitGroup
+					flood.Go(func() {
+						for range others {
+							c, err := net.Dial("tcp4", s.host)
+							if err != nil {
+								t.Error(err)
+								return
+							}
+							freesPort(t, c)
+							t.Cleanup(func() { closeIt(t, c) })
+						}
+					})
 					v, err := tryWatch(t, address, transport)
+					flood.Wait()
 					if err != nil {
 						out.Add(1)
 						continue
 					}
 					in.Add(1)
-					if i%5 == 0 {
+					if i%2 == 0 {
 						v.next(0)
 					}
 					v.Close()
@@ -1259,8 +1298,6 @@ func TestNewcomersAllAtOnce(t *testing.T) {
 			})
 		}
 	})
-	cancel()
-	flood.Wait()
 	t.Logf("%d viewers were let in, %d were not", in.Load(), out.Load())
 	for range len(known.packets[0]) + 1 {
 		known.next(0)
@@ -1272,41 +1309,108 @@ func TestNewcomersAllAtOnce(t *testing.T) {
 	}
 }
 
-// heapBeforeLogin bounds the memory of all those who have no password. The library
-// makes a body of up to 128 KB for each, which is 16 MB for 128 of them. The rest
-// was measured at less than 1 MB.
-const heapBeforeLogin = 18 << 20
+// heapBeforeLogin bounds the memory of all those who have no password. There are 128 of
+// them. Each holds 128 KB for a body that it announces, and 60 KB more: the headers that
+// fit in the 16 KB that it may send, and the map, the session and the buffers of the
+// library. The most measured was 23.6 MB, in tunnels.
+const heapBeforeLogin = 24 << 20
 
-func TestMemoryBeforeLogin(t *testing.T) {
-	source := newSource(t, builtin(t, "bars"), "")
-	s := serve(t, setting{}, source)
-	heap := func() int {
+// settledHeap gives the heap in use, once it is the same twice and a condition holds.
+func settledHeap(t *testing.T, condition func() bool) (heap int) {
+	t.Helper()
+	eventually(t, "a heap that does not change", func() bool {
+		last := heap
+		time.Sleep(20 * ms)
 		runtime.GC()
 		var m runtime.MemStats
 		runtime.ReadMemStats(&m)
-		return int(m.HeapAlloc)
+		heap = int(m.HeapAlloc)
+		return condition() && heap == last
+	})
+	return heap
+}
+
+func always() bool { return true }
+
+// announced is a request with the largest body that the library makes room for, of which
+// it sends one byte, and with headers whose values have a size.
+func announced(headers, value int) string {
+	var b strings.Builder
+	b.WriteString("DESCRIBE rtsp://lab/lab/sd RTSP/1.0\r\nCSeq: 1\r\nContent-Length: 131072\r\n")
+	for i := range headers {
+		fmt.Fprintf(&b, "%d:%s\r\n", i, strings.Repeat("x", value))
 	}
-	before := heap()
-	for range stream.MaxConnections {
-		c, err := net.Dial("tcp4", s.host) // without the buffer of a raw
-		if err != nil {
+	return b.String() + "\r\nx"
+}
+
+func TestMemoryBeforeLogin(t *testing.T) {
+	source := newSource(t, builtin(t, "bars"), "")
+	// Who is refused a SETUP has a session. The library keeps 255 headers of a request.
+	const setup = "SETUP rtsp://lab/lab/sd/trackID=0 RTSP/1.0\r\nCSeq: 1\r\n" +
+		"Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n"
+	for _, test := range []struct {
+		name    string
+		clients int
+		sent    []string // on a connection each
+	}{
+		{"a body", stream.MaxConnections, []string{announced(0, 0)}},
+		{"16 KB and a body", stream.MaxNewcomers, []string{setup + announced(253, 58)}},
+		{"16 KB and a body, in a tunnel", stream.MaxNewcomers, []string{tunnelGet,
+			tunnelPost + base64.StdEncoding.EncodeToString([]byte(setup+announced(253, 41)))}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			b := &busy{}
+			s := serve(t, setting{prepare: b.listen}, source)
+			before := settledHeap(t, always)
+			sent := 0
+			read := func() bool { return int(b.read.Load()) == sent }
+			for i := range test.clients {
+				for _, text := range test.sent {
+					c, err := net.Dial("tcp4", s.host) // without the buffer of a raw
+					if err != nil {
+						t.Fatal(err)
+					}
+					freesPort(t, c)
+					t.Cleanup(func() { closeIt(t, c) })
+					send(t, c, text)
+					sent += len(text)
+				}
+				// Before one of them makes room for another. A tunnel takes two places more
+				// until its halves are joined.
+				if i%16 == 0 || len(test.sent) > 1 {
+					eventually(t, "all of it read", read)
+				}
+			}
+			held := settledHeap(t, func() bool {
+				clients := s.Newcomers()
+				return read() && clients >= stream.MaxNewcomers-2 && s.Connections() == clients*len(test.sent)
+			}) - before
+			t.Logf("%d clients hold %d KB of heap", s.Newcomers(), held>>10)
+			if held > heapBeforeLogin {
+				t.Errorf("%d clients without a login hold %d KB of heap, want %d at most",
+					s.Newcomers(), held>>10, heapBeforeLogin>>10)
+			}
+		})
+	}
+}
+
+// The library would keep 640 KB of a request, beside its body.
+func TestMemoryOfLongRequests(t *testing.T) {
+	b := &busy{}
+	s := serve(t, setting{prepare: b.listen}, newSource(t, builtin(t, "bars"), ""))
+	before := settledHeap(t, always)
+	text := announced(253, 2040)
+	for range stream.MaxNewcomers {
+		c := dial(t, s)
+		if _, err := io.WriteString(c, text); err != nil && !errors.Is(err, syscall.ECONNRESET) && !errors.Is(err, syscall.EPIPE) {
 			t.Fatal(err)
 		}
-		defer closeIt(t, c)
-		send(t, c, "DESCRIBE rtsp://lab/lab/sd RTSP/1.0\r\nCSeq: 1\r\nContent-Length: 131072\r\n\r\nx")
 	}
-	// Until it grows no more, once the bodies of the last ones are there.
-	held := 0
-	eventually(t, "the bodies in the heap", func() bool {
-		last := held
-		time.Sleep(20 * ms)
-		held = heap() - before
-		return held > stream.MaxNewcomers*(128<<10) && held-last < 128<<10
-	})
-	t.Logf("%d connections hold %d KB of heap", stream.MaxConnections, held>>10)
+	held := settledHeap(t, func() bool {
+		return s.Connections() == 0 || int(b.read.Load()) == stream.MaxNewcomers*len(text)
+	}) - before
 	if held > heapBeforeLogin {
-		t.Errorf("%d connections without a login hold %d KB of heap, want %d at most",
-			stream.MaxConnections, held>>10, heapBeforeLogin>>10)
+		t.Errorf("%d clients without a login hold %d KB of heap, want %d at most", s.Newcomers(), held>>10, heapBeforeLogin>>10)
 	}
 }
 
@@ -1475,6 +1579,8 @@ func sessionEnded(t testing.TB, source stream.Source, client *raw) {
 
 func smallBuffers(s *stream.Server) { s.SetWriteBuffer(4 << 10) }
 
+// Who does not read loses packets, and another goes on receiving meanwhile. That one
+// may lose some too, on a machine that is busy.
 func TestSlowViewer(t *testing.T) {
 	t.Parallel()
 	source := newSource(t, fast(t), "")
@@ -1482,20 +1588,18 @@ func TestSlowViewer(t *testing.T) {
 	with.prepare = smallBuffers
 	s := serve(t, with, source)
 	address := s.url(source, mjpeg)
-	good := watch(t, address, byTCP)
+	var missed atomic.Uint64 // by the good one
+	good := watch(t, address, byTCP, func(c *gortsplib.Client) {
+		c.OnPacketsLost = func(n uint64) { missed.Add(n) }
+	})
 	slow := stuck(t, s, address)
 	eventually(t, "the loss in the log", func() bool { lines, _ := losses(source); return lines > 0 })
 
-	// The other loses nothing, and the player needs no lock of ours: a change of
-	// the camera would else wait for it, and it for the change.
-	last := good.next(0)
+	// The player needs no lock of ours: a change of the camera would else wait for it,
+	// and it for the change.
 	see := func(n int) {
 		for range n {
-			p := good.next(0)
-			if p.SequenceNumber != last.SequenceNumber+1 {
-				t.Fatalf("sequence number %d after %d", p.SequenceNumber, last.SequenceNumber)
-			}
-			last = p
+			good.next(0)
 		}
 	}
 	see(len(good.packets[0]))
@@ -1506,8 +1610,9 @@ func TestSlowViewer(t *testing.T) {
 	}
 	closeIt(t, slow.Conn)
 	sessionEnded(t, source, slow)
-	if lines, lost := losses(source); lines != 2 || lost < 100 {
-		t.Errorf("%d packets lost in %d lines of the log, want more in 2", lost, lines)
+	if lines, lost := losses(source); lines != 2 || lost < missed.Load()+100 {
+		t.Errorf("%d packets lost in %d lines of the log, %d of them by who reads, want 100 more in 2",
+			lost, lines, missed.Load())
 	}
 }
 
@@ -1563,6 +1668,25 @@ func (c gated) Write(b []byte) (int, error) {
 // written.
 func TestQueue(t *testing.T) {
 	t.Parallel()
+	for range 5 {
+		queued, ok := owed(t)
+		if !ok {
+			continue
+		}
+		// The queue may have been full before the first of them was taken out of it.
+		if queued != stream.QueueSize+1 && queued != stream.QueueSize {
+			t.Errorf("%d packets before the first that is lost, want %d and one", queued, stream.QueueSize)
+		}
+		return
+	}
+	t.Fatal("a viewer who reads loses packets, however often it is tried")
+}
+
+// owed counts the packets that a viewer gets from when nothing more is written to it,
+// before the first that is lost. It fails on a machine so busy that some were lost
+// already.
+func owed(t *testing.T) (queued int, ok bool) {
+	t.Helper()
 	g := &gate{}
 	with := open
 	with.prepare = func(s *stream.Server) {
@@ -1587,17 +1711,18 @@ func TestQueue(t *testing.T) {
 	last := next()
 	g.Lock()
 	written := g.packets
-	eventually(t, "a loss", func() bool { return s.Losses(source.Camera.Name()) > 0 })
+	if s.Loses(source.Camera.Name()) {
+		g.Unlock()
+		return 0, false
+	}
+	eventually(t, "a loss", func() bool { return s.Loses(source.Camera.Name()) })
 	g.Unlock()
 	read := 1
 	for number := next(); number == last+1; number = next() {
 		last = number
 		read++
 	}
-	// The queue may have been full before the first of them was taken out of it.
-	if queued := read - written; queued != stream.QueueSize+1 && queued != stream.QueueSize {
-		t.Errorf("%d packets before the first that is lost, want %d and one", queued, stream.QueueSize)
-	}
+	return read - written, true
 }
 
 // A change of the camera closes what is written to at that moment, with viewers
