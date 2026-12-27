@@ -52,6 +52,7 @@ const (
 	ErrInterface      = utils.ConstError("bad --interface")
 	ErrTimezone       = utils.ConstError("bad --timezone")
 	ErrNoPassword     = utils.ConstError("no password")
+	ErrUnusedPassword = utils.ConstError("a password for no login")
 )
 
 // The environment gives the login.
@@ -148,11 +149,15 @@ func Load(opts Options, getenv func(string) string) (*Config, error) {
 	if cfg.User == "" {
 		cfg.User = defaultUser
 	}
-	if cfg.Password == "" {
-		if !cfg.InsecureNoAuth {
-			return nil, fmt.Errorf("%w: set %s, or give --insecure-no-auth", ErrNoPassword, passwordVariable)
-		}
+	switch {
+	case cfg.Password == "" && !cfg.InsecureNoAuth:
+		return nil, fmt.Errorf("%w: set %s, or give --insecure-no-auth", ErrNoPassword, passwordVariable)
+	case cfg.Password == "":
 		return cfg, nil // nobody logs in
+	case cfg.InsecureNoAuth:
+		// Whoever set it counts on a login, and there would be none.
+		return nil, fmt.Errorf("%w: --insecure-no-auth and %s contradict each other: unset the variable, or leave the flag out",
+			ErrUnusedPassword, passwordVariable)
 	}
 	// Every camera would refuse it, and the first one be named, which has nothing to do with it.
 	if err := (camera.User{Name: cfg.User, Password: cfg.Password, Level: camera.LevelAdministrator}).Check(); err != nil {

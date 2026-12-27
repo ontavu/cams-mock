@@ -126,8 +126,10 @@ func TestServeCredentials(t *testing.T) {
 			`CAMS_ONVIF_USER: bad setting: user "a\tb": want a name in UTF-8, without control characters` + "\n"},
 		{"a password too long", "", long, []string{"serve", "--camera", "a"}, utils.ExitUsage,
 			`CAMS_ONVIF_PASSWORD: the password is too long: user "admin": want at most 128 characters` + "\n"},
-		{"a password too long, that is not asked for", "", long, []string{"serve", "--camera", "a", "--insecure-no-auth"}, utils.ExitUsage,
-			"CAMS_ONVIF_PASSWORD: the password is too long: "},
+		// Were it taken, the clip would end it all the same, with 1.
+		{"a password that is not asked for", "", "s3cr3t", []string{"serve", "--camera", "a,clip=bras", "--insecure-no-auth"}, utils.ExitUsage,
+			"a password for no login: --insecure-no-auth and CAMS_ONVIF_PASSWORD contradict each other: " +
+				"unset the variable, or leave the flag out\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("CAMS_ONVIF_USER", tc.user)
@@ -147,7 +149,8 @@ func TestServeCredentials(t *testing.T) {
 // TestProcess sees that.
 func TestHelp(t *testing.T) {
 	const login = "The login of the cameras is read from the environment: the name of their user from CAMS_ONVIF_USER, " +
-		"admin without it, and the password from CAMS_ONVIF_PASSWORD, which is needed unless --insecure-no-auth is given."
+		"admin without it, and the password from CAMS_ONVIF_PASSWORD, which is needed unless --insecure-no-auth is given, " +
+		"and refused beside it."
 	if _, printed, _ := runArgs(t, "serve", "--help"); !strings.Contains(printed, login) {
 		t.Errorf("serve --help does not say %q:\n%s", login, printed)
 	}

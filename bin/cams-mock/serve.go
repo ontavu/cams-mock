@@ -35,7 +35,7 @@ func newServeCommand() *cobra.Command {
 			"Once they can all be reached, it prints a line for each, in the order of their ports: its name, its UUID, " +
 			"its address for ONVIF, and that of the stream of its first profile. The log is on the standard error.\n\n" +
 			"The login of the cameras is read from the environment: the name of their user from CAMS_ONVIF_USER, admin without it, " +
-			"and the password from CAMS_ONVIF_PASSWORD, which is needed unless --insecure-no-auth is given.\n\n" + exitStatus,
+			"and the password from CAMS_ONVIF_PASSWORD, which is needed unless --insecure-no-auth is given, and refused beside it.\n\n" + exitStatus,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			// A configuration refused is a usage error: the flags and what

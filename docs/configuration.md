@@ -197,8 +197,9 @@ variable, and does not show the password.
 ## Without a login
 
 `--insecure-no-auth` has every camera accept any request, ONVIF and RTSP alike, from
-whoever can reach it, and no password is needed; the log warns of it. Nothing else turns the
-login off: without the flag, `serve` refuses to start without `CAMS_ONVIF_PASSWORD`.
+whoever can reach it; the log warns of it. Leave `CAMS_ONVIF_PASSWORD` unset then: `serve`
+refuses the two together. Nothing else turns the login off: without the flag, `serve` refuses to
+start without that password.
 
 ## Exit status
 

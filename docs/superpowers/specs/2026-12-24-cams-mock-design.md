@@ -85,7 +85,7 @@ cams-mock serve --interface eth0 --timezone Europe/Paris \
 | `--rtp-port N` | RTP, an even number, for all cameras; RTCP is the next one. | 8000 |
 | `--timezone ZONE` | The zone of every camera, and of the policies' hours. | UTC |
 | `--config FILE` | The JSON file described below. | none |
-| `--insecure-no-auth` | Accept any request without a credential. | off |
+| `--insecure-no-auth` | Accept any request without a credential; refused beside `CAMS_ONVIF_PASSWORD`. | off |
 | `--debug` | Have the log tell of each request that is refused, and why. | off |
 
 * **The credentials** are `CAMS_ONVIF_USER` (default `admin`) and `CAMS_ONVIF_PASSWORD`,

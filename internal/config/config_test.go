@@ -347,6 +347,10 @@ func faultyRows() []faulty {
 		{name: "an empty password", opts: options("a"),
 			env:  map[string]string{"CAMS_ONVIF_PASSWORD": ""},
 			want: config.ErrNoPassword},
+		{name: "a password, and no login", want: config.ErrUnusedPassword,
+			opts: with(func(o *config.Options) { o.InsecureNoAuth = true }),
+			says: []string{"--insecure-no-auth and CAMS_ONVIF_PASSWORD contradict each other",
+				"unset the variable, or leave the flag out"}},
 	}
 }
 
@@ -393,7 +397,7 @@ func TestPasswordInNoError(t *testing.T) {
 			opts.File = writeFile(t, tc.file)
 		}
 		getenv := env(map[string]string{"CAMS_ONVIF_USER": "admin", "CAMS_ONVIF_PASSWORD": password})
-		// The rows about the password itself are accepted with one.
+		// The rows that lack the password are accepted with it.
 		if _, err := config.Load(opts, getenv); err != nil && strings.Contains(err.Error(), password) {
 			t.Errorf("%.100s: the password is in %q", tc.name, err)
 		}
@@ -648,8 +652,11 @@ func TestCredentials(t *testing.T) {
 			map[string]string{"CAMS_ONVIF_USER": "lab", "CAMS_ONVIF_PASSWORD": password},
 			"lab", password},
 		{"no password asked for", true, nil, "admin", ""},
-		{"a password all the same", true,
-			map[string]string{"CAMS_ONVIF_PASSWORD": password}, "admin", password},
+		{"an empty password, and none asked for", true,
+			map[string]string{"CAMS_ONVIF_PASSWORD": ""}, "admin", ""},
+		// It is no secret, and says nothing of a login.
+		{"a user, and no password asked for", true,
+			map[string]string{"CAMS_ONVIF_USER": "lab"}, "lab", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			opts := options("a")
