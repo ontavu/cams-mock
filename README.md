@@ -93,9 +93,10 @@ camera claims it:
 - the system's logs, backups and firmware upgrades;
 - HTTPS, which `SetNetworkProtocols` refuses to turn on.
 
-Two have another answer:
+Three have another answer:
 
 - streaming by multicast: `GetStreamUri` answers `ter:InvalidStreamSetup`;
+- streaming sound alone, which ONVIF would allow: `GetStreamUri` answers `ter:IncompleteConfiguration`;
 - WS-Eventing: its `Subscribe` is answered `ter:UnknownAction`. For events, use a pull point or
   the `Subscribe` of WS-BaseNotification.
 

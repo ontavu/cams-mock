@@ -140,6 +140,31 @@ func TestProfile(t *testing.T) {
 	}
 }
 
+func TestPlays(t *testing.T) {
+	both := camera.Profile{VideoSource: "v", VideoEncoder: "ve", AudioSource: "a", AudioEncoder: "ae", Metadata: "m"}
+	for _, tc := range []struct {
+		name            string
+		lacks           func(*camera.Profile)
+		pictures, sound bool
+	}{
+		{"all", func(*camera.Profile) {}, true, true},
+		{"no video source", func(p *camera.Profile) { p.VideoSource = "" }, false, false},
+		{"no video encoder", func(p *camera.Profile) { p.VideoEncoder = "" }, false, false},
+		{"no audio source", func(p *camera.Profile) { p.AudioSource = "" }, true, false},
+		{"no audio encoder", func(p *camera.Profile) { p.AudioEncoder = "" }, true, false},
+		{"no metadata", func(p *camera.Profile) { p.Metadata = "" }, true, true},
+		{"nothing", func(p *camera.Profile) { *p = camera.Profile{} }, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := both
+			tc.lacks(&p)
+			if pictures, sound := p.Plays(); pictures != tc.pictures || sound != tc.sound {
+				t.Errorf("Plays() = %t, %t, want %t, %t", pictures, sound, tc.pictures, tc.sound)
+			}
+		})
+	}
+}
+
 func TestCreateProfile(t *testing.T) {
 	c := newCamera(t, withAudio)
 	seen := watch(c)

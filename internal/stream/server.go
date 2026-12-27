@@ -360,17 +360,20 @@ func (s *Server) open(src *source, profile string) (*stream, base.StatusCode) {
 	return st, base.StatusOK
 }
 
-// feed tells what a profile plays: no video when there is no such profile, or
-// when it has no video encoder. The metadata are the token of their configuration,
-// empty without one.
+// feed tells what a profile plays: no video when there is no such profile, or when it has
+// no pictures. The metadata are the token of their configuration, empty without one.
 func (src *source) feed(profile string) (video *media.Track, sound bool, metadata string) {
 	p, err := src.Camera.Profile(profile)
 	if err != nil { // there is no such profile
 		return nil, false, ""
 	}
+	pictures, sound := p.Plays()
+	if !pictures {
+		return nil, false, ""
+	}
 	for _, encoder := range src.Camera.VideoEncoders() {
 		if encoder.Token == p.VideoEncoder {
-			return variant(src.Clip, encoder.Mode), p.AudioEncoder != "", p.Metadata
+			return variant(src.Clip, encoder.Mode), sound, p.Metadata
 		}
 	}
 	return nil, false, ""

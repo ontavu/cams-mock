@@ -1980,6 +1980,28 @@ func TestChangeEndsTheSessions(t *testing.T) {
 	eventually(t, "the sessions ended", func() bool { its, all := s.Sessions(name); return its == 0 && all == 1 })
 }
 
+// A profile that loses its pictures, by their source or by their encoder, lets its viewers go.
+// It has no stream then, though it has sound, until it has both again.
+func TestProfileWithoutPictures(t *testing.T) {
+	t.Parallel()
+	source := newSource(t, builtin(t, "test"), media.PCMU)
+	s := serve(t, open, source)
+	address := s.url(source, sd)
+	for slot, config := range map[camera.Slot]string{camera.SlotVideoSource: "video-source", camera.SlotVideoEncoder: "video-encoder-2"} {
+		v := watch(t, address, byTCP)
+		v.next(0)
+		if err := source.Camera.Detach(sd, slot); err != nil {
+			t.Fatal(err)
+		}
+		v.ended()
+		dial(t, s).do(base.StatusNotFound, base.Describe, address, nil)
+		if err := source.Camera.Attach(sd, slot, config); err != nil {
+			t.Fatal(err)
+		}
+		watch(t, address, byTCP).next(0)
+	}
+}
+
 // The library stops the process when the second SETUP of a session is answered
 // with another stream than the first.
 func TestChangeBetweenTwoSetups(t *testing.T) {

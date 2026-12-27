@@ -84,6 +84,14 @@ type Profile struct {
 	VideoSource, VideoEncoder, AudioSource, AudioEncoder, Metadata string
 }
 
+// Plays tells what is in the stream of a profile: the pictures of a source that has its
+// encoder, and beside them the sound of one that has its own. A profile without pictures has
+// no stream, though ONVIF Media section 5.15.1 would have one of sound alone.
+func (p Profile) Plays() (pictures, sound bool) {
+	pictures = p.VideoSource != "" && p.VideoEncoder != ""
+	return pictures, pictures && p.AudioSource != "" && p.AudioEncoder != ""
+}
+
 // SourceConfig is how the pictures or the sound of a source are taken: whole.
 type SourceConfig struct {
 	Token, Name   string

@@ -56,11 +56,9 @@ func (s *service) getStreamURI(e *etree.Element) (any, error) {
 		return nil, soap.Invalid("ter:InvalidStreamSetup",
 			"%.64q over %.64q: want %s over UDP, RTSP or HTTP", stream, protocol, unicast)
 	}
-	pictures := profile.VideoSource != "" && profile.VideoEncoder != ""
-	sound := profile.AudioSource != "" && profile.AudioEncoder != ""
-	if !pictures && !sound {
+	if pictures, _ := profile.Plays(); !pictures {
 		return nil, &soap.Fault{Receiver: true, Subcodes: []string{"ter:Action", "ter:IncompleteConfiguration"},
-			Reason: "the profile has no source with its encoder, of pictures or of sound"}
+			Reason: "the profile has no pictures: it lacks a video source or a video encoder, and sound alone is not streamed"}
 	}
 	type uri struct {
 		Address             string `xml:"tt:Uri"`

@@ -51,7 +51,7 @@ func TestStreamURI(t *testing.T) {
 		l.refuses(t, streamURI(setup[0], setup[1], "mine"), badSetup)
 	}
 
-	// A source and its encoder make a stream, of pictures or of sound, and nothing less.
+	// A video source and a video encoder make a stream, and nothing less: not sound alone.
 	add := func(kind, token string) {
 		t.Helper()
 		l.accepts(t, element("Add"+kind+"Configuration", "ProfileToken", "mine", "ConfigurationToken", token))
@@ -76,10 +76,10 @@ func TestStreamURI(t *testing.T) {
 	remove("VideoSource")
 	none()
 	add("AudioSource", "audio-source")
+	none()
+	add("VideoSource", "video-source")
 	at("mine", "UDP", "rtsp://[2001:db8::7]:8554/lab-1/mine")
 	remove("VideoEncoder")
-	at("mine", "UDP", "rtsp://[2001:db8::7]:8554/lab-1/mine")
-	remove("AudioEncoder")
 	none()
 }
 

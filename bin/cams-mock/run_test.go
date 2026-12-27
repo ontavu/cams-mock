@@ -38,7 +38,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/beevik/etree"
 	"github.com/bluenviron/gortsplib/v5"
+	"github.com/bluenviron/gortsplib/v5/pkg/base"
+	"github.com/bluenviron/gortsplib/v5/pkg/liberrors"
 	"github.com/ontavu/cams-go-utils/utils"
 	"github.com/ontavu/cams-mock/internal/config"
 	"github.com/ontavu/onvif/v2/device"
@@ -164,6 +167,86 @@ func TestNoAuth(t *testing.T) {
 		t.Errorf("the answer is %v, %v", reply, err)
 	}
 	view(t, streamURL(cfg, "front", "main")).next(t)
+}
+
+// A profile has an address exactly when there is a stream there: the pictures of a source that
+// has its encoder, and with them the sound of one that has its own. ONVIF would have sound alone
+// too: README.md says that it is not there.
+func TestWhatAProfilePlays(t *testing.T) {
+	cfg := withoutLogin(t, "", "front,audio=pcmu")
+	start(t, cfg)
+	service := fmt.Sprintf("http://127.0.0.1:%d/onvif/media_service", cfg.Cameras[0].HTTPPort)
+	address := streamURL(cfg, "front", "mine")
+	ask := newCaller(t)
+	asks := func(operation, rest string) *etree.Element {
+		t.Helper()
+		return ask.ask(t, service, "<trt:"+operation+"><trt:ProfileToken>mine</trt:ProfileToken>"+rest+"</trt:"+operation+">")
+	}
+	told := func() string { // what GetStreamUri says
+		t.Helper()
+		reply := asks("GetStreamUri", "<trt:StreamSetup><tt:Stream>RTP-Unicast</tt:Stream><tt:Transport><tt:Protocol>RTSP</tt:Protocol></tt:Transport></trt:StreamSetup>")
+		if given := reply.FindElement("MediaUri/Uri"); given != nil && given.Text() == address {
+			return "an address"
+		}
+		if reason := reply.FindElement("Reason/Text"); reason != nil && strings.Contains(reason.Text(), "pictures") {
+			return strings.Join(subcodes(reply), " ")
+		}
+		return textOf(t, reply)
+	}
+	described := func() string { // the tracks that DESCRIBE gives, or its status
+		t.Helper()
+		u, err := base.ParseURL(address)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := &gortsplib.Client{Scheme: u.Scheme, Host: u.Host}
+		if err := c.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		stream, _, err := c.Describe(u)
+		var bad liberrors.ErrClientBadStatusCode
+		if errors.As(err, &bad) {
+			return strconv.Itoa(int(bad.Code))
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		var tracks []string
+		for _, m := range stream.Medias {
+			tracks = append(tracks, string(m.Type))
+		}
+		return strings.Join(tracks, " ")
+	}
+
+	parts := []struct{ kind, token string }{{"VideoSource", "video-source"}, {"VideoEncoder", "video-encoder-1"},
+		{"AudioSource", "audio-source"}, {"AudioEncoder", "audio-encoder"}}
+	for has := range 1 << len(parts) {
+		name := "nothing"
+		for i, part := range parts {
+			if has>>i&1 == 1 {
+				name += "+" + part.kind
+			}
+		}
+		t.Run(name, func(t *testing.T) {
+			ask.ask(t, service, "<trt:CreateProfile><trt:Name>Mine</trt:Name><trt:Token>mine</trt:Token></trt:CreateProfile>")
+			for i, part := range parts {
+				if has>>i&1 == 1 {
+					asks("Add"+part.kind+"Configuration", "<trt:ConfigurationToken>"+part.token+"</trt:ConfigurationToken>")
+				}
+			}
+			uri, tracks := "ter:Action ter:IncompleteConfiguration", "404"
+			if has&3 == 3 {
+				uri, tracks = "an address", "video"
+				if has>>2 == 3 {
+					tracks = "video audio"
+				}
+			}
+			is(t, told(), uri)
+			is(t, described(), tracks)
+			asks("DeleteProfile", "")
+		})
+	}
 }
 
 // writer is where run writes, for a test that looks at each time that it does.
