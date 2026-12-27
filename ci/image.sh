@@ -38,6 +38,7 @@ for tool in docker curl jq tar; do
 done
 docker version >/dev/null || die "there is no Docker daemon to talk to"
 [ -f Dockerfile ] || die "there is no Dockerfile"
+[ -w . ] || die "$PWD cannot be written to, and docker build leaves the id of the image there"
 
 # One name, for one container at a time: what is removed on the way out is no other.
 readonly name="cams-mock-image-$$-$RANDOM"

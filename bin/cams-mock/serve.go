@@ -58,7 +58,7 @@ func newServeCommand() *cobra.Command {
 	flags.StringVar(&opts.Interface, "interface", "lo", "the interface `NAME` to serve and announce on")
 	flags.StringVar(&opts.Advertise, "advertise", "",
 		"the `HOST` written in every address the cameras give; "+
-			"the interface's first address, IPv4 first, by default")
+			"by default, the address of the interface, IPv4 first")
 	flags.IntVar(&opts.HTTPPort, "http-port", 8081,
 		"the first camera's ONVIF port `N`; the others follow, in order")
 	flags.IntVar(&opts.RTSPPort, "rtsp-port", 8554, "the RTSP port `N`, for all cameras")

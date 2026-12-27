@@ -33,5 +33,12 @@ func (l *Limits) Count() (open, waiting int) {
 	return l.open, len(l.waiting)
 }
 
+// Newcomers is how many connections have no place yet, and are not in the queue of a port.
+func (l *Limits) Newcomers() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.newcomers)
+}
+
 // Protocols is what a server speaks.
 func (s *Server) Protocols() *http.Protocols { return s.http.Protocols }

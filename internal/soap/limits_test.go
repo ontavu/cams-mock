@@ -893,6 +893,8 @@ func TestWriting_NeverRead(t *testing.T) {
 		"what is done after":            {request: sent(request("Get", 0)), reply: done{}, then: true},
 		"what is done after a long one": {request: sent(request("Get", 0)), reply: long, then: true},
 
+		// Apart from the others: the gofmt of Go 1.26 and that of 1.27, which the CI both has,
+		// do not align them alike with this one beside them.
 		"a long reply, and a long wait before it": {request: sent(request("Get", 0)), reply: long, then: true, after: 5 * time.Minute},
 
 		"a failure":      {request: sent(request("Get", 0))},

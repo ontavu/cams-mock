@@ -10,8 +10,8 @@ It is one JSON object, of at most 1 MiB, with any of `cameras`, `policies` and `
 
 - A field that is not described here is an error. So is a key given twice in one object,
   letter case aside: `name` and `Name` are one key.
-- All of it is checked before anything listens: `serve` says what is wrong, and ends with a
-  status that is not 0.
+- All of it is checked before anything listens: `serve` says what is wrong, and ends with
+  [status](#exit-status) 1 or 2.
 - The paths of clips are relative to the directory that `serve` runs in, not to that of the
   file.
 - With the image, mount the file and the clips in the container. The program runs as user
@@ -166,11 +166,25 @@ A policy has at most 32 activities, and an activity 64 windows. Over a whole pol
 3600 activities come an hour, and 32 are under way at once, counting each at its busiest
 window and its longest `lasts`.
 
+## The login
+
+A `CAMS_ONVIF_USER` longer than 64 characters, that is not in UTF-8 or that has control
+characters is refused, and so is a `CAMS_ONVIF_PASSWORD` longer than 128. The error names the
+variable, and does not show the password.
+
 ## Without a login
 
 `--insecure-no-auth` has every camera accept any request, ONVIF and RTSP alike, from
 whoever can reach it, and no password is needed; the log warns of it. Nothing else turns the
 login off: without the flag, `serve` refuses to start without `CAMS_ONVIF_PASSWORD`.
+
+## Exit status
+
+| Status | When `serve` ends |
+|---|---|
+| 0 | once it is told to stop, by `SIGTERM` or `SIGINT` |
+| 1 | for a clip, a policy, a profile or an interface that is not there or cannot be used, a port that is taken, or a server that fails |
+| 2 | when the flags, the file that they name or the login of the environment are refused |
 
 ## https
 

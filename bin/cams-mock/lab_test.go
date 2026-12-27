@@ -343,7 +343,7 @@ func login(t testing.TB, address, password string) (client, error) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	transport := &http.Transport{MaxConnsPerHost: 4}
+	transport := new(http.Transport)
 	t.Cleanup(transport.CloseIdleConnections)
 	calls, err := networking.NewClient(networking.ClientInfo{Xaddr: at.Host}, &http.Client{Transport: transport, Timeout: patience})
 	if err != nil {

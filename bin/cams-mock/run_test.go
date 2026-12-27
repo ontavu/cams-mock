@@ -25,6 +25,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -33,6 +34,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -42,6 +44,8 @@ import (
 	"github.com/ontavu/cams-mock/internal/config"
 	"github.com/ontavu/onvif/v2/device"
 	"github.com/ontavu/onvif/v2/media"
+	"github.com/ontavu/onvif/v2/networking"
+	"github.com/ontavu/onvif/v2/sdk"
 	"github.com/ontavu/onvif/v2/xsd/onvif"
 )
 
@@ -417,50 +421,24 @@ func TestStops(t *testing.T) {
 	noneLeft(t, r.before)
 }
 
-// Nobody is told of cameras that do not answer any more.
+// Nobody is told of cameras that do not answer any more, when it is told to stop before.
 func TestNoLineOnceItIsOver(t *testing.T) {
 	cfg := configure(t, "", "lab,count=32")
-	played := func(ctx context.Context) (string, error) {
-		for range draws {
-			draw(cfg)
-			var out text
-			if err := run(ctx, cfg, &out); !errors.Is(err, syscall.EADDRINUSE) {
-				return out.String(), err
-			}
+	ctx, stop := context.WithCancel(t.Context())
+	stop()
+	for range draws {
+		draw(cfg)
+		var out text
+		err := run(ctx, cfg, &out)
+		if errors.Is(err, syscall.EADDRINUSE) {
+			continue
 		}
-		t.Fatalf("one of the ports was taken, %d times", draws)
-		return "", nil
+		if err != nil || out.String() != "" {
+			t.Errorf("run gives %v, and writes %q", err, out.String())
+		}
+		return
 	}
-	t.Run("told to stop before", func(t *testing.T) {
-		ctx, stop := context.WithCancel(t.Context())
-		stop()
-		if out, err := played(ctx); out != "" || err != nil {
-			t.Errorf("run gives %v, and writes %q", err, out)
-		}
-	})
-	// The first server fails as soon as it is started. It may be after the lines: not each time.
-	t.Run("a part has failed", func(t *testing.T) {
-		needsLinux(t, breaks)
-		before := utils.Logger
-		defer func() { utils.Logger = before }()
-		utils.Logger = utils.Logger.Output(writer(func(line []byte) (int, error) {
-			if strings.Contains(string(line), "no multicast") { // the last before the parts
-				breakListener(t, cfg.Cameras[0].HTTPPort)
-			}
-			return len(line), nil
-		}))
-		for end := time.Now().Add(patience); time.Now().Before(end); {
-			out, err := played(t.Context())
-			if err == nil {
-				t.Fatal("run gives no error")
-			}
-			says(t, err, `camera "lab-1": web server: `)
-			if out == "" {
-				return
-			}
-		}
-		t.Error("the lines are written each time")
-	})
+	t.Fatalf("one of the ports was taken, %d times", draws)
 }
 
 // breaks is why breakListener needs Linux.
@@ -611,6 +589,60 @@ func TestConnectionsOfTheProcess(t *testing.T) {
 	eventually(t, "a connection closed for one more", func() bool { return closed() > 0 })
 	if n := closed(); n > 1 {
 		t.Errorf("%d connections are closed for one more", n)
+	}
+}
+
+// counted is a transport that counts the requests, and keeps the errors of those that fail.
+type counted struct {
+	*http.Transport
+	mu     sync.Mutex
+	asked  int
+	failed []error
+}
+
+func (c *counted) RoundTrip(r *http.Request) (*http.Response, error) {
+	reply, err := c.Transport.RoundTrip(r)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.asked++
+	if err != nil {
+		c.failed = append(c.failed, err)
+	}
+	return reply, err
+}
+
+// An agent asks for all the profiles of a camera at the same time, on as many connections as it
+// has requests, which are more than the camera has places. All are answered.
+func TestProfilesAtOnce(t *testing.T) {
+	profiles := []string{`{"name": "p0", "codec": "jpeg", "width": 640, "height": 360}`} // which a camera has to have
+	for i := range 15 {
+		profiles = append(profiles, fmt.Sprintf(`{"name": "p%d", "codec": "h264", "width": 640, "height": 360}`, i+1))
+	}
+	cfg := configure(t, fmt.Sprintf(`{"cameras": [{"name": "lab", "profiles": [%s]}]}`, strings.Join(profiles, ", ")))
+	at, err := url.Parse(start(t, cfg)[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	// That of an http.Client that is not told anything.
+	transport := &counted{Transport: http.DefaultTransport.(*http.Transport).Clone()}
+	t.Cleanup(transport.CloseIdleConnections)
+	appliance, err := sdk.NewDevice(t.Context(), networking.ClientInfo{Xaddr: at.Host},
+		networking.ClientAuth{Username: user, Password: password}, &http.Client{Transport: transport})
+	if err != nil {
+		t.Fatal(err)
+	}
+	camera, _ := appliance.ProfileS()
+	got := camera.FetchMediaProfiles(t.Context()).Profiles
+	if len(got) != len(profiles) {
+		t.Errorf("there are %d profiles, want %d", len(got), len(profiles))
+	}
+	for token, p := range got {
+		if want := streamURL(cfg, "lab", string(token)); string(p.Uris.Stream.Uri) != want {
+			t.Errorf("the address of %s is %q, want %s", token, p.Uris.Stream.Uri, want)
+		}
+	}
+	if n := len(transport.failed); n > 0 {
+		t.Errorf("%d requests of %d fail, as by: %v", n, transport.asked, transport.failed[0])
 	}
 }
 

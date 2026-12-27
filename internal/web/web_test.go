@@ -83,7 +83,8 @@ func (l *lines) take(t testing.TB) (all []line) {
 	return all
 }
 
-// pipes is a listener whose connections are in memory, for a bubble of synctest.
+// pipes is a listener whose connections are in memory, for a bubble of synctest. Who connects
+// is in its queue until Accept, as in that of the system.
 type pipes struct {
 	arriving chan net.Conn
 	broken   chan error // what Accept fails with
@@ -92,7 +93,7 @@ type pipes struct {
 }
 
 func newPipes() *pipes {
-	return &pipes{arriving: make(chan net.Conn), broken: make(chan error), closed: make(chan struct{})}
+	return &pipes{arriving: make(chan net.Conn, 512), broken: make(chan error), closed: make(chan struct{})}
 }
 
 func (p *pipes) Accept() (net.Conn, error) {
@@ -108,7 +109,18 @@ func (p *pipes) Accept() (net.Conn, error) {
 
 func (p *pipes) Close() error {
 	err := net.ErrClosed
-	p.once.Do(func() { close(p.closed); err = nil })
+	p.once.Do(func() {
+		close(p.closed)
+		err = nil
+		for {
+			select {
+			case c := <-p.arriving:
+				err = errors.Join(err, c.Close())
+			default:
+				return
+			}
+		}
+	})
 	return err
 }
 
@@ -185,23 +197,27 @@ func status(t testing.TB, from *bufio.Reader) int {
 func TestTimes(t *testing.T) {
 	const second = time.Second
 	for name, tc := range map[string]struct {
-		says   []string // one after the other, each once the last is answered
-		unread bool     // the client reads nothing
-		after  time.Duration
+		says   []string      // one after the other, each once the last is answered
+		after  time.Duration // it has said the last
+		late   time.Duration // to say the first
+		unread bool          // the client reads nothing
 	}{
-		"nothing said":                     {nil, false, 5 * second},
-		"headers without an end":           {[]string{"GET / HTTP/1.1\r\nHost: a\r\n"}, false, 5 * second},
-		"a body without an end":            {[]string{"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 9\r\n\r\nabc"}, false, 10 * second},
-		"nothing more":                     {[]string{get, get}, false, 60 * second},
-		"headers without an end, later on": {[]string{get, "GET / "}, false, 5 * second},
+		"nothing said":                     {says: nil, after: 5 * second},
+		"headers without an end":           {says: []string{"GET / HTTP/1.1\r\nHost: a\r\n"}, after: 5 * second},
+		"a body without an end":            {says: []string{"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 9\r\n\r\nabc"}, after: 10 * second},
+		"nothing more":                     {says: []string{get, get}, after: 60 * second},
+		"headers without an end, later on": {says: []string{get, "GET / "}, after: 5 * second},
 		// net/http leaves it a minute until the fourth byte, and nobody could have its place.
-		"the first byte of another request": {[]string{get, get[:1]}, false, 5 * second},
-		"an answer of the server not read":  {[]string{"no HTTP\r\n\r\n"}, true, 10 * second},
+		"the first byte of another request": {says: []string{get, get[:1]}, after: 5 * second},
+		// Five seconds for the headers, from when it came.
+		"the first byte, late":             {says: []string{get[:1]}, late: 4 * second, after: 1 * second},
+		"an answer of the server not read": {says: []string{"no HTTP\r\n\r\n"}, unread: true, after: 10 * second},
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				client := serve(t, new(web.Limits), answers).dial(t)
 				from := bufio.NewReader(client)
+				time.Sleep(tc.late)
 				for i, text := range tc.says {
 					say(t, client, text)
 					if i < len(tc.says)-1 {
@@ -381,8 +397,8 @@ func TestHTTP1Alone(t *testing.T) {
 	logged.take(t)
 }
 
-// refused tells whether a connection was closed at once, without an answer.
-func refused(t testing.TB, c net.Conn) bool {
+// closed tells whether a connection is closed, and nothing was answered on it.
+func closed(t testing.TB, c net.Conn) bool {
 	t.Helper()
 	synctest.Wait()
 	// It cannot be set once the other end is closed, and is not needed.
@@ -405,9 +421,47 @@ func begun(t testing.TB, p *pipes) net.Conn {
 	return c
 }
 
-// A connection over the bound of its server, or of the process, is closed at once when all
-// have begun a request, and those that are there are not touched. The place of one that ends
-// is free again.
+// guest is a client that begins a request, which is read once its connection has a place.
+type guest struct {
+	net.Conn
+	read chan time.Time // when it was
+}
+
+func comes(t testing.TB, p *pipes) guest {
+	t.Helper()
+	g := guest{p.dial(t), make(chan time.Time, 1)}
+	go func() {
+		if _, err := io.WriteString(g, line1); err == nil {
+			g.read <- time.Now()
+		} else if !errors.Is(err, io.ErrClosedPipe) {
+			t.Error(err)
+		}
+	}()
+	synctest.Wait()
+	return g
+}
+
+// placed tells whether it has a place, or had one.
+func (g guest) placed() bool {
+	synctest.Wait()
+	return len(g.read) > 0
+}
+
+// leave closes the connection of a client.
+func leave(t testing.TB, c net.Conn) {
+	t.Helper()
+	if err := c.Close(); err != nil {
+		t.Error(err)
+	}
+	synctest.Wait()
+}
+
+// patience is how long who finds no place waits before it has that of another.
+const patience = 100 * time.Millisecond
+
+// Beyond the bound of its server, or of the process, a connection has no place as long as all
+// have begun a request, and these are not touched. One that ends gives its place to who came
+// first, among those that can take it.
 func TestBounds(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const each, all = 32, 256
@@ -416,40 +470,324 @@ func TestBounds(t *testing.T) {
 		for range all/each + 1 {
 			servers = append(servers, serve(t, limits, answers))
 		}
-		full := servers[:all/each]
-		last := servers[all/each]
-		var clients []net.Conn
-		for i, p := range full {
+		busy := make([][]net.Conn, all/each)
+		for i := range busy {
 			for range each {
-				clients = append(clients, begun(t, p))
-			}
-			if !refused(t, p.dial(t)) {
-				t.Errorf("server %d has %d connections, and takes one more", i, each)
+				busy[i] = append(busy[i], begun(t, servers[i]))
 			}
 		}
-		for i, c := range clients {
-			if refused(t, c) {
-				t.Fatalf("connection %d is refused", i)
+		var guests []guest
+		for _, p := range servers {
+			guests = append(guests, comes(t, p))
+		}
+		time.Sleep(time.Second)
+		placed := map[int]bool{}
+		check := func(when string) {
+			t.Helper()
+			for i, g := range guests {
+				if g.placed() != placed[i] || closed(t, g) {
+					t.Errorf("%s: the newcomer of server %d has a place: %t, or is closed", when, i, g.placed())
+				}
 			}
 		}
-		if !refused(t, last.dial(t)) {
-			t.Errorf("the process has %d connections, and takes one more", all)
+		check("all have begun a request")
+		for _, step := range []struct{ ends, placed int }{
+			{3, 3},
+			{3, 8}, // which has room, when the process has: the others came before, and their servers are full
+			{5, 5},
+			{0, 0},
+		} {
+			leave(t, busy[step.ends][0])
+			busy[step.ends] = busy[step.ends][1:]
+			placed[step.placed] = true
+			check(fmt.Sprintf("one of server %d ends", step.ends))
 		}
-		// One ends: there is one place for the process, for the server that has room.
-		if err := clients[0].Close(); err != nil {
-			t.Fatal(err)
+		// The process has a place, and those who wait cannot take it: somebody else can.
+		leave(t, busy[3][0])
+		busy[3] = busy[3][1:]
+		check("the servers of who waits are full")
+		if !comes(t, servers[3]).placed() {
+			t.Error("there is a place, and who comes does not have it")
 		}
+		for i, clients := range busy {
+			for _, c := range clients {
+				if closed(t, c) {
+					t.Errorf("a connection of server %d has begun a request, and is closed for another", i)
+				}
+			}
+		}
+		if open, _ := limits.Count(); open != all {
+			t.Errorf("%d connections have a place, want %d", open, all)
+		}
+	})
+	logged.take(t)
+}
+
+// Who finds no place has the first that is given back. When none is in 100 ms, the connection
+// that has waited longest gives its own; when none waits, it goes on waiting.
+func TestNewcomer(t *testing.T) {
+	for name, tc := range map[string]struct {
+		wait  int           // so many connections wait, and the others have begun a request
+		ends  time.Duration // one of these does, so long after the newcomer has come
+		after time.Duration // it has a place
+		gives []int         // so many of those that wait do: any of these numbers
+	}{
+		"one ends":                      {31, patience / 2, patience / 2, []int{0}},
+		"none ends":                     {31, time.Hour, patience, []int{1}},
+		"one ends as its time runs out": {31, patience, patience, []int{0, 1}},
+		"none waits, and one ends":      {0, 2 * time.Second, 2 * time.Second, []int{0}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for range 20 { // what comes first is not the same each time
+				synctest.Test(t, func(t *testing.T) {
+					limits := new(web.Limits)
+					p := serve(t, limits, answers)
+					var idle, busy []net.Conn
+					for range tc.wait {
+						idle = append(idle, p.dial(t))
+					}
+					for range 32 - tc.wait {
+						busy = append(busy, begun(t, p))
+					}
+					start := time.Now()
+					ends := time.AfterFunc(tc.ends, func() {
+						if err := busy[0].Close(); err != nil {
+							t.Error(err)
+						}
+					})
+					g := comes(t, p)
+					time.Sleep(tc.after - 1)
+					if g.placed() {
+						t.Errorf("it has a place before %v", tc.after)
+					}
+					time.Sleep(patience) // and nothing more happens
+					if !g.placed() {
+						t.Fatalf("it has no place after %v", time.Since(start))
+					}
+					if took := (<-g.read).Sub(start); took != tc.after {
+						t.Errorf("it has a place after %v, want %v", took, tc.after)
+					}
+					gave := 0
+					for i, c := range idle {
+						if closed(t, c) {
+							gave++
+							if i > 0 {
+								t.Errorf("connection %d gives its place, and it has not waited longest", i)
+							}
+						}
+					}
+					if !slices.Contains(tc.gives, gave) {
+						t.Errorf("%d connections give their place, want %v", gave, tc.gives)
+					}
+					want := 32 - gave // and one more, that has a place
+					if ends.Stop() {
+						want++
+					}
+					if open, _ := limits.Count(); open != want {
+						t.Errorf("%d connections have a place, want %d", open, want)
+					}
+				})
+			}
+		})
+	}
+	logged.take(t)
+}
+
+// Who is late has the place of the first connection that waits, as soon as one does.
+func TestNewcomer_UntilOneWaits(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := serve(t, new(web.Limits), answers)
+		var busy []net.Conn
+		for range 32 {
+			busy = append(busy, begun(t, p))
+		}
+		g := comes(t, p)
+		time.Sleep(time.Second)
+		if g.placed() {
+			t.Fatal("it has a place, and all have begun a request")
+		}
+		say(t, busy[7], rest)
+		if got := status(t, bufio.NewReader(busy[7])); got != http.StatusOK {
+			t.Errorf("status %d", got)
+		}
+		if !g.placed() || !closed(t, busy[7]) {
+			t.Error("a connection waits, and does not give its place")
+		}
+		if !closed(t, busy[7]) || closed(t, busy[6]) || closed(t, g) {
+			t.Error("another connection is closed")
+		}
+	})
+	logged.take(t)
+}
+
+// A client that says a little on each of its connections, all along, does not keep others out:
+// it is not asked how long they have waited.
+func TestNewcomer_AmongTalkers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := serve(t, new(web.Limits), answers)
+		ctx, stop := context.WithCancel(t.Context())
+		var talkers sync.WaitGroup
+		defer talkers.Wait()
+		defer stop()
+		for range 32 {
+			c := p.dial(t)
+			talkers.Go(func() {
+				// Until it is closed for the newcomer, or the test ends.
+				for from := bufio.NewReader(c); ctx.Err() == nil; time.Sleep(patience / 2) {
+					if _, err := io.WriteString(c, get); err != nil {
+						return
+					}
+					if _, err := http.ReadResponse(from, nil); err != nil {
+						return
+					}
+				}
+			})
+		}
+		time.Sleep(time.Second + patience/4)
+		start := time.Now()
+		g := comes(t, p)
+		time.Sleep(patience)
+		if !g.placed() {
+			t.Fatalf("it has no place after %v", patience)
+		}
+		if took := (<-g.read).Sub(start); took != patience {
+			t.Errorf("it has a place after %v, want %v", took, patience)
+		}
+	})
+	logged.take(t)
+}
+
+// The newcomers of 32 servers, when the process is full, have their places in the order in
+// which they came. None is closed for another: it has just come, and nobody has heard it.
+func TestNewcomersOfAll(t *testing.T) {
+	const servers, all = 32, 256
+	// fill has all the places taken, and then a newcomer at each server, the last first.
+	fill := func(t *testing.T, limits *web.Limits, connect func(testing.TB, *pipes) net.Conn) (clients []net.Conn, guests []guest) {
+		var ports []*pipes
+		for range servers {
+			ports = append(ports, serve(t, limits, answers))
+		}
+		for i := range all {
+			clients = append(clients, connect(t, ports[i%servers]))
+			synctest.Wait()
+		}
+		for _, p := range slices.Backward(ports) {
+			guests = append(guests, comes(t, p))
+		}
+		if n := limits.Newcomers(); n != servers {
+			t.Fatalf("there are %d newcomers, want %d", n, servers)
+		}
+		return clients, guests
+	}
+	t.Run("all wait", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			limits := new(web.Limits)
+			clients, guests := fill(t, limits, func(t testing.TB, p *pipes) net.Conn { return p.dial(t) })
+			time.Sleep(patience - 1)
+			for i, g := range guests {
+				if g.placed() {
+					t.Errorf("newcomer %d has a place before %v", i, patience)
+				}
+			}
+			time.Sleep(1)
+			for i, g := range guests {
+				if !g.placed() || closed(t, g) {
+					t.Errorf("newcomer %d has no place after %v, or is closed", i, patience)
+				}
+			}
+			for i, c := range clients {
+				if closed(t, c) != (i < servers) {
+					t.Errorf("connection %d of those that wait, who has waited longest first: closed, or not", i)
+				}
+			}
+			if open, _ := limits.Count(); open != all {
+				t.Errorf("%d connections have a place, want %d", open, all)
+			}
+		})
+	})
+	t.Run("none waits", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			limits := new(web.Limits)
+			clients, guests := fill(t, limits, begun)
+			time.Sleep(time.Second) // they are all late
+			for i := range guests {
+				leave(t, clients[i])
+				for j, g := range guests {
+					if g.placed() != (j <= i) || closed(t, g) {
+						t.Fatalf("%d places are given back: newcomer %d has one: %t, or is closed", i+1, j, g.placed())
+					}
+				}
+			}
+		})
+	})
+}
+
+// Who has just had its place, and waits, keeps it for as long as a newcomer waits for one. It
+// goes then to who came first of those that are late.
+func TestNewcomer_JustPlaced(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		limits := new(web.Limits)
+		var servers []*pipes
+		for range 8 + 3 {
+			servers = append(servers, serve(t, limits, answers))
+		}
+		var busy []net.Conn
+		for i := range 256 {
+			busy = append(busy, begun(t, servers[i%8]))
+		}
+		silent := servers[8].dial(t)
 		synctest.Wait()
-		if !refused(t, full[1].dial(t)) {
-			t.Error("a server takes the place of another")
+		first := comes(t, servers[9])
+		time.Sleep(patience * 5 / 2)
+		leave(t, busy[0])
+		second := comes(t, servers[10])
+		time.Sleep(patience - 1)
+		if first.placed() || second.placed() || closed(t, silent) {
+			t.Errorf("who has just had its place gives it before %v", patience)
 		}
-		if refused(t, begun(t, last)) {
-			t.Error("the place of a connection that ended is not free")
+		time.Sleep(1)
+		if !first.placed() || second.placed() || !closed(t, silent) {
+			t.Error("who has had its place for as long as another waits, and says nothing, does not give it to who came first")
 		}
-		for i, p := range servers {
-			if !refused(t, p.dial(t)) {
-				t.Errorf("server %d takes one more than the process may have", i)
+		// Nobody comes any more: the one that is left looks by itself.
+		say(t, first, rest)
+		if got := status(t, bufio.NewReader(first)); got != http.StatusOK {
+			t.Errorf("status %d", got)
+		}
+		if second.placed() || closed(t, first) {
+			t.Errorf("who has just had its place, and is answered, gives it before %v", patience)
+		}
+		time.Sleep(patience)
+		if !second.placed() || !closed(t, first) {
+			t.Error("who has had its place for as long as another waits, and is answered, does not give it")
+		}
+		for i, c := range busy[1:] {
+			if closed(t, c) {
+				t.Errorf("connection %d has begun a request, and is closed", i+1)
 			}
+		}
+	})
+	logged.take(t)
+}
+
+// A client that has left while it waited has a place like another, and gives it back at once.
+func TestLeftAsItWaited(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		limits := new(web.Limits)
+		p := serve(t, limits, answers)
+		var busy []net.Conn
+		for range 32 {
+			busy = append(busy, begun(t, p))
+		}
+		leave(t, comes(t, p))
+		g := comes(t, p) // it is in the queue behind it
+		time.Sleep(time.Second)
+		leave(t, busy[0])
+		if !g.placed() {
+			t.Error("a place is given back, and who comes after one that has left does not have it")
+		}
+		if open, _ := limits.Count(); open != 32 {
+			t.Errorf("%d connections have a place, want 32", open)
 		}
 	})
 	logged.take(t)
@@ -467,9 +805,8 @@ var waits = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 	answers(w, r)
 })
 
-// When there is no place, whoever comes has that of the connection that has waited longest:
-// one that has said nothing, or that is between two requests. One that has begun a request
-// keeps its place, and when all have, who comes is refused.
+// The connection that has waited longest is one that has said nothing, or that is between two
+// requests. One that has begun a request keeps its place, and when all have, who comes waits.
 func TestLongestWait(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p := serve(t, new(web.Limits), waits)
@@ -513,40 +850,33 @@ func TestLongestWait(t *testing.T) {
 			clients[fmt.Sprintf("another, %d", i)] = begun(t, p)
 		}
 		for _, want := range []string{"silent", "asked once", "silent, the second", "asked twice", ""} {
-			comes := p.dial(t)
-			if got := refused(t, comes); got != (want == "") {
-				t.Errorf("who comes for the place of %q is refused: %t", want, got)
+			g := comes(t, p)
+			time.Sleep(patience)
+			if g.placed() != (want != "") || closed(t, g) {
+				t.Errorf("who comes for the place of %q has it: %t, or is closed", want, g.placed())
 			}
 			for who, c := range clients {
-				if refused(t, c) != (who == want) {
+				if closed(t, c) != (who == want) {
 					t.Errorf("%q: closed, or not, for who comes for the place of %q", who, want)
 				}
 			}
 			delete(clients, want)
-			if want != "" { // it is served, and stays
-				if err := comes.SetDeadline(time.Now().Add(time.Hour)); err != nil {
-					t.Fatal(err)
-				}
-				asks(comes, get)
-				say(t, comes, line1)
-				synctest.Wait()
-				clients["for "+want] = comes
-			}
+			clients["for "+want] = g
 		}
 	})
-	closed, refused := 0, 0
+	gave, waited := 0, 0
 	for _, entry := range logged.take(t) {
 		switch {
 		case entry.Level == "debug" && strings.HasPrefix(entry.Message, "web connection closed: "):
-			closed++
-		case entry.Level == "warn" && strings.HasPrefix(entry.Message, "web connections refused: "):
-			refused += entry.Count
+			gave++
+		case entry.Level == "warn" && strings.HasPrefix(entry.Message, "web connections have to wait"):
+			waited += entry.Count
 		default:
 			t.Errorf("logged %+v", entry)
 		}
 	}
-	if closed != 4 || refused != 1 {
-		t.Errorf("the log tells of %d connections closed for another and of %d refused, want 4 and 1", closed, refused)
+	if gave != 4 || waited != 1 { // the others that wait are for the next line
+		t.Errorf("the log tells of %d connections closed for another and of %d that wait, want 4 and 1", gave, waited)
 	}
 }
 
@@ -563,13 +893,18 @@ func TestLongestWait_OfWhom(t *testing.T) {
 			busy = append(busy, begun(t, second))
 		}
 		own := second.dial(t)
-		if refused(t, begun(t, second)) || !refused(t, own) {
+		late := func(p *pipes) guest {
+			g := comes(t, p)
+			time.Sleep(patience)
+			return g
+		}
+		if !late(second).placed() || !closed(t, own) {
 			t.Error("a server that is full does not take the place of its own that waits")
 		}
-		if !refused(t, second.dial(t)) {
+		if late(second).placed() {
 			t.Error("a server that is full takes one more, for one of another that waits")
 		}
-		if refused(t, oldest) || refused(t, next) {
+		if closed(t, oldest) || closed(t, next) {
 			t.Error("a connection is closed for one of another server, which it leaves no place")
 		}
 		// The others of the process: with these two and the 32 there are 256.
@@ -584,18 +919,18 @@ func TestLongestWait_OfWhom(t *testing.T) {
 		}
 		last := serve(t, limits, answers)
 		for i, c := range []net.Conn{oldest, next} {
-			if refused(t, c) {
+			if closed(t, c) {
 				t.Fatalf("the connection %d that waits is closed, and there is a place", i)
 			}
-			if refused(t, begun(t, last)) || !refused(t, c) {
+			if !late(last).placed() || !closed(t, c) {
 				t.Errorf("a server that has room does not take the place of the connection %d of another", i)
 			}
 		}
-		if !refused(t, last.dial(t)) {
+		if late(last).placed() {
 			t.Error("all have begun a request, and one more is taken")
 		}
 		for i, c := range busy {
-			if refused(t, c) {
+			if closed(t, c) {
 				t.Errorf("connection %d has begun a request, and is closed for another", i)
 			}
 		}
@@ -643,9 +978,6 @@ func TestSpeaksTooLate(t *testing.T) {
 			begun(t, p)
 		}
 		comes := p.dial(t)
-		if refused(t, comes) {
-			t.Fatal("who comes is refused, and one waits")
-		}
 		<-c.closed
 		c.comes <- get
 		synctest.Wait()
@@ -653,9 +985,52 @@ func TestSpeaksTooLate(t *testing.T) {
 			t.Errorf("%d requests are begun on a connection that is closed", n)
 		}
 		// It has given its place back once: this one has that of who came.
-		if refused(t, begun(t, p)) || !refused(t, comes) {
+		if begun(t, p); !closed(t, comes) {
 			t.Error("there is a place too many")
 		}
+	})
+	logged.take(t)
+}
+
+// stuck is a connection that is closed once the test says so.
+type stuck struct {
+	net.Conn
+	once          sync.Once
+	closing, goes chan struct{}
+}
+
+func (s *stuck) Close() error {
+	s.once.Do(func() { close(s.closing) })
+	<-s.goes
+	return s.Conn.Close()
+}
+
+// Nor is it answered: its client would take that for the answer to its request.
+func TestSpeaksTooLate_NoAnswer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := serve(t, new(web.Limits), answers)
+		client, there := net.Pipe()
+		c := &stuck{Conn: there, closing: make(chan struct{}), goes: make(chan struct{})}
+		p.arriving <- c
+		synctest.Wait()
+		for range 31 {
+			begun(t, p)
+		}
+		p.dial(t)
+		<-c.closing
+		say(t, client, get)
+		synctest.Wait()
+		if err := client.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		if answer, err := io.ReadAll(client); len(answer) > 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Errorf("it is answered %q, %v", answer, err)
+		}
+		close(c.goes)
+		if !closed(t, client) {
+			t.Error("the connection is not closed")
+		}
+		leave(t, client)
 	})
 	logged.take(t)
 }
@@ -697,7 +1072,9 @@ func TestGivenUpBetweenTwo(t *testing.T) {
 		for range 31 {
 			begun(t, p)
 		}
-		if refused(t, p.dial(t)) || !refused(t, client) {
+		g := p.dial(t)
+		time.Sleep(patience)
+		if closed(t, g) || !closed(t, client) {
 			t.Error("who comes does not have the place of who waits")
 		}
 		c.goes <- struct{}{}
@@ -732,6 +1109,7 @@ func TestTakenIsNotClosed(t *testing.T) {
 		for range 32 + 32 {
 			p.dial(t)
 		}
+		time.Sleep(32 * patience)
 		synctest.Wait()
 		go func() { say(t, client, "more") }()
 		heard := make([]byte, 9)
@@ -778,16 +1156,25 @@ func TestPlacesAfterCrowd(t *testing.T) {
 		crowd.Wait()
 		time.Sleep(2 * time.Minute)
 		synctest.Wait()
-		if open, waiting := limits.Count(); open != 0 || waiting != 0 {
-			t.Errorf("all have left, and %d connections are counted, %d as waiting", open, waiting)
+		if open, waiting := limits.Count(); open != 0 || waiting != 0 || limits.Newcomers() != 0 {
+			t.Errorf("all have left, and %d connections are counted, %d as waiting, %d as newcomers", open, waiting, limits.Newcomers())
 		}
-		for i, p := range servers {
+		start := time.Now()
+		for _, p := range servers[:all/each] {
 			for range each {
-				if i < all/each && refused(t, begun(t, p)) {
-					t.Fatalf("server %d has lost a place", i)
-				}
+				begun(t, p)
 			}
-			if !refused(t, p.dial(t)) {
+		}
+		if took := time.Since(start); took > 0 {
+			t.Errorf("a place is lost: the last is had after %v", took)
+		}
+		var guests []guest
+		for _, p := range servers {
+			guests = append(guests, comes(t, p))
+		}
+		time.Sleep(time.Second)
+		for i, g := range guests {
+			if g.placed() {
 				t.Errorf("server %d has a place too many", i)
 			}
 		}
@@ -877,18 +1264,21 @@ func TestPlaceGivenBackOnce(t *testing.T) {
 				for range each {
 					clients = append(clients, begun(t, p))
 				}
+				start := time.Now()
 				for range 3 {
 					for _, c := range clients[:2] {
 						tc.end(t, c)
 					}
 					synctest.Wait()
 					clients = append(clients[2:], begun(t, p), begun(t, p))
-					if refused(t, clients[each-1]) {
-						t.Fatal("a connection has ended, and its place is not free")
+					if took := time.Since(start); took > 0 {
+						t.Fatalf("a connection has ended, and its place is not free for %v", took)
 					}
-					if !refused(t, p.dial(t)) {
+					g := comes(t, p)
+					if g.placed() {
 						t.Fatal("two connections have ended, and three places are free")
 					}
+					leave(t, g)
 				}
 			})
 		})
@@ -896,36 +1286,40 @@ func TestPlaceGivenBackOnce(t *testing.T) {
 	logged.take(t)
 }
 
-// Whoever floods a port does not flood the log: the first refusal is told at once, then
-// their number, every ten seconds at most, for all the servers together.
-func TestRefusalsInTheLog(t *testing.T) {
+// Whoever floods a port does not flood the log: the first that has to wait is told at once,
+// then their number, every ten seconds at most, for all the servers together.
+func TestCrowdInTheLog(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		limits := new(web.Limits)
-		servers := []*pipes{serve(t, limits, answers), serve(t, limits, answers)}
+		var servers []*pipes
+		for range 8 + 10 {
+			servers = append(servers, serve(t, limits, answers))
+		}
 		for i, step := range []struct {
-			after  time.Duration // the last step, whose requests have been too long to come since
-			excess int           // for each server
+			after  time.Duration // the last step
+			excess int
 			counts []int
 		}{
-			{0, 1, []int{1}},
-			{9 * time.Second, 5, nil},
-			{6 * time.Second, 1, []int{1 + 10 + 1}},
-			{6 * time.Second, 1, nil},
-			{time.Minute, 1, []int{1 + 2 + 1}},
+			{0, 2, []int{1}},
+			{9 * time.Second, 10, nil},
+			{6 * time.Second, 2, []int{1 + 10 + 1}},
+			{6 * time.Second, 2, nil},
+			{time.Minute, 2, []int{1 + 2 + 1}},
 		} {
 			time.Sleep(step.after)
-			for _, p := range servers {
-				for range 32 {
-					begun(t, p)
-				}
-				for range step.excess {
-					p.dial(t)
-				}
+			var all []net.Conn
+			for i := range 256 {
+				all = append(all, begun(t, servers[i%8]))
 			}
-			synctest.Wait()
+			for _, p := range servers[8:][:step.excess] {
+				all = append(all, comes(t, p))
+			}
+			for _, c := range all {
+				leave(t, c)
+			}
 			var counts []int
 			for _, entry := range logged.take(t) {
-				if entry.Level != "warn" || !strings.Contains(entry.Message, "connections refused") {
+				if entry.Level != "warn" || !strings.Contains(entry.Message, "have to wait") {
 					t.Errorf("logged %+v", entry)
 				}
 				counts = append(counts, entry.Count)
@@ -1041,6 +1435,14 @@ type gate struct {
 	last net.Conn
 }
 
+// seen is a connection that knows whether net/http has it, which asks for its address.
+type seen struct {
+	net.Conn
+	served atomic.Bool
+}
+
+func (s *seen) RemoteAddr() net.Addr { s.served.Store(true); return s.Conn.RemoteAddr() }
+
 func (g *gate) Accept() (net.Conn, error) {
 	c, err := g.pipes.Accept()
 	if err != nil && g.last != nil {
@@ -1056,7 +1458,8 @@ func TestCloseAsOneComes(t *testing.T) {
 		limits := new(web.Limits)
 		elsewhere := serve(t, limits, answers).dial(t)
 		client, there := net.Pipe()
-		server := limits.On(&gate{newPipes(), there}, answers)
+		last := &seen{Conn: there}
+		server := limits.On(&gate{newPipes(), last}, answers)
 		ended := make(chan error, 1)
 		go func() { ended <- server.Serve() }()
 		synctest.Wait()
@@ -1068,10 +1471,13 @@ func TestCloseAsOneComes(t *testing.T) {
 		if err := <-ended; err != nil {
 			t.Errorf("Serve gives %v", err)
 		}
-		if !refused(t, client) {
+		if !closed(t, client) {
 			t.Error("the connection outlives Close")
 		}
-		if refused(t, elsewhere) {
+		if last.served.Load() {
+			t.Error("it has a place, and the server is over")
+		}
+		if closed(t, elsewhere) {
 			t.Error("the end of a server closes a connection of another")
 		}
 		if err := client.Close(); err != nil {
@@ -1081,21 +1487,6 @@ func TestCloseAsOneComes(t *testing.T) {
 	if all := logged.take(t); len(all) != 0 {
 		t.Errorf("logged %+v", all)
 	}
-}
-
-// stuck is a connection whose first Close takes until the test says so.
-type stuck struct {
-	net.Conn
-	once          sync.Once
-	closing, goes chan struct{}
-}
-
-func (s *stuck) Close() error {
-	s.once.Do(func() {
-		close(s.closing)
-		<-s.goes
-	})
-	return s.Conn.Close()
 }
 
 // The end of a server that is closing a connection for another waits for both.
@@ -1112,20 +1503,24 @@ func TestCloseAsOneIsGivenUp(t *testing.T) {
 		}
 		comes := p.dial(t)
 		<-c.closing
-		closed := make(chan struct{})
-		go func() { server.Close(); close(closed) }()
+		over := make(chan struct{})
+		go func() { server.Close(); close(over) }()
 		synctest.Wait()
 		select {
-		case <-closed:
+		case <-over:
 			t.Error("Close is over before a connection is closed")
 		default:
 		}
+		start := time.Now()
 		close(c.goes)
-		<-closed
+		<-over
+		if took := time.Since(start); took > 10*time.Millisecond {
+			t.Errorf("Close takes %v more, for who had its place just before", took)
+		}
 		if err := <-ended; err != nil {
 			t.Errorf("Serve gives %v", err)
 		}
-		if !refused(t, client) || !refused(t, comes) {
+		if !closed(t, client) || !closed(t, comes) {
 			t.Error("a connection outlives Close")
 		}
 		if open, waiting := limits.Count(); open != 0 || waiting != 0 {
@@ -1133,6 +1528,115 @@ func TestCloseAsOneIsGivenUp(t *testing.T) {
 		}
 		if err := client.Close(); err != nil {
 			t.Error(err)
+		}
+	})
+	logged.take(t)
+}
+
+// A newcomer does not keep a server from its end, before it is late or after, nor does who is
+// in the queue behind it: they are closed, and have no place. That of another server waits on.
+func TestCloseAsOneWaits(t *testing.T) {
+	const each, all = 32, 256
+	ends := func(t *testing.T, ofProcess bool, waited time.Duration) {
+		limits, p := new(web.Limits), newPipes()
+		server, ended := limits.On(p, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			<-r.Context().Done()
+			// Or its place would be for the newcomer.
+			if n := limits.Newcomers(); n != 1 {
+				t.Errorf("a request is told of the end, and there are %d newcomers, want 1", n)
+			}
+		})), make(chan error, 1)
+		go func() { ended <- server.Serve() }()
+		full := 1
+		if ofProcess {
+			full = all / each
+		}
+		var others []net.Conn
+		var other *pipes
+		for range full {
+			other = serve(t, limits, waits)
+			for range each {
+				others = append(others, begun(t, other))
+			}
+		}
+		if !ofProcess {
+			for range each { // they are told of the end, and answered then
+				c := p.dial(t)
+				say(t, c, get)
+				go func() {
+					if _, err := io.Copy(io.Discard, c); err != nil && !errors.Is(err, io.ErrClosedPipe) {
+						t.Error(err)
+					}
+				}()
+			}
+		}
+		elsewhere, g, behind := comes(t, other), comes(t, p), p.dial(t)
+		time.Sleep(waited)
+		if n := limits.Newcomers(); n != 2 {
+			t.Fatalf("there are %d newcomers, want 2", n)
+		}
+		start := time.Now()
+		server.Close()
+		if took := time.Since(start); took > 10*time.Millisecond { // Shutdown looks from time to time
+			t.Errorf("Close takes %v", took)
+		}
+		if err := <-ended; err != nil {
+			t.Errorf("Serve gives %v", err)
+		}
+		if g.placed() || !closed(t, g) || !closed(t, behind) {
+			t.Error("who waits for a place has one, or is not closed")
+		}
+		if elsewhere.placed() || closed(t, elsewhere) {
+			t.Error("who waits at another server has a place, or is closed")
+		}
+		for i, c := range others {
+			if closed(t, c) {
+				t.Errorf("the connection %d of another server is closed", i)
+			}
+		}
+		if open, _ := limits.Count(); open != len(others) || limits.Newcomers() != 1 {
+			t.Errorf("%d connections have a place, want %d, and there are %d newcomers, want 1", open, len(others), limits.Newcomers())
+		}
+	}
+	for name, ofProcess := range map[string]bool{"for a place of the server": false, "for one of the process": true} {
+		for _, waited := range []time.Duration{0, patience / 2, patience, time.Second} {
+			t.Run(fmt.Sprintf("%s, for %v", name, waited), func(t *testing.T) {
+				for range 10 { // the requests that are told may be answered at any time
+					synctest.Test(t, func(t *testing.T) { ends(t, ofProcess, waited) })
+				}
+			})
+		}
+	}
+	logged.take(t)
+}
+
+// The places of a server that ends are for the newcomers of the others.
+func TestCloseGivesPlaces(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		limits, p := new(web.Limits), newPipes()
+		server, ended := limits.On(p, answers), make(chan error, 1)
+		go func() { ended <- server.Serve() }()
+		for range 32 {
+			p.dial(t)
+		}
+		synctest.Wait()
+		for range 256/32 - 1 {
+			other := serve(t, limits, answers)
+			for range 32 {
+				begun(t, other)
+			}
+		}
+		g := comes(t, serve(t, limits, answers))
+		start := time.Now()
+		server.Close()
+		if !g.placed() {
+			t.Fatal("a server is over, and who waits for a place does not have one of its own")
+		}
+		if took := (<-g.read).Sub(start); took > 0 {
+			t.Errorf("it has it after %v", took)
+		}
+		if err := <-ended; err != nil {
+			t.Errorf("Serve gives %v", err)
 		}
 	})
 	logged.take(t)
@@ -1175,7 +1679,7 @@ func TestServeFails(t *testing.T) {
 			t.Errorf("Serve gives %v", err)
 		}
 		server.Close()
-		if !refused(t, client) {
+		if !closed(t, client) {
 			t.Error("a connection outlives Close")
 		}
 	})
