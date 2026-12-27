@@ -892,7 +892,9 @@ func TestWriting_NeverRead(t *testing.T) {
 		"a long reply":                  {request: sent(request("Get", 0)), reply: long},
 		"what is done after":            {request: sent(request("Get", 0)), reply: done{}, then: true},
 		"what is done after a long one": {request: sent(request("Get", 0)), reply: long, then: true},
+
 		"a long reply, and a long wait before it": {request: sent(request("Get", 0)), reply: long, then: true, after: 5 * time.Minute},
+
 		"a failure":      {request: sent(request("Get", 0))},
 		"a fault":        {request: sent(request("Other", 0))},
 		"a challenge":    {request: sent(request("Kept", 0))},

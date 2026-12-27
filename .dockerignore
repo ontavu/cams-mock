@@ -4,6 +4,7 @@
 .git
 .github
 .superpowers
+.claude
 docs
 **/*.md
 
@@ -12,6 +13,7 @@ docs
 go.work*
 
 # What a build or a test leaves behind.
+.cams-mock-image-*.iid
 cams-mock
 *.test
 *.out

@@ -55,9 +55,11 @@ some, and else a built-in tone, which `pcmu` and `pcma` always play.
 
 Without `profiles`, a camera has `main`, the largest picture of its clip in H.264 or H.265,
 `sub`, the next one if there is one (at one size, H.264 comes first), and `mjpeg`. With a
-built-in clip, those are H.264 at 1280x720 and 640x360, and MJPEG at 640x360.
+built-in clip, those are H.264 at 1280x720 and 640x360, and MJPEG at 640x360. A clip in
+MJPEG alone gives a camera that has `mjpeg` alone.
 
 With `profiles`, it has those, and `mjpeg` when none of them is in JPEG, up to 16 in all.
+So a profile of yours named `mjpeg` has to be in JPEG, unless another of yours is.
 Each has a `name`, a `codec` (`h264`, `h265` or `jpeg`), and the `width` and `height` of a
 picture that its clip has in that codec. The built-in clips have `h264` at 1280x720 and
 640x360, `h265` at 640x360 and `jpeg` at 640x360. The name is in the address of the stream:
@@ -167,8 +169,8 @@ window and its longest `lasts`.
 ## Without a login
 
 `--insecure-no-auth` has every camera accept any request, ONVIF and RTSP alike, from
-whoever can reach it; the log warns of it. Nothing else turns the login off: without the flag,
-`serve` refuses to start without `CAMS_ONVIF_PASSWORD`.
+whoever can reach it, and no password is needed; the log warns of it. Nothing else turns the
+login off: without the flag, `serve` refuses to start without `CAMS_ONVIF_PASSWORD`.
 
 ## https
 

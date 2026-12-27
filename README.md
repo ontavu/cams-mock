@@ -26,6 +26,9 @@ docker run --rm -e CAMS_ONVIF_PASSWORD cams-mock:local serve --interface eth0 \
     --camera home-1-front-door --camera home-1-garden,clip=test,audio=pcmu
 ```
 
+`-e CAMS_ONVIF_PASSWORD`, without a value, takes the password from the environment of who
+runs it, which keeps it off the command line.
+
 Once the cameras can be reached, it prints a line for each on standard output: its name, its
 UUID, its ONVIF address and the RTSP address of its first stream. The log is on standard
 error, and `docker stop` ends it.
@@ -44,7 +47,7 @@ Every camera has one account, an Administrator, for ONVIF and RTSP alike:
 | `CAMS_ONVIF_USER` | its name, `admin` by default |
 | `CAMS_ONVIF_PASSWORD` | its password: without one, `serve` refuses to start |
 
-With `--insecure-no-auth`, no login is asked for, and no password is needed.
+[`--insecure-no-auth`](docs/configuration.md#without-a-login) turns the login off.
 
 ## Ports
 

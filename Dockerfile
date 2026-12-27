@@ -12,6 +12,11 @@ FROM golang:${GO_VERSION} AS build
 
 WORKDIR /src
 
+# Never a workspace. .dockerignore keeps go.work out of a directory given as the context,
+# but not out of an archive on the standard input, and go refuses to build in a workspace
+# that names modules outside the context.
+ENV GOWORK=off
+
 # The module graph first, so that a change to the sources does not download it again.
 COPY go.mod go.sum ./
 RUN go mod download

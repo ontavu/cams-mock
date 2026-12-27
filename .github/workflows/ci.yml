@@ -27,12 +27,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: ${{ matrix.go }}
-      - if: matrix.go != '1.26.7'
-        run: ./ci/check.sh
-      # The gofmt of the floor aligns some code otherwise than the pin's, so the script
-      # cannot pass on both: on the floor, the tests alone.
-      - if: matrix.go == '1.26.7'
-        run: go test ./...
+      - run: ./ci/check.sh
 
   # The image and what it does, which ci/image.sh tries.
   image:
