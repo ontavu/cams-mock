@@ -79,7 +79,7 @@ cams-mock serve --interface eth0 --timezone Europe/Paris \
 |---|---|---|
 | `--camera NAME[,key=value...]` | A camera, or `count` alike; repeated. Keys: `uuid`, `clip`, `events`, `audio`, `count`. | at least one is required |
 | `--interface NAME` | The interface to serve and announce on. | `lo` |
-| `--advertise HOST` | The host written in every address the cameras give. | the address of the interface, IPv4 first |
+| `--advertise HOST` | The host written in every address the cameras give. | the address of the interface, IPv4 first, a link-local one last |
 | `--http-port N` | The first camera's ONVIF port; the others follow, in order: 8081 to 8112 for 32 cameras. | 8081 |
 | `--rtsp-port N` | RTSP, for all cameras. | 8554 |
 | `--rtp-port N` | RTP, an even number, for all cameras; RTCP is the next one. | 8000 |
@@ -132,11 +132,13 @@ to it. Inside the Lab nothing is published.
 | `scene` | The event policies: what happens in front of a camera, and when. | nothing else |
 | `events` | Subscriptions, filters, pull points, push notifications. | `camera`, `scene` |
 | `soap` | Envelopes, faults, authentication, access classes, dispatch by operation. | nothing else |
+| `web` | The HTTP servers, one for each camera, and what their clients can hold. | nothing else |
 | `service/device`, `service/media`, `service/event` | The ONVIF operations, translated to and from the model. | `soap`, `camera`, `events` |
-| `discovery` | WS-Discovery for all the cameras. | `camera` |
-| `config` | Flags, file and environment, into one validated structure. | nothing else |
+| `discovery` | WS-Discovery for all the cameras. | nothing else |
+| `config` | Flags, file and environment, into one validated structure. | `camera` |
 
-All are under `internal/`; `bin/cams-mock` wires them.
+All are under `internal/`, with a few small ones that `AGENTS.md` lists; `bin/cams-mock`
+wires them.
 
 **How Profile T fits.** A service is a namespace, a path, and a table of operations, each
 with its access class and its handler. Media2 is another such table, over the same
@@ -248,7 +250,7 @@ Every function marked M for devices in the Profile S specification, v1.3:
 | 7.8, 7.9 | Streaming, MJPEG | All |
 | 7.10 to 7.13 | Encoder, profile, source, metadata configuration | All |
 | 8.2 | H.264 | All |
-| 8.9, 8.11 | Audio, G.711 and AAC | When the camera has audio |
+| 8.9, 8.11 | Audio, G.711 and AAC | When the camera has audio: the one that it was given |
 | 8.14 | NTP | `GetNTP`, `SetNTP`, as settings |
 
 And, from ONVIF Core, `GetServices`, `GetServiceCapabilities` and `GetEndpointReference`,
@@ -379,10 +381,10 @@ rate of the local hour.
 
 * One goroutine per camera waits for its next activity. It works with no subscriber, since
   the state of the properties must be right when one comes.
-* **Every queue is bounded**: ten subscriptions per camera, and a hundred messages in each
-  pull point. The oldest message is dropped first, counted and logged. An event is kept
-  once for all the subscriptions of its camera, and written as XML when it is sent: with 32
-  cameras, 32,000 messages kept as text would be the largest thing in memory.
+* **Every queue is bounded**: ten subscriptions per camera, and a hundred messages in each.
+  The oldest message is dropped first, counted and logged. An event is kept once for all the
+  subscriptions of its camera, and written as XML when it is sent: with 32 cameras, 32,000
+  messages kept as text would be the largest thing in memory.
 * A push consumer that fails five times in a row loses its subscription. Its address comes
   from a request, so only `http` and `https` are taken, redirects are not followed, and a
   call is given five seconds.
@@ -396,10 +398,14 @@ rate of the local hour.
   discard them.
 * **An idle camera costs less than 512 KB of heap**, goroutine stacks included, so 32 cost
   less than 16 MB. A test starts one camera, then 32, and fails above that. **(call)**
-* A viewer costs its queue, set to 64 packets, under 100 KB. **(call)**
+* A viewer costs about 130 KB, its queue of 64 packets included.
 * The target is 32 cameras with one viewer each within 64 MB, which the Lab gives one
-  camera today. **(call)** Only the skeleton of a camera has been measured, an HTTP server
-  and three RTSP streams with nothing behind them: 20 KB.
+  camera today. **(call)** The process takes 31 MB with the cameras, two thirds of it the
+  binary and its clips, 35 with the viewers, and 48 once an agent has asked for the profiles
+  of all the cameras at once. A test does the same, and fails above 64.
+* With all the subscriptions that there may be besides, it was measured at 60 MB. It was up to
+  78 with the garbage collector as Go sets it: it now lets half as much garbage wait, unless
+  `GOGC` is set.
 
 ## Errors and safety
 
@@ -410,9 +416,9 @@ rate of the local hour.
   offered gets `ter:ActionNotSupported`.
 * If one of the servers fails while running, the process stops with an error: half a set
   of cameras is worse than none.
-* Request bodies are limited to 256 KB, and datagrams to 64 KB. RTSP sessions are limited
-  to 16 per camera and 128 per process **(call)**: 16 on each of 32 cameras could hold
-  50 MB of queues. XML with a DTD is refused.
+* What a client can hold is limited: [the table](../../configuration.md#limits) has the
+  figures. RTSP sessions are 16 per camera and 128 per process **(call)**: 16 on each of 32
+  cameras could hold 50 MB of queues. A datagram has 64 KB at most. XML with a DTD is refused.
 
 ## Checking it
 
@@ -424,14 +430,13 @@ rate of the local hour.
   the end of a loop, and 32 cameras are played at once from one clip.
 * **Discovery** with `go-wsd`'s client, which must find all 32 cameras with one Probe,
   skipped where there is no multicast.
-* **By hand**, before the first release: a real `cams-agent` in the Lab's network layout,
-  with 32 cameras, and the ONVIF Device Test Tool for Profile S if the owner has access to it.
-* `ci/check.sh` runs all but the last, and builds with `CGO_ENABLED=0`. A GitHub workflow
-  runs it, and builds the image.
+* **With a real `cams-agent`**, which has to find and take in 32 cameras: `ci/try-agent.sh`.
+* **By hand**, before the first release: the ONVIF Device Test Tool for Profile S, if the owner
+  has access to it.
+* `ci/check.sh` runs all but the last two, and builds with `CGO_ENABLED=0`. A GitHub workflow
+  runs it, and `ci/image.sh`, which builds the image and tries it.
 
 ## Left to the builder
 
 The order of work, the shape of the packages' interfaces, the XML technique, the exact
-figures of `city-street` and `front-door`, and the encoder settings of the clips. That a
-`cams-agent` accepts several cameras at one address was read in its code and in `go-wsd`'s,
-not tried: the first cameras that answer discovery are the time to try it.
+figures of `city-street` and `front-door`, and the encoder settings of the clips.

@@ -34,9 +34,10 @@ import (
 	"github.com/ontavu/cams-mock/internal/ns"
 )
 
-const (
-	maxBody = 256 << 10 // bytes
+// MaxBody is the most that a request may be, in bytes.
+const MaxBody = 256 << 10
 
+const (
 	contentType = "application/soap+xml; charset=utf-8"
 
 	// onvifNamespaces is how the namespaces of ONVIF start.
@@ -263,7 +264,7 @@ func (h *handler) receive(x *exchange) (data []byte, status int, problem string)
 		x.w.Header().Set("Retry-After", "1")
 		return nil, http.StatusServiceUnavailable, tooMany
 	case errors.As(err, &tooLarge):
-		return nil, http.StatusRequestEntityTooLarge, fmt.Sprintf("want at most %d bytes", maxBody)
+		return nil, http.StatusRequestEntityTooLarge, fmt.Sprintf("want at most %d bytes", MaxBody)
 	case err != nil:
 		return nil, http.StatusBadRequest, "the request does not come to its end"
 	case len(data) == 0 && (h.noAuth || r.Header.Get("Authorization") != ""):
@@ -284,8 +285,8 @@ var errNoPlace = errors.New(tooMany)
 // read gives the body, which has to have a place for more than freeBody.
 func (x *exchange) read() ([]byte, error) {
 	length := x.r.ContentLength // -1 when it is not said
-	if length > maxBody {
-		return nil, &http.MaxBytesError{Limit: maxBody}
+	if length > MaxBody {
+		return nil, &http.MaxBytesError{Limit: MaxBody}
 	}
 	if length > freeBody && !x.body.take() {
 		return nil, errNoPlace
@@ -295,7 +296,7 @@ func (x *exchange) read() ([]byte, error) {
 	// All of it at once when the client says how much: to grow leaves the memory of twice
 	// as much to be freed.
 	data.Grow(bytes.MinRead + int(max(length, 0)))
-	body := http.MaxBytesReader(x.w, x.r.Body, maxBody)
+	body := http.MaxBytesReader(x.w, x.r.Body, MaxBody)
 	if length <= freeBody {
 		// One more, to know whether there is more.
 		if _, err := data.ReadFrom(io.LimitReader(body, freeBody+1)); err != nil || data.Len() <= freeBody {

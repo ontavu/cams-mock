@@ -18,12 +18,20 @@ package main
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/ontavu/cams-mock/internal/config"
+	"github.com/ontavu/cams-mock/internal/events"
 	"github.com/ontavu/cams-mock/internal/media"
+	"github.com/ontavu/cams-mock/internal/soap"
+	"github.com/ontavu/cams-mock/internal/stream"
+	"github.com/ontavu/cams-mock/internal/web"
 )
 
 // document is what a user reads to write the configuration file.
@@ -65,6 +73,36 @@ func TestDocumentExamples(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The limits that the document tells of are those of the program: all of them, and no other.
+func TestDocumentLimits(t *testing.T) {
+	data, err := os.ReadFile(document)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, section, _ := strings.Cut(string(data), "\n## Limits\n")
+	section, _, _ = strings.Cut(section, "\n## ")
+	got := map[string]int{}
+	for _, row := range regexp.MustCompile(`(?m)^\| ([^|]+) \| (\d+) \|`).FindAllStringSubmatch(section, -1) {
+		if got[row[1]], err = strconv.Atoi(row[2]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := map[string]int{
+		"cameras of a process":                    config.MaxCameras,
+		"viewers of a camera":                     stream.MaxSessionsPerCamera,
+		"viewers in all":                          stream.MaxSessions,
+		"RTSP connections in all":                 stream.MaxConnections,
+		"web connections to a camera":             web.MaxConnectionsPerServer,
+		"web connections in all":                  web.MaxConnections,
+		"subscriptions to the events of a camera": events.MaxSubscriptions,
+		"events kept for a subscription":          events.MaxQueued,
+		"KB in an ONVIF request":                  soap.MaxBody >> 10,
+	}
+	if !maps.Equal(got, want) {
+		t.Errorf("%s has the limits %v, want %v", document, got, want)
 	}
 }
 

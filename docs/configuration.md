@@ -40,8 +40,6 @@ It is one JSON object, of at most 1 MiB, with any of `cameras`, `policies` and `
 | `count` | this many cameras alike, `NAME-1` to `NAME-N`, each with its own UUID; not with `uuid` | one, `NAME` |
 | `profiles` | its media profiles, [below](#profiles) | from the clip |
 
-One process plays 32 cameras at most.
-
 `--camera NAME,key=value,...` gives the same fields, but for `profiles`. The cameras of the
 file come first, for the ports, then those that only flags name. A flag that names a camera
 of the file changes the fields that it gives. Groups are expanded before names are compared:
@@ -49,7 +47,9 @@ with the file above, `--camera lab-2,clip=bars` changes one camera of the four, 
 `--camera lab,clip=bars` adds a camera called `lab`.
 
 With `audio`, every profile has sound. `aac` plays that of the clip's files when they have
-some, and else a built-in tone, which `pcmu` and `pcma` always play.
+some, and else a built-in tone, which `pcmu` and `pcma` always play. A camera offers the one
+that it was given and no other, while Profile S asks G.711 of those that have sound: take
+`pcmu` or `pcma` for a client that counts on it.
 
 ## Profiles
 
@@ -165,6 +165,27 @@ may not take their names.
 A policy has at most 32 activities, and an activity 64 windows. Over a whole policy, at most
 3600 activities come an hour, and 32 are under way at once, counting each at its busiest
 window and its longest `lasts`.
+
+## Limits
+
+| What | At most | Beyond it |
+|---|---|---|
+| cameras of a process | 32 | `serve` refuses to start |
+| viewers of a camera | 16 | RTSP status 453 |
+| viewers in all | 128 | RTSP status 453 |
+| RTSP connections in all | 640 | closed at once |
+| web connections to a camera | 32 | wait, as below |
+| web connections in all | 256 | wait, as below |
+| subscriptions to the events of a camera | 10 | a fault |
+| events kept for a subscription | 100 | the oldest is dropped, and the log says so |
+| KB in an ONVIF request | 256 | HTTP status 413 |
+
+A `PullMessages` that waits holds a web connection for as long.
+
+Nobody is refused a web connection: a client that finds no place waits for one, and the log
+warns of it. A connection on which nothing was asked for half a second gives its place to who
+waits. A request sent at that very moment is lost, and the client has to ask again, as with any
+server that ends idle connections.
 
 ## The login
 

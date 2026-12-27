@@ -10,8 +10,10 @@ It stands in for real cameras, with no hardware:
 
 It is a test tool, not a camera: do not expose it to the Internet.
 
-**Status:** in development. The cameras are found by WS-Discovery, answer the ONVIF device,
-media and event services, and stream over RTSP, metadata included.
+**Status:** the cameras do what Profile S asks: they are found by WS-Discovery, answer the
+ONVIF device, media and event services, send events, and stream over RTSP, metadata included.
+[What is not there](#what-is-not-there) says the rest. ONVIF's own Device Test Tool has not
+been tried on them.
 
 ## Running it
 
@@ -57,7 +59,10 @@ Every camera has one account, an Administrator, for ONVIF and RTSP alike:
 | 8000 and 8001/udp | RTP and RTCP, all cameras | `--rtp-port`, RTP |
 | 3702/udp | WS-Discovery, all cameras | none, the standard sets it |
 
-## In a network
+`GetStreamUri` gives an `http://` address for RTSP through HTTP, as ONVIF has it. GStreamer
+wants the same address with `rtsph://` in its place.
+
+## On your network
 
 - **Names are unique across a deployment.** A camera's UUID is made from its name, so two
   cameras of one name are one camera to their clients, even when two processes play them:
@@ -67,11 +72,40 @@ Every camera has one account, an Administrator, for ONVIF and RTSP alike:
 - **Discovery does not cross published ports.** A client outside the cameras' network needs
   the ports published under the same numbers, `--advertise` with the host that it reaches
   them by, and the cameras' addresses given to it.
+- **An address of 169.254.0.0/16 is announced** when the interface has no other of IPv4.
+- **Who can log in to a camera can have it send its events to any address that the mock
+  reaches**: that is what ONVIF's `Subscribe` is. So keep it to a network of tests.
+- **Discovery has no login**, in the standard itself: whoever is on the same link can answer
+  in the place of a camera, or send so many requests that the cameras are not found.
+
+What a client changes in a camera, as its profiles, users or scopes, is lost when the program
+ends. The network settings are kept and told until then, and change nothing on the host.
+
+## What is not there
+
+What ONVIF has and the mock has not is answered with the fault `ter:ActionNotSupported`, and no
+camera claims it:
+
+- PTZ, imaging, analytics, relay outputs, and sound sent to the camera;
+- snapshots and on-screen text (OSD);
+- Media2, and so Profile T; recordings, and so Profile G;
+- dynamic DNS, zero configuration, the filter of IP addresses, certificates;
+- the system's logs, backups and firmware upgrades;
+- HTTPS, which `SetNetworkProtocols` refuses to turn on.
+
+Two have another answer:
+
+- streaming by multicast: `GetStreamUri` answers `ter:InvalidStreamSetup`;
+- WS-Eventing: its `Subscribe` is answered `ter:UnknownAction`. For events, use a pull point or
+  the `Subscribe` of WS-BaseNotification.
+
+There is no MPEG-4 nor G.726 either.
 
 ## Configuration
 
 A JSON file, `--config`, says what flags cannot: the profiles of a camera, event policies
-and clips of your own. [docs/configuration.md](docs/configuration.md) describes it.
+and clips of your own. [docs/configuration.md](docs/configuration.md) describes it, and has
+[the limits](docs/configuration.md#limits) that a client may meet.
 
 ## Changing it
 
