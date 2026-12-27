@@ -195,7 +195,7 @@ func (s *service) legacyDevice() *legacyDevice {
 func (s *service) getCapabilities(request *etree.Element) (any, error) {
 	const all = "All"
 	asked := map[string]bool{}
-	for _, e := range request.SelectElements("Category") {
+	for _, e := range said(request, "Category") {
 		category := value(e)
 		switch {
 		case category == all || category == "Device" ||

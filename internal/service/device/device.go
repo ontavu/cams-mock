@@ -52,13 +52,20 @@ type operation struct {
 
 // New is the device service of a camera, ONVIF Core section 8, with what Profile S asks
 // of it. It tells of itself, then of each service that is offered, in their order. It
-// panics on an Offered of another Category than Media or Events, which is a mistake of the
-// program.
+// panics on a mistake of the program in what is offered: another Category than Media or
+// Events, one given twice, or an Offered that lacks a field.
 func New(cam *camera.Camera, offered ...Offered) soap.Service {
+	given := map[string]bool{}
 	for _, o := range offered {
-		if o.Category != categoryMedia && o.Category != categoryEvents {
+		switch {
+		case o.Category != categoryMedia && o.Category != categoryEvents:
 			panic(fmt.Sprintf("device: an offered service of the category %q", o.Category))
+		case given[o.Category]:
+			panic(fmt.Sprintf("device: two offered services of the category %q", o.Category))
+		case o.Namespace == "" || o.Path == "" || o.Capabilities == nil || o.Legacy == nil:
+			panic(fmt.Sprintf("device: the offered service of the category %q lacks a field", o.Category))
 		}
+		given[o.Category] = true
 	}
 	s := &service{cam: cam, offered: slices.Clone(offered)}
 	operations := map[string]soap.Operation{}
@@ -163,6 +170,8 @@ func fault(operation string, err error) error {
 		case "SetNTP":
 			sub = "ter:InvalidDnsName"
 		}
+	case errors.Is(err, camera.ErrBadMTU):
+		sub = "ter:InvalidMtuValue"
 	case errors.Is(err, camera.ErrNTPInUse):
 		sub = "ter:TimeSyncedToNtp"
 	case errors.Is(err, camera.ErrNoNTPServer):
@@ -219,6 +228,30 @@ func list(e *etree.Element, name string) ([]*etree.Element, error) {
 		return found, nil
 	}
 	return nil, soap.InvalidArgs("there is no %s in %s", name, e.Tag)
+}
+
+// said are the elements of that name in e that say something, for where an operation has
+// them optional: one that is empty throughout is as absent. A client that writes all of
+// its types, as that of onvif/v2, writes so what it has not set.
+func said(e *etree.Element, name string) []*etree.Element {
+	return slices.DeleteFunc(e.SelectElements(name), empty)
+}
+
+// empty tells whether there is no text but white space in e, nor in anything under it.
+func empty(e *etree.Element) bool {
+	for _, token := range e.Child {
+		switch t := token.(type) {
+		case *etree.CharData:
+			if strings.Trim(t.Data, " \t\r\n") != "" { // the white space of XML 1.0, section 2.3
+				return false
+			}
+		case *etree.Element:
+			if !empty(t) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // value is the text of e without the white space around it. It is copied, so that what

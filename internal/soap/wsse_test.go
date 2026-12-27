@@ -145,8 +145,12 @@ func TestToken(t *testing.T) {
 		"not in ASCII":       {newToken("é b", "pässword", noon).String(), ""},
 		"white space around": {strings.ReplaceAll(newToken("admin", "s3cr3t", noon).String(), "><", ">\n\t<"), ""},
 		"white space in them": {admin(func(u *usernameToken) {
-			u.nonce, u.created, u.user = "\n "+u.nonce+"\t", " "+u.created+"\n", "\n admin "
+			u.nonce, u.created = "\n "+u.nonce+"\t", " "+u.created+"\n"
 		}).String(), ""},
+		// That of a name counts: it is an xs:string, the AttributedString of WS-Security.
+		"white space around the name": {admin(func(u *usernameToken) {
+			u.user = "\n admin "
+		}).String(), wrong},
 		"white space at its digest": {strings.Replace(newToken("admin", "s3cr3t", noon).String(), "</w:Password>", "\n </w:Password>", 1), ""},
 		"the wrong password":        {newToken("admin", "S3cr3t", noon).String(), wrong},
 		"that of another":           {newToken("admin", "other", noon).String(), wrong},
@@ -386,9 +390,8 @@ func TestNoName(t *testing.T) {
 	nameless := login{password: "s3cr3t", nonce: nonce}.header()
 	unnamed := newToken("", "s3cr3t", noon).String()
 	for name, w := range map[string]*httptest.ResponseRecorder{
-		"no Username":        post(h, envelope(unnamed, get)),
-		"an empty one":       post(h, envelope(strings.Replace(unnamed, "<w:Password", "<w:Username/><w:Password", 1), get)),
-		"one of white space": post(h, envelope(newToken(" \n", "s3cr3t", noon).String(), get)),
+		"no Username":  post(h, envelope(unnamed, get)),
+		"an empty one": post(h, envelope(strings.Replace(unnamed, "<w:Password", "<w:Username/><w:Password", 1), get)),
 	} {
 		t.Run(name, func(t *testing.T) { refused(t, w) })
 	}
@@ -401,8 +404,9 @@ func TestNoName(t *testing.T) {
 	if d.asked {
 		t.Error("the camera is asked for the account without a name")
 	}
-	// The same with a name.
+	// The same with a name, which white space alone is too.
 	ok(t, post(h, envelope(newToken("u", "s3cr3t", noon).String(), get)), in(ns.Device, "Done"))
+	ok(t, post(h, envelope(newToken(" ", "s3cr3t", noon).String(), get)), in(ns.Device, "Done"))
 	ok(t, post(h, envelope("", get), authorization(login{user: "u", password: "s3cr3t", nonce: nonce}.header())), in(ns.Device, "Done"))
 }
 
@@ -594,7 +598,7 @@ func TestToken_Kept(t *testing.T) {
 	before := inUse()
 	for range tokens {
 		u := newToken("admin", "s3cr3t", noon)
-		u.user += strings.Repeat(" ", padding)
+		u.nonce += strings.Repeat(" ", padding)
 		ok(t, post(h, envelope(u.String(), get)), in(ns.Device, "Done"))
 	}
 	if after := inUse(); after > before+tokens*padding/4 {

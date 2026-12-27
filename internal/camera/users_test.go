@@ -66,7 +66,7 @@ func TestUsers(t *testing.T) {
 		}
 	}
 	// A password may hold anything.
-	longest := camera.User{Name: strings.Repeat("é ", 21) + "n", Password: strings.Repeat("p\n\xff\x00", 32),
+	longest := camera.User{Name: strings.Repeat("é ", 32), Password: strings.Repeat("p\n\xff\x00", 32),
 		Level: camera.LevelUser}
 	must(t, c.CreateUsers([]camera.User{longest}))
 	want(a, longest)
@@ -76,6 +76,21 @@ func TestUsers(t *testing.T) {
 	must(t, c.SetUsers(nil))
 	must(t, c.DeleteUsers(nil))
 	want(a, longest)
+}
+
+// The bounds of a name and of a password are in characters, ONVIF Core table 12.
+func TestUsers_LengthInCharacters(t *testing.T) {
+	c := newCamera(t)
+	name, secret := strings.Repeat("é", 64), strings.Repeat("é", 128)
+	must(t, c.CreateUsers([]camera.User{{Name: name, Password: secret, Level: camera.LevelUser}}))
+	before := snapshot(t, c)
+	refused(t, c, before, c.CreateUsers([]camera.User{user(name+"é", camera.LevelUser)}),
+		camera.ErrLongName, "64 characters")
+	refused(t, c, before, c.SetUsers([]camera.User{{Name: name, Password: secret + "é", Level: camera.LevelUser}}),
+		camera.ErrLongPassword, "128 characters")
+	// What is not UTF-8 has no characters to count: it is no name, however long.
+	refused(t, c, before, c.CreateUsers([]camera.User{user(strings.Repeat("\xff", 65), camera.LevelUser)}),
+		camera.ErrBadSetting, "UTF-8")
 }
 
 // Each list has a good entry first: a bad one after it changes nothing.

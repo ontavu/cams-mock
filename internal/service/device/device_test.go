@@ -693,16 +693,36 @@ func TestAccess(t *testing.T) {
 	}
 }
 
+// Each mistake would else show at the first request of a client, or as a service that is
+// silently missing.
 func TestNewPanics(t *testing.T) {
 	cam := servicetest.Camera(t)
-	for _, category := range []string{"", "Device", "media", "PTZ", "All"} {
-		t.Run(category, func(t *testing.T) {
+	// Each is the good events service, but for one thing.
+	with := func(spoil func(*device.Offered)) device.Offered {
+		o := offeredEvents
+		spoil(&o)
+		return o
+	}
+	category := func(c string) device.Offered { return with(func(o *device.Offered) { o.Category = c }) }
+	for name, offered := range map[string]device.Offered{
+		"no category":                category(""),
+		"the device's category":      category("Device"),
+		"a category in another case": category("events"),
+		"a category of no service":   category("PTZ"),
+		"all the categories":         category("All"),
+		"a category given twice":     offeredMedia,
+		"no namespace":               with(func(o *device.Offered) { o.Namespace = "" }),
+		"no path":                    with(func(o *device.Offered) { o.Path = "" }),
+		"no capabilities":            with(func(o *device.Offered) { o.Capabilities = nil }),
+		"no Legacy":                  with(func(o *device.Offered) { o.Legacy = nil }),
+	} {
+		t.Run(name, func(t *testing.T) {
 			defer func() {
 				if recover() == nil {
-					t.Errorf("a service of the category %q is taken", category)
+					t.Errorf("the service %+v is taken", offered)
 				}
 			}()
-			device.New(cam, offeredMedia, device.Offered{Namespace: "urn:other", Category: category})
+			device.New(cam, offeredMedia, offered)
 		})
 	}
 }
@@ -714,6 +734,119 @@ func TestNotSupported(t *testing.T) {
 		"SetHostnameFromDHCP", "GetSystemLog", "GetRemoteDiscoveryMode"} {
 		l.refuses(t, "<tds:"+name+"/>", "Receiver ter:ActionNotSupported")
 	}
+}
+
+// A camera of which all that its replies show of it is another than that of start: a value
+// of that one, written in a reply, would pass every other test.
+func TestAnotherCamera(t *testing.T) {
+	cam := servicetest.Camera(t, func(spec *camera.Spec) {
+		spec.Host, spec.HTTPPort = "2001:db8::2", 8099
+		spec.UUID, spec.Version = "0b5e3c1a-7d2f-4a9b-8c6e-1f2a3b4c5d6e", "9.8.7"
+	})
+	server := servicetest.Serve(t, cam, device.New(cam, offeredMedia, offeredEvents))
+	there := strings.NewReplacer("127.0.0.1:8081", "[2001:db8::2]:8099").Replace
+	network := interfaceTree{
+		enabled: "true", mtu: "1500", ipv4Enabled: "false", ipv4DHCP: "false",
+		ipv6Enabled: "true", advert: "false", ipv6DHCP: "Off", ipv6: []string{"2001:db8::2/64"},
+	}.String()
+	for _, x := range []struct{ request, want string }{
+		{"<tds:GetCapabilities/>", there(nest("tds:GetCapabilitiesResponse",
+			nest("tds:Capabilities", legacyDeviceTree, legacyEventsTree, legacyMediaTree)))},
+		{request("GetServices", in("tds:IncludeCapability", "true")), there(nest("tds:GetServicesResponse",
+			serviceTree(ns.Device, "device_service", deviceCapabilities),
+			serviceTree(ns.Media, "media_service", trtCapabilities),
+			serviceTree(ns.Event, "event_service", tevCapabilities)))},
+		{"<tds:GetDeviceInformation/>", `tds:GetDeviceInformationResponse
+  tds:Manufacturer "ontavu"
+  tds:Model "cams-mock"
+  tds:FirmwareVersion "9.8.7"
+  tds:SerialNumber "0b5e3c1a-7d2f-4a9b-8c6e-1f2a3b4c5d6e"
+  tds:HardwareId "cams-mock"
+`},
+		{"<tds:GetEndpointReference/>", `tds:GetEndpointReferenceResponse
+  tds:GUID "urn:uuid:0b5e3c1a-7d2f-4a9b-8c6e-1f2a3b4c5d6e"
+`},
+		// The MAC address is of the last five bytes of the UUID.
+		{"<tds:GetNetworkInterfaces/>", strings.Replace(network, "02:39:c3:33:e5:eb", "02:2a:3b:4c:5d:6e", 1)},
+	} {
+		if got := server.Post(t, "admin", path, x.request).Tree(); got != x.want {
+			t.Errorf("%s\nis answered\n%swant\n%s", x.request, got, x.want)
+		}
+	}
+}
+
+// The client of onvif/v2 writes every field of its types, the unset ones empty. Where an
+// element is optional and empty throughout it is as absent, so that one field can be set.
+func TestOneFieldAlone(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := start(t)
+		c := l.server.Client(t, "admin")
+
+		call(client.Call_SetDNS, client.SetDNS{FromDHCP: true}, anything)(t, c)
+		l.answers(t, "<tds:GetDNS/>", dnsTree("true"))
+		call(client.Call_SetDNS, client.SetDNS{SearchDomain: "example.org"}, anything)(t, c)
+		l.answers(t, "<tds:GetDNS/>", dnsTree("false", "tt:SearchDomain \"example.org\"\n"))
+		call(client.Call_SetDNS, client.SetDNS{DNSManual: onvif.IPAddress{Type: "IPv4", IPv4Address: "192.0.2.1"}}, anything)(t, c)
+		l.answers(t, "<tds:GetDNS/>", dnsTree("false", manual("DNSManual", "IPv4", "192.0.2.1")))
+
+		call(client.Call_SetNTP, client.SetNTP{FromDHCP: true}, anything)(t, c)
+		l.answers(t, "<tds:GetNTP/>", ntpTree("true"))
+		call(client.Call_SetNTP, client.SetNTP{NTPManual: onvif.NetworkHost{Type: "IPv4", IPv4Address: "192.0.2.2"}}, anything)(t, c)
+		l.answers(t, "<tds:GetNTP/>", ntpTree("false", manual("NTPManual", "IPv4", "192.0.2.2")))
+
+		gateway := func(set client.SetNetworkDefaultGateway, want ...string) {
+			t.Helper()
+			call(client.Call_SetNetworkDefaultGateway, set, anything)(t, c)
+			l.answers(t, "<tds:GetNetworkDefaultGateway/>", gatewayTree(want...))
+		}
+		gateway(client.SetNetworkDefaultGateway{IPv4Address: "192.0.2.254"}, "tt:IPv4Address \"192.0.2.254\"\n")
+		gateway(client.SetNetworkDefaultGateway{IPv6Address: "2001:db8::fe"}, "tt:IPv6Address \"2001:db8::fe\"\n")
+		gateway(client.SetNetworkDefaultGateway{})
+
+		call(client.Call_GetCapabilities, client.GetCapabilities{}, func(r client.GetCapabilitiesResponse) bool {
+			c := r.Capabilities
+			return c.Device.XAddr == "http://127.0.0.1:8081/onvif/device_service" &&
+				c.Events.XAddr == "http://127.0.0.1:8081/onvif/event_service" &&
+				c.Media.XAddr == "http://127.0.0.1:8081/onvif/media_service"
+		})(t, c)
+
+		// Without a zone, the one that was set stays.
+		l.accepts(t, setDateTime("Manual", "false", timeZone("EST5")))
+		call(client.Call_SetSystemDateAndTime, client.SetSystemDateAndTime{DateTimeType: "Manual",
+			UTCDateTime: onvif.DateTime{Time: onvif.Time{Hour: 13, Minute: 45, Second: 27},
+				Date: onvif.Date{Year: 2031, Month: 7, Day: 15}}}, anything)(t, l.server.Client(t, "admin"))
+		l.answers(t, "<tds:GetSystemDateAndTime/>",
+			clockTree(t, "Manual", "false", "EST5", "2031-07-15 13:45:27", "2031-07-15 08:45:27"))
+	})
+}
+
+// refusedByClient fails the test unless the client is told ter:InvalidArgVal, for a reason
+// that has these words, and unless all is as it was before.
+func refusedByClient[Q, R any](t *testing.T, l *lab, ask func(context.Context, *networking.Client, Q) (R, error), request Q, words string) {
+	t.Helper()
+	before := l.state()
+	_, err := ask(t.Context(), l.server.Client(t, "admin"), request)
+	if err == nil || !strings.Contains(err.Error(), "ter:InvalidArgVal") || !strings.Contains(err.Error(), words) {
+		t.Errorf("the client is told %v, want ter:InvalidArgVal and %q", err, words)
+	}
+	if after := l.state(); after != before {
+		t.Errorf("%+v is refused, and changed\n%s\ninto\n%s", request, before, after)
+	}
+}
+
+// What the client writes for a field that is not set is not always nothing. A 0 is a
+// value, and is refused as such. And an Enabled that is not set is false: to take the rest
+// of a SetNetworkInterfaces would switch the interface off without a word.
+func TestWrittenThoughNotSet(t *testing.T) {
+	l := start(t)
+	// Without a date, the UTCDateTime is one of zeros.
+	refusedByClient(t, l, client.Call_SetSystemDateAndTime,
+		client.SetSystemDateAndTime{DateTimeType: "Manual", TimeZone: onvif.TimeZone{TZ: "EST5"}}, "there is no 0-0-0 0:0:0")
+	// Without a port, the Port is 0.
+	refusedByClient(t, l, client.Call_SetNetworkProtocols,
+		client.SetNetworkProtocols{NetworkProtocols: []onvif.NetworkProtocol{{Name: "RTSP", Enabled: true}}}, "port 0")
+	refusedByClient(t, l, client.Call_SetNetworkInterfaces, client.SetNetworkInterfaces{InterfaceToken: "eth0",
+		NetworkInterface: onvif.NetworkInterfaceSetConfiguration{MTU: 1400}}, "is not an address of IPv4")
 }
 
 // missing gives a request without each of its elements in turn, by the path of what is not
@@ -758,6 +891,7 @@ func TestMissing(t *testing.T) {
 		"SetNetworkDefaultGateway/IPv4Address":      true,
 		"SetNetworkDefaultGateway/IPv6Address":      true,
 		"SetSystemDateAndTime/TimeZone":             true,
+		"SetSystemDateAndTime/TimeZone/TZ":          true, // the TimeZone left is empty, and so as absent
 		"SetSystemDateAndTime/UTCDateTime":          true,
 	}
 	other := map[string]string{ // ONVIF Core section 8.4.6

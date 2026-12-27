@@ -71,8 +71,14 @@ func (h *handler) checkToken(token *etree.Element, quiet bool) (identity, error)
 		twice = cmp.Or(twice, err)
 		return found
 	}
-	user, sent := textOf(part(ns.WSSE, "Username")), part(ns.WSSE, "Password")
+	username, sent := part(ns.WSSE, "Username"), part(ns.WSSE, "Password")
 	nonce, created := textOf(part(ns.WSSE, "Nonce")), textOf(part(ns.WSU, "Created"))
+	// The name is an xs:string, the AttributedString of WS-Security, whose white space
+	// counts: it is taken as it is written.
+	var user string
+	if username != nil {
+		user = username.Text()
+	}
 	refuse := func(reason string) (identity, error) {
 		return identity{}, denied(user, reason, notAuthorized())
 	}

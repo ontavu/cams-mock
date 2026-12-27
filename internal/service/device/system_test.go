@@ -84,6 +84,11 @@ func TestSystemDateAndTime(t *testing.T) {
 			"Manual", "true", "<+0545>-5:45", "2031-07-15 13:45:27", "2031-07-15 19:30:27")
 		set(setDateTime("Manual", "false", utcDateTime("2032", "2", "29", "23", "59", "59")),
 			"Manual", "false", "<+0545>-5:45", "2032-02-29 23:59:59", "2032-03-01 05:44:59")
+		// A TimeZone that is empty throughout is as absent: the zone stays.
+		for _, empty := range []string{in("tds:TimeZone", ""), timeZone(""), timeZone(" \n ")} {
+			set(setDateTime("Manual", "false", empty),
+				"Manual", "false", "<+0545>-5:45", "2032-02-29 23:59:59", "2032-03-01 05:44:59")
+		}
 		// The first and the last year that a clock can have.
 		set(setDateTime("Manual", "false", timeZone("EST5"), utcDateTime("1970", "1", "1", "0", "0", "0")),
 			"Manual", "false", "EST5", "1970-01-01 00:00:00", "1969-12-31 19:00:00")
@@ -141,11 +146,13 @@ func TestSystemDateAndTimeRefused(t *testing.T) {
 		l.refuses(t, setDateTime("Manual", "false", good, utcDateTime(c[0], c[1], c[2], c[3], c[4], c[5])), date)
 	}
 	now := utcDateTime("2031", "7", "15", "12", "0", "0")
-	for _, tz := range []string{"", " ", "x", "CET", "CET-25", "Europe/Paris", strings.Repeat("a", 65)} {
+	for _, tz := range []string{"x", "CET", "CET-25", "Europe/Paris", strings.Repeat("a", 65)} {
 		l.refuses(t, setDateTime("Manual", "true", timeZone(tz), now), zone)
 		l.refuses(t, setDateTime("NTP", "true", timeZone(tz)), zone)
 	}
-	l.refuses(t, setDateTime("Manual", "true", in("tds:TimeZone", ""), now), invalidArgs)
+	// A TimeZone that says something has to have a TZ, and one that is not empty.
+	l.refuses(t, setDateTime("Manual", "true", in("tds:TimeZone", in("tt:TZ", "")+"x"), now), zone)
+	l.refuses(t, setDateTime("Manual", "true", in("tds:TimeZone", "x"), now), invalidArgs)
 	l.refuses(t, setDateTime("Manual", "true", in("tds:UTCDateTime", ""), good), invalidArgs)
 	for _, kind := range []string{"", "Automatic", "manual", "ntp"} {
 		l.refuses(t, setDateTime(kind, "true", good, now), invalidValue)

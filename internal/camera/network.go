@@ -27,23 +27,20 @@ import (
 // What a change of the network is refused with, beside ErrBadSetting.
 const (
 	ErrBadHostname = utils.ConstError("bad host name")
+	ErrBadMTU      = utils.ConstError("bad MTU")
 	ErrNTPInUse    = utils.ConstError("the clock follows NTP, which needs a server")
 )
 
-// The limits of the network, for a client to be told.
-const (
-	// MaxNTPServers is how many NTP servers a camera holds.
-	MaxNTPServers = maxEntries
-
-	MinMTU, MaxMTU = 68, 9000 // the least of IPv4, RFC 791 section 3.2; a jumbo frame
-	MinMTUv6       = 1280     // with IPv6, RFC 8200 section 5
-)
+// MaxNTPServers is how many NTP servers a camera holds.
+const MaxNTPServers = maxEntries
 
 const (
 	// maxEntries bounds each list of the network.
 	maxEntries = 8
 
-	initialMTU = 1500
+	minMTU, maxMTU = 68, 9000 // the least of IPv4, RFC 791 section 3.2; a jumbo frame
+	minMTUv6       = 1280     // RFC 8200 section 5
+	initialMTU     = 1500
 
 	maxHostnameLen = 253 // RFC 1035 section 2.3.4, written without the last dot
 	maxDNSLabelLen = 63  // RFC 1035 section 2.3.4
@@ -60,7 +57,7 @@ const (
 // Network is what the camera says of its network. It is for show: nothing of it
 // changes the host, the camera's addresses, or where the mock listens.
 type Network struct {
-	Hostname   string // empty: from DHCP, ONVIF Core section 8.2.2
+	Hostname   string // never empty: the camera takes none from DHCP
 	DNS        DNS
 	NTP        NTP
 	Interfaces []Interface // one
@@ -203,7 +200,7 @@ func (c *Camera) UpdateNetwork(f func(*Network) error) error {
 
 // check tells whether n can take the place of have.
 func (n Network) check(have Network) error {
-	if n.Hostname != "" && !isHostname(n.Hostname) {
+	if !isHostname(n.Hostname) {
 		return badHostname("hostname", n.Hostname)
 	}
 	for _, domain := range n.DNS.Search {
@@ -266,12 +263,12 @@ func (n Network) check(have Network) error {
 }
 
 func (i Interface) check() error {
-	least := MinMTU
+	least := minMTU
 	if i.IPv6.Enabled {
-		least = MinMTUv6
+		least = minMTUv6
 	}
-	if err := checkRange("MTU", i.MTU, least, MaxMTU); err != nil {
-		return err
+	if i.MTU < least || i.MTU > maxMTU {
+		return fmt.Errorf("%w: %d: want %d to %d", ErrBadMTU, i.MTU, least, maxMTU)
 	}
 	if !slices.Contains([]string{"Auto", "Stateful", "Stateless", dhcpOff}, i.IPv6.DHCP) {
 		return fmt.Errorf("%w: DHCP for IPv6 %s: want Auto, Stateful, Stateless or Off", ErrBadSetting, quote(i.IPv6.DHCP))

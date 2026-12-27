@@ -88,7 +88,9 @@ func TestGetCapabilities(t *testing.T) {
 		{"PTZ after a good one", all, []string{"Device", "PTZ"}, "", noService},
 		{"a word", all, []string{"Recording"}, "", invalidValue},
 		{"in another case", all, []string{"media"}, "", invalidValue},
-		{"empty", all, []string{""}, "", invalidValue},
+		{"empty", all, []string{""}, reply(legacyDeviceTree, legacyEventsTree, legacyMediaTree), ""},
+		{"white space", all, []string{" \n "}, reply(legacyDeviceTree, legacyEventsTree, legacyMediaTree), ""},
+		{"empty beside one", all, []string{"", "Media"}, reply(legacyMediaTree), ""},
 		{"a word after all", all, []string{"All", "x"}, "", invalidValue},
 	} {
 		t.Run(c.name, func(t *testing.T) {

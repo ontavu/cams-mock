@@ -41,8 +41,8 @@ const (
 // The limits of the users, for a client to be told.
 const (
 	MaxUsers       = 32
-	MaxUserNameLen = 64  // bytes
-	MaxPasswordLen = 128 // bytes
+	MaxUserNameLen = 64  // characters, as ONVIF Core table 12 counts
+	MaxPasswordLen = 128 // characters
 )
 
 // Level is what a user may do, ONVIF Core section 5.12.2.
@@ -74,10 +74,10 @@ func (u User) check() error {
 	switch {
 	case u.Name == "":
 		return fmt.Errorf("%w: it is empty", ErrShortName)
-	case len(u.Name) > MaxUserNameLen:
-		return fmt.Errorf("%w: %s: want at most %d bytes", ErrLongName, quote(u.Name), MaxUserNameLen)
-	case !utf8.ValidString(u.Name) || strings.ContainsFunc(u.Name, unicode.IsControl):
+	case !utf8.ValidString(u.Name) || strings.ContainsFunc(u.Name, unicode.IsControl): // before it is counted
 		return fmt.Errorf("%w: user %s: want a name in UTF-8, without control characters", ErrBadSetting, quote(u.Name))
+	case utf8.RuneCountInString(u.Name) > MaxUserNameLen:
+		return fmt.Errorf("%w: %s: want at most %d characters", ErrLongName, quote(u.Name), MaxUserNameLen)
 	case u.Level == LevelAnonymous:
 		return fmt.Errorf("%w: %s", ErrAnonymous, quote(u.Name))
 	case u.Level != LevelAdministrator && u.Level != LevelOperator && u.Level != LevelUser:
@@ -85,8 +85,8 @@ func (u User) check() error {
 			ErrBadSetting, quote(u.Name), quote(string(u.Level)))
 	case u.Password == "":
 		return fmt.Errorf("%w: user %s: it is empty", ErrWeakPassword, quote(u.Name))
-	case len(u.Password) > MaxPasswordLen:
-		return fmt.Errorf("%w: user %s: want at most %d bytes", ErrLongPassword, quote(u.Name), MaxPasswordLen)
+	case utf8.RuneCountInString(u.Password) > MaxPasswordLen:
+		return fmt.Errorf("%w: user %s: want at most %d characters", ErrLongPassword, quote(u.Name), MaxPasswordLen)
 	}
 	return nil
 }

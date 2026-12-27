@@ -24,24 +24,29 @@ import (
 	"github.com/ontavu/cams-mock/internal/camera"
 )
 
-// hostnameTree is the reply of GetHostname; an empty name is from DHCP.
+// hostnameTree is the reply of GetHostname. The camera has a name of its own, and takes
+// none from DHCP.
 func hostnameTree(name string) string {
-	blocks := []string{"tt:FromDHCP \"true\"\n"}
-	if name != "" {
-		blocks = []string{"tt:FromDHCP \"false\"\n", "tt:Name \"" + name + "\"\n"}
-	}
-	return nest("tds:GetHostnameResponse", nest("tds:HostnameInformation", blocks...))
+	return nest("tds:GetHostnameResponse", nest("tds:HostnameInformation",
+		"tt:FromDHCP \"false\"\n", "tt:Name \""+name+"\"\n"))
 }
 
 func TestHostname(t *testing.T) {
 	l := start(t)
-	// An empty name asks for that of DHCP, ONVIF Core section 8.2.2.
-	l.accepts(t, request("SetHostname", in("tds:Name", "")))
-	l.answers(t, "<tds:GetHostname/>", hostnameTree(""))
 	l.accepts(t, request("SetHostname", in("tds:Name", "\n  Garage-2.example.org ")))
 	l.answers(t, "<tds:GetHostname/>", hostnameTree("Garage-2.example.org"))
+
+	const bad = "Sender ter:InvalidArgVal ter:InvalidHostname"
 	for _, name := range []string{"-garage", "garage_2", "gar age", "a..b", "192.0.2.1", strings.Repeat("a", 64)} {
-		l.refuses(t, request("SetHostname", in("tds:Name", name)), "Sender ter:InvalidArgVal ter:InvalidHostname")
+		l.refuses(t, request("SetHostname", in("tds:Name", name)), bad)
+	}
+	// An empty name is one of these: it would ask for that of DHCP, but only of a device
+	// that says the capability HostnameFromDHCP, ONVIF Core section 8.2.2.
+	for _, name := range []string{
+		in("tds:Name", ""), in("tds:Name", " \n\t "), "<tds:Name/>",
+		`<tds:Name xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:nil="true"/>`,
+	} {
+		l.refuses(t, request("SetHostname", name), bad)
 	}
 	l.refuses(t, "<tds:SetHostname/>", invalidArgs)
 }
@@ -88,13 +93,21 @@ func TestDNS(t *testing.T) {
 		server("IPv6", "ns.example.org"):   ipv6,
 		server("IPv5", "192.0.2.1"):        invalidValue,
 		in("tds:DNSManual", in("tt:Type", "IPv4")+in("tt:IPv6Address", "2001:db8::1")): invalidArgs,
+		in("tds:DNSManual", in("tt:Type", "")+in("tt:IPv4Address", "192.0.2.1")):       invalidValue,
 		in("tds:SearchDomain", "bad_domain"):                                           invalidValue,
-		in("tds:SearchDomain", ""):                                                     invalidValue,
 		strings.Repeat(server("IPv4", "192.0.2.2"), 8):                                 invalidValue, // nine
 		strings.Repeat(in("tds:SearchDomain", "a"), 8):                                 invalidValue,
 	} {
 		l.refuses(t, with(bad), want)
 	}
+
+	// An element that is empty throughout is as absent, the others being taken.
+	l.accepts(t, request("SetDNS", in("tds:FromDHCP", "false"),
+		in("tds:SearchDomain", ""), in("tds:SearchDomain", "example.net"), in("tds:SearchDomain", " \n "),
+		in("tds:DNSManual", address("", " ")), in("tds:DNSManual", address("IPv4", "192.0.2.3")), "<tds:DNSManual/>",
+		in("tds:DNSManual", address("IPv6", "2001:db8::53"))))
+	l.answers(t, "<tds:GetDNS/>", dnsTree("false", "tt:SearchDomain \"example.net\"\n",
+		manual("DNSManual", "IPv4", "192.0.2.3"), manual("DNSManual", "IPv6", "2001:db8::53")))
 
 	// What a request does not name is no more.
 	l.accepts(t, request("SetDNS", in("tds:FromDHCP", "false")))
@@ -115,10 +128,16 @@ func TestNTP(t *testing.T) {
 		}
 		return in("tds:NTPManual", in("tt:Type", family)+in(name, text))
 	}
+	// An address is kept in its canonical form, RFC 5952; an element that is empty
+	// throughout is as absent.
 	l.accepts(t, request("SetNTP", in("tds:FromDHCP", "true"),
-		ntp("IPv4", "192.0.2.2"), ntp("IPv6", "2001:db8::2"), ntp("DNS", " ntp.example.org ")))
+		ntp("IPv4", "192.0.2.2"), ntp("IPv6", "2001:db8::2"), in("tds:NTPManual", in("tt:Type", "")+in("tt:DNSname", " ")),
+		ntp("DNS", " ntp.example.org "), ntp("IPv6", "2001:0DB8:0000:0000:0000:0000:0000:0003"),
+		ntp("IPv4", "192.0.2.4"), ntp("DNS", "time.example.net")))
 	l.answers(t, "<tds:GetNTP/>", ntpTree("true", manual("NTPManual", "IPv4", "192.0.2.2"),
-		manual("NTPManual", "IPv6", "2001:db8::2"), "tt:NTPManual\n  tt:Type \"DNS\"\n  tt:DNSname \"ntp.example.org\"\n"))
+		manual("NTPManual", "IPv6", "2001:db8::2"), "tt:NTPManual\n  tt:Type \"DNS\"\n  tt:DNSname \"ntp.example.org\"\n",
+		manual("NTPManual", "IPv6", "2001:db8::3"), manual("NTPManual", "IPv4", "192.0.2.4"),
+		"tt:NTPManual\n  tt:Type \"DNS\"\n  tt:DNSname \"time.example.net\"\n"))
 
 	const name = "Sender ter:InvalidArgVal ter:InvalidDnsName"
 	with := func(servers ...string) string {
@@ -132,6 +151,7 @@ func TestNTP(t *testing.T) {
 		ntp("IPv4", "ntp.example.org"):  "Sender ter:InvalidArgVal ter:InvalidIPv4Address",
 		ntp("IPv6", "::ffff:192.0.2.1"): "Sender ter:InvalidArgVal ter:InvalidIPv6Address",
 		ntp("Name", "ntp.example.org"):  invalidValue,
+		in("tds:NTPManual", in("tt:Type", "")+in("tt:IPv4Address", "192.0.2.1")):    invalidValue,
 		in("tds:NTPManual", in("tt:Type", "DNS")+in("tt:IPv4Address", "192.0.2.1")): invalidArgs,
 		strings.Repeat(ntp("IPv4", "192.0.2.3"), 8):                                 invalidValue,
 	} {
@@ -189,10 +209,10 @@ func TestNetworkInterfaces(t *testing.T) {
 		in("tt:Enabled", "false"), in("tt:MTU", "1400"),
 		in("tt:IPv4", in("tt:Enabled", "false")+prefixed("10.1.2.3", "16")+prefixed("10.1.2.4", "32")+in("tt:DHCP", "true")),
 		in("tt:IPv6", in("tt:Enabled", "true")+in("tt:AcceptRouterAdvert", "true")+
-			prefixed("2001:db8::5", "48")+in("tt:DHCP", "Stateless"))), rebootNeeded(true))
+			prefixed("2001:db8::5", "48")+prefixed("2001:db8::7", "56")+in("tt:DHCP", "Stateless"))), rebootNeeded(true))
 	now := interfaceTree{
 		enabled: "false", mtu: "1400", ipv4Enabled: "false", ipv4DHCP: "true", ipv4: []string{"10.1.2.3/16", "10.1.2.4/32"},
-		ipv6Enabled: "true", advert: "true", ipv6DHCP: "Stateless", ipv6: []string{"2001:db8::5/48"},
+		ipv6Enabled: "true", advert: "true", ipv6DHCP: "Stateless", ipv6: []string{"2001:db8::5/48", "2001:db8::7/56"},
 	}
 	l.answers(t, "<tds:GetNetworkInterfaces/>", now.String())
 
@@ -210,6 +230,7 @@ func TestNetworkInterfaces(t *testing.T) {
 		{setNetwork(in("tt:IPv4", in("tt:DHCP", "false"))), true, func() { now.ipv4DHCP = "false" }},
 		{setNetwork(in("tt:IPv6", in("tt:AcceptRouterAdvert", "false")+in("tt:Enabled", "false"))), false,
 			func() { now.advert, now.ipv6Enabled = "false", "false" }},
+		{setNetwork(in("tt:IPv6", in("tt:AcceptRouterAdvert", "true"))), false, func() { now.advert = "true" }},
 		{setNetwork(in("tt:IPv6", prefixed("2001:db8::6", "128"))), true, func() { now.ipv6 = []string{"2001:db8::6/128"} }},
 		{setNetwork(in("tt:IPv6", in("tt:DHCP", "Auto"))), true, func() { now.ipv6DHCP = "Auto" }},
 		{setNetwork(in("tt:IPv6", in("tt:DHCP", "Stateful"))), true, func() { now.ipv6DHCP = "Stateful" }},
@@ -239,10 +260,16 @@ func TestNetworkInterfacesRefused(t *testing.T) {
 	for _, c := range []struct{ request, want string }{
 		{request("SetNetworkInterfaces", in("tds:InterfaceToken", "eth1"), in("tds:NetworkInterface", good)), noInterface},
 		{request("SetNetworkInterfaces", in("tds:InterfaceToken", ""), in("tds:NetworkInterface", good)), noInterface},
+		{request("SetNetworkInterfaces", in("tds:InterfaceToken", "eth1"), in("tds:NetworkInterface", in("tt:MTU", "67"))),
+			noInterface},
 		{setNetwork(good, in("tt:MTU", "67")), mtu},
 		{setNetwork(good, in("tt:MTU", "9001")), mtu},
 		{setNetwork(good, in("tt:MTU", "-1500")), mtu},
 		{setNetwork(good, in("tt:MTU", "1279"), in("tt:IPv6", in("tt:Enabled", "true"))), mtu},
+		// Here an element that is empty throughout is not as absent: a client that writes all
+		// of its types writes an Enabled of false too, and to take the rest would switch off
+		// without a word.
+		{setNetwork(good, in("tt:IPv4", "<tt:Manual/>")), invalidArgs},
 		{setNetwork(good, in("tt:IPv4", prefixed("10.0.0.256", "24"))), ipv4},
 		{setNetwork(good, in("tt:IPv4", prefixed("2001:db8::1", "24"))), ipv4},
 		{setNetwork(good, in("tt:IPv4", prefixed("::ffff:10.0.0.1", "24"))), ipv4},
@@ -355,7 +382,7 @@ func TestGateway(t *testing.T) {
 
 	const bad = "Sender ter:InvalidArgVal ter:InvalidGatewayAddress"
 	for _, address := range []string{
-		in("tds:IPv4Address", "2001:db8::1"), in("tds:IPv4Address", "gateway"), in("tds:IPv4Address", ""),
+		in("tds:IPv4Address", "2001:db8::1"), in("tds:IPv4Address", "gateway"),
 		in("tds:IPv6Address", "192.0.2.1"), in("tds:IPv6Address", "::ffff:192.0.2.1"), in("tds:IPv6Address", "fe80::1%eth0"),
 	} {
 		l.refuses(t, request("SetNetworkDefaultGateway", in("tds:IPv4Address", "192.0.2.9"), address), bad)
@@ -364,6 +391,13 @@ func TestGateway(t *testing.T) {
 	if got := l.cam.Network().Gateways; len(got) != 3 || got[0] != netip.MustParseAddr("192.0.2.254") {
 		t.Errorf("the gateways are %v", got)
 	}
+
+	// An element that is empty throughout is as absent, the others being taken.
+	l.accepts(t, request("SetNetworkDefaultGateway",
+		in("tds:IPv4Address", ""), in("tds:IPv4Address", "192.0.2.253"), in("tds:IPv6Address", " \n "),
+		in("tds:IPv6Address", "2001:db8::fd")))
+	l.answers(t, "<tds:GetNetworkDefaultGateway/>",
+		gatewayTree("tt:IPv4Address \"192.0.2.253\"\n", "tt:IPv6Address \"2001:db8::fd\"\n"))
 
 	// A request without an address leaves none.
 	l.accepts(t, "<tds:SetNetworkDefaultGateway/>")

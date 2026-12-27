@@ -133,17 +133,17 @@ func readHost(e *etree.Element) (string, error) {
 	}
 }
 
-// getHostname: a camera without a name is one that takes it from DHCP, section 8.2.1.
+// getHostname: the camera has a name of its own, and takes none from DHCP, section 8.2.1.
 func (s *service) getHostname(*etree.Element) (any, error) {
-	name := s.cam.Network().Hostname
 	return struct {
 		XMLName  xml.Name `xml:"tds:GetHostnameResponse"`
 		FromDHCP bool     `xml:"tds:HostnameInformation>tt:FromDHCP"`
-		Name     string   `xml:"tds:HostnameInformation>tt:Name,omitempty"`
-	}{FromDHCP: name == "", Name: name}, nil
+		Name     string   `xml:"tds:HostnameInformation>tt:Name"`
+	}{Name: s.cam.Network().Hostname}, nil
 }
 
-// setHostname: an empty name asks for that of DHCP, section 8.2.2.
+// setHostname: section 8.2.2. An empty name is refused as any other that is not one: it
+// asks for that of DHCP of a device alone that says the capability HostnameFromDHCP.
 func (s *service) setHostname(request *etree.Element) (any, error) {
 	name, err := word(request, "Name")
 	if err != nil {
@@ -177,10 +177,10 @@ func (s *service) setDNS(request *etree.Element) (any, error) {
 		return nil, err
 	}
 	dns := camera.DNS{FromDHCP: fromDHCP}
-	for _, e := range request.SelectElements("SearchDomain") {
+	for _, e := range said(request, "SearchDomain") {
 		dns.Search = append(dns.Search, value(e))
 	}
-	for _, e := range request.SelectElements("DNSManual") {
+	for _, e := range said(request, "DNSManual") {
 		a, err := readAddress(e)
 		if err != nil {
 			return nil, err
@@ -214,7 +214,7 @@ func (s *service) setNTP(request *etree.Element) (any, error) {
 		return nil, err
 	}
 	ntp := camera.NTP{FromDHCP: fromDHCP}
-	for _, e := range request.SelectElements("NTPManual") {
+	for _, e := range said(request, "NTPManual") {
 		server, err := readHost(e)
 		if err != nil {
 			return nil, err
@@ -355,14 +355,6 @@ func setInterface(set *etree.Element, to *camera.Interface) error {
 		if manual != nil {
 			to.IPv6.Addresses = manual
 		}
-	}
-	// The camera would refuse it too, without the subcode of the operation.
-	least := camera.MinMTU
-	if to.IPv6.Enabled {
-		least = camera.MinMTUv6
-	}
-	if to.MTU < least || to.MTU > camera.MaxMTU {
-		return soap.Invalid("ter:InvalidMtuValue", "the MTU %d: want %d to %d", to.MTU, least, camera.MaxMTU)
 	}
 	return nil
 }
@@ -514,7 +506,7 @@ func (s *service) getNetworkDefaultGateway(*etree.Element) (any, error) {
 func (s *service) setNetworkDefaultGateway(request *etree.Element) (any, error) {
 	var gateways []netip.Addr
 	for _, family := range []string{"IPv4", "IPv6"} {
-		for _, e := range request.SelectElements(family + "Address") {
+		for _, e := range said(request, family+"Address") {
 			a, ok := parseAddress(family, value(e))
 			if !ok {
 				return nil, soap.Invalid("ter:InvalidGatewayAddress", "%.64q is not an address of %s", value(e), family)

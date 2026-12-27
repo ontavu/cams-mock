@@ -16,11 +16,18 @@
 package device_test
 
 import (
+	"crypto/md5"
+	"encoding/hex"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/ontavu/cams-mock/internal/camera"
+	"github.com/ontavu/cams-mock/internal/ns"
+	"github.com/ontavu/cams-mock/internal/service/device"
+	"github.com/ontavu/cams-mock/internal/soap"
 	client "github.com/ontavu/onvif/v2/device"
 	"github.com/ontavu/onvif/v2/networking"
 )
@@ -47,6 +54,37 @@ func deleteRequest(names ...string) string {
 }
 
 func usersReply(users ...string) string { return nest("tds:GetUsersResponse", users...) }
+
+// digestLogin asks for GetDeviceInformation with a login of HTTP Digest, RFC 2617 section
+// 3.2.2, and gives the status of the reply.
+func digestLogin(t testing.TB, cam *camera.Camera, user, password string) int {
+	t.Helper()
+	handler := soap.NewHandler(device.Guard(cam), false, device.New(cam))
+	ask := func(authorization string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodPost, path, strings.NewReader(
+			`<s:Envelope xmlns:s="`+ns.SOAP+`" xmlns:tds="`+ns.Device+`"><s:Body><tds:GetDeviceInformation/></s:Body></s:Envelope>`))
+		r.Header.Set("Content-Type", "application/soap+xml")
+		if authorization != "" {
+			r.Header.Set("Authorization", authorization)
+		}
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		return w
+	}
+	challenge := ask("").Header().Get("WWW-Authenticate")
+	_, after, found := strings.Cut(challenge, `nonce="`)
+	nonce, _, _ := strings.Cut(after, `"`)
+	if !found {
+		t.Fatalf("no nonce in the challenge %q", challenge)
+	}
+	hash := func(text string) string {
+		sum := md5.Sum([]byte(text))
+		return hex.EncodeToString(sum[:])
+	}
+	response := hash(hash(user+":cams-mock:"+password) + ":" + nonce + ":00000001:c:auth:" + hash("POST:"+path))
+	return ask(`Digest username="` + user + `", realm="cams-mock", qop=auth, nc=00000001, cnonce="c", uri="` + path +
+		`", nonce="` + nonce + `", response="` + response + `"`).Code
+}
 
 // accounts fails the test unless the camera has these users, with their passwords.
 func accounts(t testing.TB, l *lab, want ...camera.User) {
@@ -92,6 +130,28 @@ func TestUsers(t *testing.T) {
 		t.Errorf("with the new password, the reply is %+v, %v", reply, err)
 	}
 
+	// The white space of a name is a part of it, to a token as to HTTP Digest: a name is an
+	// xs:string, the AttributedString of WS-Security.
+	zoes := l.server.Client(t, "viewer")
+	zoes.SetAuth(networking.ClientAuth{Username: " Zoé ", Password: "of Zoé"})
+	call(client.Call_GetDeviceInformation, client.GetDeviceInformation{}, func(r client.GetDeviceInformationResponse) bool {
+		return r.Model == "cams-mock"
+	})(t, zoes)
+	for name, want := range map[string]int{" Zoé ": http.StatusOK, "Zoé": http.StatusUnauthorized} {
+		if got := digestLogin(t, l.cam, name, "of Zoé"); got != want {
+			t.Errorf("by HTTP Digest, %q is answered %d, want %d", name, got, want)
+		}
+	}
+	// White space around the name of a user makes it the name of another, which nobody has.
+	for _, name := range []string{" operator ", "operator\n", "\toperator"} {
+		if got := fault(l.server.Post(t, name, path, "<tds:GetDeviceInformation/>")); got != notAuthorized {
+			t.Errorf("by a token, %q is answered %q", name, got)
+		}
+	}
+	if got := digestLogin(t, l.cam, " operator ", operator.Password); got != http.StatusUnauthorized {
+		t.Errorf("by HTTP Digest, %q is answered %d", " operator ", got)
+	}
+
 	l.accepts(t, deleteRequest("operator", " Zoé ", "a&amp;&lt;b&gt;c"))
 	accounts(t, l, admin, viewer)
 	l.answers(t, "<tds:GetUsers/>", usersReply(userTree("admin", "Administrator"), userTree("viewer", "Administrator")))
@@ -116,7 +176,8 @@ func TestUsersRefused(t *testing.T) {
 		tooMany   = "Receiver ter:Action ter:TooManyUsers"
 	)
 	l := start(t)
-	name, password := strings.Repeat("a", camera.MaxUserNameLen+1), strings.Repeat("p", camera.MaxPasswordLen+1)
+	// The bounds are in characters, ONVIF Core table 12.
+	name, password := strings.Repeat("é", camera.MaxUserNameLen+1), strings.Repeat("é", camera.MaxPasswordLen+1)
 	for _, c := range []struct{ bad, create, set string }{
 		{user("new", "", "User"), weak, ""},
 		{user("viewer", "", "User"), "", weak},
@@ -155,7 +216,7 @@ func TestUsersRefused(t *testing.T) {
 	}
 
 	// The bounds themselves are taken.
-	l.accepts(t, createRequest(user(strings.Repeat("a", camera.MaxUserNameLen), strings.Repeat("p", camera.MaxPasswordLen), "User")))
+	l.accepts(t, createRequest(user(strings.Repeat("é", camera.MaxUserNameLen), strings.Repeat("é", camera.MaxPasswordLen), "User")))
 	var many []string
 	for n := len(l.cam.Users()); n < camera.MaxUsers; n++ {
 		many = append(many, user(fmt.Sprintf("user-%d", n), "p", "User"))

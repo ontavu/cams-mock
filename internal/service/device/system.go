@@ -56,7 +56,9 @@ func wireDateTime(t time.Time) dateTime {
 }
 
 // readDateTime reads a tt:DateTime in UTC. A date that does not exist is refused, section
-// 8.3.7: time.Date would make another one of it.
+// 8.3.7: time.Date would make another one of it. So is a second of 60 or 61, though
+// onvif.xsd has them in the range of tt:Second: that is our choice, the time of the host,
+// which the camera's goes by, having no leap second.
 func readDateTime(e *etree.Element) (time.Time, error) {
 	var d dateTime
 	for _, group := range []struct {
@@ -124,8 +126,8 @@ func (s *service) setSystemDateAndTime(request *etree.Element) (any, error) {
 		return nil, err
 	}
 	clock := camera.Clock{NTP: kind == "NTP", DaylightSavings: daylight}
-	if zone := request.SelectElement("TimeZone"); zone != nil {
-		if clock.Zone, err = word(zone, "TZ"); err != nil {
+	if zones := said(request, "TimeZone"); len(zones) > 0 {
+		if clock.Zone, err = word(zones[0], "TZ"); err != nil {
 			return nil, err
 		}
 		// The camera would take it to leave the zone as it is.

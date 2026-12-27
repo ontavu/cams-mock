@@ -85,7 +85,7 @@ func TestUpdateNetwork(t *testing.T) {
 	}
 	set(func(n *camera.Network) { must(t, fillNetwork(n)) })
 	set(func(n *camera.Network) {
-		n.Hostname = "" // from DHCP
+		n.Hostname = "porch.home"
 		n.DNS.FromDHCP, n.NTP.FromDHCP = true, true
 		n.Interfaces[0].Enabled = false
 		n.Interfaces[0].MTU = 9000
@@ -148,6 +148,7 @@ func TestUpdateNetwork_Hostname(t *testing.T) {
 		name string
 		ok   bool
 	}{
+		{"", false},
 		{"porch", true},
 		{"3com", true},
 		{"Porch-2.cams.lan", true},
@@ -227,11 +228,6 @@ func TestUpdateNetwork_Refused(t *testing.T) {
 		{"the token of the interface", eth0(func(i *camera.Interface) { i.Token = "eth1" }), "interface"},
 		{"the name of the interface", eth0(func(i *camera.Interface) { i.Name = "eth1" }), "interface"},
 		{"the MAC of the interface", eth0(func(i *camera.Interface) { i.MAC = "02:00:00:00:00:01" }), "interface"},
-		{"an MTU too low", eth0(func(i *camera.Interface) { i.MTU = 67 }), "MTU"},
-		{"an MTU too high", eth0(func(i *camera.Interface) { i.MTU = 9001 }), "MTU"},
-		{"an MTU too low for IPv6", eth0(func(i *camera.Interface) {
-			i.MTU, i.IPv6.Enabled = 1279, true
-		}), "1280"},
 		{"an IPv6 address for IPv4", eth0(func(i *camera.Interface) {
 			i.IPv4.Addresses = []netip.Prefix{v4, v6}
 		}), "IPv4"},
@@ -295,6 +291,28 @@ func TestUpdateNetwork_Refused(t *testing.T) {
 		t.Errorf("UpdateNetwork() = %v, want %v itself", err, mine)
 	}
 	refused(t, c, before, mine, camera.ErrNoConfig)
+}
+
+// An MTU out of its bounds has an error of its own: ONVIF Core has a fault for it.
+func TestUpdateNetwork_BadMTU(t *testing.T) {
+	c := newCamera(t)
+	before := snapshot(t, c)
+	for _, tc := range []struct {
+		mtu  int
+		ipv6 bool
+		says string
+	}{
+		{67, false, "68 to 9000"},
+		{9001, false, "68 to 9000"},
+		{1279, true, "1280 to 9000"},
+	} {
+		err := c.UpdateNetwork(func(n *camera.Network) error {
+			n.Hostname = "changed"
+			n.Interfaces[0].MTU, n.Interfaces[0].IPv6.Enabled = tc.mtu, tc.ipv6
+			return nil
+		})
+		refused(t, c, before, err, camera.ErrBadMTU, tc.says)
+	}
 }
 
 // A panic of the caller, which the HTTP server recovers, does not hold the
