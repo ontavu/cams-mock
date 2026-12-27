@@ -282,19 +282,18 @@ func (s *service) pullMessages(ctx context.Context, r *soap.Request) (any, error
 	case err != nil:
 		return nil, err
 	}
-	// The end was set by Pull, a moment ago: a present that is read now may leave less than
-	// the Timeout up to it, so it is no later than that.
+	// A Renew may have brought the end nearer since Pull set it: the present is told as it
+	// is all the same, lest it go back from a reply to the next. The end is rounded up to a
+	// millisecond, where the present is cut to one, so that the Timeout at least is between
+	// the two, unless a millisecond went by since Pull set it, which does no harm.
 	end := subscription.Expires()
-	current := time.Now()
-	if latest := end.Add(-timeout); current.After(latest) {
-		current = latest
-	}
 	return struct {
 		XMLName     xml.Name `xml:"tev:PullMessagesResponse"`
 		Current     string   `xml:"tev:CurrentTime"`
 		Termination string   `xml:"tev:TerminationTime"`
 		Messages    []any
-	}{Current: s.date(current), Termination: s.date(end), Messages: messages(all)}, nil
+	}{Current: s.date(time.Now()), Termination: s.date(end.Add(time.Millisecond - time.Nanosecond)),
+		Messages: messages(all)}, nil
 }
 
 // readPull gives what a PullMessages asks for, in values that lead to nothing of the request.

@@ -40,8 +40,8 @@ import (
 const maxAnswer = 64 << 10
 
 // errNoAnswer is all that the broker is told of a call that fails. It logs that, at a level
-// where the address of a consumer does not go, and the errors of net and of net/http may
-// have it in them: these are logged here, at debug.
+// where nothing of the address of a consumer goes, and the errors of net and of net/http may
+// name it: what log leaves of them, with its host at most, is logged here, at debug.
 const errNoAnswer = utils.ConstError("the consumer does not answer")
 
 func (s *service) subscribe(_ context.Context, r *soap.Request) (any, error) {

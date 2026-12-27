@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -124,6 +125,19 @@ func (n notification) envelope(t testing.TB) *servicetest.Reply {
 	return &servicetest.Reply{Raw: n.raw, Body: body.ChildElements()[0]}
 }
 
+// tree is that of the whole envelope, without the declarations of its prefixes.
+func (n notification) tree(t testing.TB) string {
+	t.Helper()
+	return stripped(treeOf(&servicetest.Reply{Body: n.envelope(t).Body.Parent().Parent()}))
+}
+
+// notifyTree is that of a Notify for the consumer at an address.
+func notifyTree(to string, messages ...string) string {
+	return nest("s:Envelope", nest("s:Header",
+		"wsa:Action \""+notifyAction+"\"\nwsa:MessageID \"urn:uuid:ID\"\nwsa:To \""+to+"\"\n"),
+		nest("s:Body", nest("wsnt:Notify", messages...)))
+}
+
 // notifies fails the test unless the consumer has received one notification since the last
 // time, with these messages.
 func (l *lab) notifies(t testing.TB, want ...string) {
@@ -193,10 +207,8 @@ func TestNotify(t *testing.T) {
 			t.Errorf("it is a %s to %s of %s, want %s", first.method, first.url, first.contentType, want)
 		}
 		envelope := first.envelope(t)
-		if got, want := treeOf(&servicetest.Reply{Body: envelope.Body.Parent().Parent()}), nest("s:Envelope", nest("s:Header",
-			"wsa:Action \""+notifyAction+"\"\nwsa:MessageID \"urn:uuid:ID\"\nwsa:To \""+consumerURL+"\"\n"),
-			nest("s:Body", nest("wsnt:Notify", alarm(began, "Initialized", "true")))); stripped(got) != want {
-			t.Errorf("the notification is\n%swant\n%s", stripped(got), want)
+		if got, want := first.tree(t), notifyTree(consumerURL, alarm(began, "Initialized", "true")); got != want {
+			t.Errorf("the notification is\n%swant\n%s", got, want)
 		}
 		id := func(e *servicetest.Reply) string { return soap.Text(e.Body, "../../Header/MessageID") }
 		time.Sleep(3 * time.Second)
@@ -221,6 +233,59 @@ func stripped(tree string) string {
 	first, rest, _ := strings.Cut(tree, "\n")
 	name, _, _ := strings.Cut(first, " xmlns:")
 	return name + "\n" + rest
+}
+
+// A reply and a Notify that have several messages say each with its own items: here those
+// of the alarm, and of a crossing, which has others.
+func TestSeveralMessages(t *testing.T) {
+	inABubble(t, func(t *testing.T, l *lab) {
+		l.consumer.answer = func(w http.ResponseWriter, _ *http.Request) {
+			time.Sleep(4500 * time.Millisecond)
+			w.WriteHeader(http.StatusNoContent)
+		}
+		manager := l.subscriptionPath(t, createPullPoint)
+		l.subscriptionPath(t, subscribeTo(consumerURL))
+		time.Sleep(5 * time.Second)
+		crossing := crossed("2010-06-01T12:00:02.000Z", l.object(t, 2*time.Second))
+		over := alarm("2010-06-01T12:00:04.000Z", "Changed", "false")
+		l.answers(t, manager, pull("PT1M", 9), "http://www.onvif.org/ver10/events/wsdl/PullPointSubscription/PullMessagesResponse",
+			nest("tev:PullMessagesResponse", "tev:CurrentTime \"2010-06-01T12:00:05.000Z\"\ntev:TerminationTime \"2010-06-01T12:01:05.000Z\"\n",
+				alarm(began, "Initialized", "true"), crossing, over))
+
+		// The consumer had the state at once, and the rest when it was done with that.
+		all := l.consumer.received()
+		if len(all) != 2 {
+			t.Fatalf("%d notifications have come, want 2", len(all))
+		}
+		if got, want := all[1].tree(t), notifyTree(consumerURL, crossing, over); got != want {
+			t.Errorf("the second notification is\n%swant\n%s", got, want)
+		}
+	})
+}
+
+// Each consumer of a camera is sent its events at its own address, which the wsa:To of
+// each Notify has.
+func TestTwoConsumers(t *testing.T) {
+	inABubble(t, func(t *testing.T, l *lab) {
+		const other = "http://other.invalid/events"
+		l.subscriptionPath(t, subscribeTo(consumerURL))
+		l.subscriptionPath(t, subscribeTo(other))
+		notified := func(message string) {
+			t.Helper()
+			got := map[string]string{} // by where it was sent, in no order
+			all := l.consumer.received()
+			for _, n := range all {
+				got[n.url] = n.tree(t)
+			}
+			want := map[string]string{consumerURL: notifyTree(consumerURL, message), other: notifyTree(other, message)}
+			if len(all) != len(want) || !maps.Equal(got, want) {
+				t.Errorf("%d notifications are\n%v\nwant\n%v", len(all), got, want)
+			}
+		}
+		notified(alarm(began, "Initialized", "true"))
+		time.Sleep(3 * time.Second)
+		notified(crossed("2010-06-01T12:00:02.000Z", l.object(t, 2*time.Second)))
+	})
 }
 
 // What has come while a consumer was slow goes in one Notify, and SetSynchronizationPoint

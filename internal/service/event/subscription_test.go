@@ -22,7 +22,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -411,35 +410,23 @@ func handleOf(services []soap.Service, operation string) func(context.Context, *
 }
 
 // A pull leaves its subscription for its Timeout at least after the CurrentTime that it
-// says, ONVIF Core section 9.1.2. A present that is read after that end was set is a
-// millisecond short now and then. No time passes between the two in a bubble: this one goes
-// by the real clock, over as many pulls as it takes to see it.
-func TestPullLeavesItsTimeout(t *testing.T) {
-	cam := servicetest.Camera(t)
-	broker := events.New(cam, builtin(t, "steady")) // which does not run
-	subscription, err := broker.PullPoint(nil, time.Second)
-	if err != nil {
-		t.Fatal(err)
-	}
-	handle := handleOf(event.New(cam, broker, http.DefaultClient), "PullMessages")
-	request := &soap.Request{Body: elementOf(t, pull("PT1M", 1)), Path: "/onvif/subscription/" + subscription.ID()}
-	for start := time.Now(); time.Since(start) < 200*time.Millisecond; {
-		subscription.Synchronize() // for the pull to have something, and to be back at once
-		reply, err := handle(t.Context(), request)
-		if err != nil {
-			t.Fatal(err)
+// says, ONVIF Core section 9.1.1, at a present that is between two milliseconds too: that
+// one is cut to a millisecond, and the TerminationTime is rounded up to one. The dates of a
+// fault are cut: a MaximumTime that is later than the longest life would be refused.
+func TestPullBetweenTwoMilliseconds(t *testing.T) {
+	inABubble(t, func(t *testing.T, l *lab) {
+		manager := l.subscriptionPath(t, createPullPoint)
+		time.Sleep(1500 * time.Microsecond)
+		reply := l.server.Post(t, "viewer", manager, pull("PT1M", 1))
+		current, end := soap.Text(reply.Body, "CurrentTime"), soap.Text(reply.Body, "TerminationTime")
+		if current != "2010-06-01T12:00:00.001Z" || end != "2010-06-01T12:01:00.002Z" {
+			t.Errorf("the times are %q and %q: %s", current, end, reply.Raw)
 		}
-		at := func(field string) time.Time {
-			date, err := time.Parse(time.RFC3339, reflect.ValueOf(reply).FieldByName(field).String())
-			if err != nil {
-				t.Fatal(err)
-			}
-			return date
+		refused := l.server.Post(t, "viewer", manager, "<wsnt:Renew><wsnt:TerminationTime>PT0S</wsnt:TerminationTime></wsnt:Renew>")
+		if got := soap.Text(refused.Body, ".//MaximumTime"); got != "2010-06-01T13:00:00.001Z" {
+			t.Errorf("the MaximumTime is %q: %s", got, refused.Raw)
 		}
-		if left := at("Termination").Sub(at("Current")); left < time.Minute {
-			t.Fatalf("a pull of a minute leaves %v", left)
-		}
-	}
+	})
 }
 
 // How long a subscription lives is what the client says, by a duration or by a date of the

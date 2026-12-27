@@ -248,6 +248,16 @@ func alarm(date, operation, state string) string {
 		"      tt:Data\n        tt:SimpleItem Name=\"State\" Value=\"" + state + "\"\n"
 }
 
+// crossed is the tree of a message on what is over the line at a date.
+func crossed(date, object string) string {
+	return "wsnt:NotificationMessage\n  wsnt:Topic Dialect=\"" + concrete + "\" \"tns1:RuleEngine/LineDetector/Crossed\"\n" +
+		"  wsnt:Message\n    tt:Message UtcTime=\"" + date + "\"\n      tt:Source\n" +
+		"        tt:SimpleItem Name=\"VideoSourceConfigurationToken\" Value=\"video-source\"\n" +
+		"        tt:SimpleItem Name=\"VideoAnalyticsConfigurationToken\" Value=\"\"\n" +
+		"        tt:SimpleItem Name=\"Rule\" Value=\"line\"\n" +
+		"      tt:Data\n        tt:SimpleItem Name=\"ObjectId\" Value=\"" + object + "\"\n"
+}
+
 // exchange is a request, and its answer: its action and its tree, and what the client of
 // onvif/v2 reads.
 type exchange struct {
@@ -529,10 +539,8 @@ func TestSecondValues(t *testing.T) {
 				t.Fatal("no notification")
 			}
 			last := all[len(all)-1]
-			want := nest("s:Envelope", nest("s:Header",
-				"wsa:Action \""+notifyAction+"\"\nwsa:MessageID \"urn:uuid:ID\"\nwsa:To \""+other+"\"\n"),
-				nest("s:Body", nest("wsnt:Notify", message)))
-			if got := stripped(treeOf(&servicetest.Reply{Body: last.envelope(t).Body.Parent().Parent()})); got != want || last.url != other {
+			want := notifyTree(other, message)
+			if got := last.tree(t); got != want || last.url != other {
 				t.Errorf("the notification to %s is\n%swant\n%s", last.url, got, want)
 			}
 		}
@@ -547,12 +555,7 @@ func TestSecondValues(t *testing.T) {
 
 		// A crossing has other items than the alarm, in a pull and in a Notify.
 		time.Sleep(10 * time.Second)
-		crossing := "wsnt:NotificationMessage\n  wsnt:Topic Dialect=\"" + concrete + "\" \"tns1:RuleEngine/LineDetector/Crossed\"\n" +
-			"  wsnt:Message\n    tt:Message UtcTime=\"2010-06-01T12:00:12.000Z\"\n      tt:Source\n" +
-			"        tt:SimpleItem Name=\"VideoSourceConfigurationToken\" Value=\"video-source\"\n" +
-			"        tt:SimpleItem Name=\"VideoAnalyticsConfigurationToken\" Value=\"\"\n" +
-			"        tt:SimpleItem Name=\"Rule\" Value=\"line\"\n" +
-			"      tt:Data\n        tt:SimpleItem Name=\"ObjectId\" Value=\"" + l.object(t, 12*time.Second) + "\"\n"
+		crossing := crossed("2010-06-01T12:00:12.000Z", l.object(t, 12*time.Second))
 		l.answers(t, manager, pull("PT1M", 9), "http://www.onvif.org/ver10/events/wsdl/PullPointSubscription/PullMessagesResponse",
 			nest("tev:PullMessagesResponse", "tev:CurrentTime \"2010-06-01T12:00:13.000Z\"\ntev:TerminationTime \"2010-06-01T12:02:03.000Z\"\n", crossing))
 		notified(crossing)
